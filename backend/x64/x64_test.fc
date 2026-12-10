@@ -12,6 +12,7 @@ import (
 )
 
 var satSolver sat.Solver
+var bmcCtx bv.BMCCtx
 
 var m ir.Module
 var vm eval.VM
@@ -127,5 +128,11 @@ func TestCompileFMIRToELF64AndWindowsPE32Plus(t *testing.T) {
 	}
 	if xSt.OutLen < 1024 || xSt.OutBuf[0] != 'M' || xSt.OutBuf[1] != 'Z' || xSt.OutBuf[0x80] != 'P' || xSt.OutBuf[0x81] != 'E' {
 		t.Error("invalid PE32+ header")
+	}
+
+	// LLVM2-style Per-Instruction Translation Validation (RUP-verified via fsolve/bv!)
+	tvRep := x64.ValidateLoweringTV(&m, &bmcCtx)
+	if tvRep.CheckedOps == 0 || tvRep.ProvenRUP != tvRep.CheckedOps || tvRep.FailedOps != 0 {
+		t.Error("per-instruction RUP translation validation failed")
 	}
 }

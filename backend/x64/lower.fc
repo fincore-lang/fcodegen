@@ -46,6 +46,15 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 	lc.Win64 = win64
 	s.FuncCount = m.FuncCount
 
+	// Assign .bss offsets for all module globals
+	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 512; gi++ {
+		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
+		if sz < 8 { sz = 8 }
+		s.BssLen = (s.BssLen + 7) & ^u32(7)
+		s.GlobOff[gi] = s.BssLen
+		s.BssLen += sz
+	}
+
 	// Emit `_start` entry wrapper calling EntryFunc and exiting cleanly with its return value!
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount {
@@ -167,6 +176,36 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 				} else if op == ir.OpConstInt {
 					cv := m.Consts[ins.A]
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: cv})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpConstBytes {
+					roOff := s.AddRodata(m.Strings.Slice(ins.A))
+					s.EmitM(MInst{Op: MOpMovRo, DstK: MKReg, DstR: RAX, Imm: i64(roOff)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpAddrGlobal && usize(ins.A) < 512 {
+					s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RAX, Imm: i64(s.GlobOff[ins.A])})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpZeroInit {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: i64(ins.B)})
+					s.EmitM(MInst{Op: MOpRepStosb})
+				} else if op == ir.OpCallIndirect {
+					for k := u32(0); k < ins.C; k++ {
+						av := m.Args[ins.B+k]
+						var reg u8 = RDI
+						if win64 && k < 4 { reg = winArgs[k] } else if !win64 && k < 6 { reg = sysvArgs[k] } else { continue }
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: reg, Disp: lc.slotOf(av)})
+					}
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: RAX})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpFatMake {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpFatData {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
 					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})

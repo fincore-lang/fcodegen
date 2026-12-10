@@ -43,31 +43,47 @@ func LinkELF64(s *State) bool {
 	return LinkELF64WithSymbols(s, nil)
 }
 
-// LinkELF64WithSymbols emits an executable ELF64 binary with full `.symtab`/`.strtab`
-// function symbols (when `m != nil`) for GDB / objdump inspection.
+// LinkELF64WithSymbols emits an executable ELF64 binary with `.rodata`, `.bss`,
+// and optional `.symtab`/`.strtab` function symbols (when `m != nil`).
 func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
-	codeEnd := usize(ELFCodeOff) + usize(s.CodeLen)
-	if codeEnd+4096 > MaxOutBuf {
+	roFileOff := (usize(ELFCodeOff) + usize(s.CodeLen) + 15) & ^usize(15)
+	roVaddr := ELFBaseVaddr + u64(roFileOff)
+	codeAndRoEnd := roFileOff + usize(s.RoLen)
+	bssVaddr := ((ELFBaseVaddr + u64(codeAndRoEnd) + 0xFFF) & ^u64(0xFFF))
+
+	if codeAndRoEnd+4096 > MaxOutBuf {
 		return false
 	}
-	for i := usize(0); i < codeEnd; i++ {
+	for i := usize(0); i < codeAndRoEnd; i++ {
 		s.OutBuf[i] = 0
 	}
 
-	// Copy .text machine code
+	// Copy .text machine code and patch FixAbsRo64 / FixAbsBss64 relocations
 	for i := usize(0); i < usize(s.CodeLen); i++ {
 		s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i]
+	}
+	for fi := u32(0); fi < s.FixupCount; fi++ {
+		fx := s.Fixups[fi]
+		if fx.Kind == FixAbsRo64 {
+			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), roVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsBss64 {
+			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), bssVaddr+u64(fx.Target))
+		}
+	}
+	// Copy .rodata
+	for i := usize(0); i < usize(s.RoLen); i++ {
+		s.OutBuf[roFileOff+i] = s.RoBuf[i]
 	}
 
 	var shOff u64 = 0
 	var shNum u16 = 0
 	var shStrNdx u16 = 0
-	total := codeEnd
+	total := codeAndRoEnd
 
 	if m != nil && m.FuncCount > 0 {
 		// Align to 8 bytes for section tables
-		pos := (codeEnd + 7) & ^usize(7)
-		for i := codeEnd; i < pos; i++ { s.OutBuf[i] = 0 }
+		pos := (codeAndRoEnd + 7) & ^usize(7)
+		for i := codeAndRoEnd; i < pos; i++ { s.OutBuf[i] = 0 }
 
 		// .shstrtab
 		shstrOff := pos
@@ -147,27 +163,42 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 	put8(s.OutBuf[:], 32, 64)   // e_phoff
 	put8(s.OutBuf[:], 40, shOff) // e_shoff
 	put4(s.OutBuf[:], 48, 0)    // e_flags
+	var phNum u16 = 2
+	if s.BssLen > 0 { phNum = 3 }
 	put2(s.OutBuf[:], 52, 64)   // e_ehsize
 	put2(s.OutBuf[:], 54, 56)   // e_phentsize
-	put2(s.OutBuf[:], 56, 2)    // e_phnum
+	put2(s.OutBuf[:], 56, phNum) // e_phnum
 	put2(s.OutBuf[:], 58, 64)   // e_shentsize
 	put2(s.OutBuf[:], 60, shNum)
 	put2(s.OutBuf[:], 62, shStrNdx)
 
-	// Phdr 0: PT_LOAD (PF_R | PF_X = 5)
+	// Phdr 0: PT_LOAD (PF_R | PF_X = 5) covering .text + .rodata
+	loadSz := u64(codeAndRoEnd) - ELFCodeOff
 	put4(s.OutBuf[:], 64+0, 1)
 	put4(s.OutBuf[:], 64+4, 5)
 	put8(s.OutBuf[:], 64+8, ELFCodeOff)
 	put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff)
 	put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
-	put8(s.OutBuf[:], 64+32, u64(s.CodeLen))
-	put8(s.OutBuf[:], 64+40, u64(s.CodeLen))
+	put8(s.OutBuf[:], 64+32, loadSz)
+	put8(s.OutBuf[:], 64+40, loadSz)
 	put8(s.OutBuf[:], 64+48, 0x1000)
 
 	// Phdr 1: PT_GNU_STACK (NX stack: PF_R | PF_W = 6)
 	put4(s.OutBuf[:], 120+0, 0x6474E551)
 	put4(s.OutBuf[:], 120+4, 6)
 	put8(s.OutBuf[:], 120+48, 16)
+
+	// Phdr 2 (optional): PT_LOAD RW for .bss
+	if s.BssLen > 0 {
+		put4(s.OutBuf[:], 176+0, 1)
+		put4(s.OutBuf[:], 176+4, 6) // PF_R | PF_W
+		put8(s.OutBuf[:], 176+8, 0)
+		put8(s.OutBuf[:], 176+16, bssVaddr)
+		put8(s.OutBuf[:], 176+24, bssVaddr)
+		put8(s.OutBuf[:], 176+32, 0)
+		put8(s.OutBuf[:], 176+40, u64(s.BssLen))
+		put8(s.OutBuf[:], 176+48, 0x1000)
+	}
 
 	s.OutLen = total
 	return true

@@ -71,11 +71,16 @@ const (
 	MOpJcc     u8 = 24 // Aux=cc, jcc Lbl(Imm)
 	MOpCall    u8 = 25 // call Func(Imm)
 	MOpRet     u8 = 26
-	MOpSyscall u8 = 27
-	MOpUd2     u8 = 28
+	MOpSyscall  u8 = 27
+	MOpUd2      u8 = 28
+	MOpCallReg  u8 = 29 // call *%reg (indirect call / closure)
+	MOpRepStosb u8 = 30 // rep stosb (zero-init)
+	MOpMovRo    u8 = 31 // movabs $rodata_vaddr(Imm), %dstR
+	MOpMovBss   u8 = 32 // movabs $bss_vaddr(Imm), %dstR
 
 	MaxMInsts   usize = 32768
 	MaxCodeBuf  usize = 262144
+	MaxRoBuf    usize = 65536
 	MaxOutBuf   usize = 393216
 	MaxLabels   usize = 8192
 	MaxFixups   usize = 16384
@@ -84,6 +89,8 @@ const (
 	FixRel32Lbl  u8 = 1
 	FixRel32Func u8 = 2
 	FixPEImp     u8 = 3 // Win64 RIP-relative call to IAT slot 0 (ExitProcess)
+	FixAbsRo64   u8 = 4 // 64-bit vaddr of rodata offset
+	FixAbsBss64  u8 = 5 // 64-bit vaddr of bss offset
 )
 
 type MInst struct {
@@ -118,6 +125,11 @@ type State struct {
 	Code       [MaxCodeBuf]byte
 	CodeLen    u32
 
+	RoBuf      [MaxRoBuf]byte
+	RoLen      u32
+	BssLen     u32
+	GlobOff    [512]u32
+
 	Labels     [MaxLabels]u32
 	LabelBound [MaxLabels]bool
 	LabelCount u32
@@ -138,12 +150,27 @@ type State struct {
 func (s *State) Reset() {
 	s.MInstCount = 0
 	s.CodeLen = 0
+	s.RoLen = 0
+	s.BssLen = 0
 	s.LabelCount = 1 // 0 reserved
 	s.FixupCount = 0
 	s.FuncCount = 0
 	s.EntryOff = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
+}
+
+func (s *State) AddRodata(data const []byte) u32 {
+	off := s.RoLen
+	for i := usize(0); i < len(data) && usize(s.RoLen) < MaxRoBuf; i++ {
+		s.RoBuf[s.RoLen] = data[i]
+		s.RoLen++
+	}
+	if usize(s.RoLen) < MaxRoBuf {
+		s.RoBuf[s.RoLen] = 0 // NUL-terminate for C/syscall convenience
+		s.RoLen++
+	}
+	return off
 }
 
 func (s *State) NewLabel() u32 {
@@ -370,6 +397,27 @@ func (s *State) EncodeMInsts() {
 			s.emit1(0x0F); s.emit1(0x05)
 		} else if op == MOpUd2 {
 			s.emit1(0x0F); s.emit1(0x0B)
+		} else if op == MOpCallReg {
+			if in.SrcR >= 8 { s.emit1(0x41) }
+			s.emit1(0xFF); s.emitModRMReg(2, in.SrcR)
+		} else if op == MOpRepStosb {
+			s.emit1(0xF3); s.emit1(0xAA)
+		} else if op == MOpMovRo {
+			s.emit1(rex(true, 0, in.DstR))
+			s.emit1(0xB8 + (in.DstR & 7))
+			if usize(s.FixupCount) < MaxFixups {
+				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsRo64, Target: u32(in.Imm)}
+				s.FixupCount++
+			}
+			s.emit8(0)
+		} else if op == MOpMovBss {
+			s.emit1(rex(true, 0, in.DstR))
+			s.emit1(0xB8 + (in.DstR & 7))
+			if usize(s.FixupCount) < MaxFixups {
+				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsBss64, Target: u32(in.Imm)}
+				s.FixupCount++
+			}
+			s.emit8(0)
 		}
 	}
 
