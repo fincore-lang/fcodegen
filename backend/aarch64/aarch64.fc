@@ -1,0 +1,521 @@
+// Package aarch64 implements a pure Zero-Toolchain ARM64 (AArch64 / ARMv8-A)
+// 32-bit machine code encoder, static Linux AArch64 ELF64 (EM_AARCH64=183) linker,
+// and a built-in 64-bit AArch64 VM for Triple-Oracle verification of fMIR!
+package aarch64 pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	ELFBaseVaddr u64 = 0x400000
+	ELFCodeOff   u64 = 0x1000
+
+	MaxCode   usize = 131072
+	MaxOut    usize = 262144
+	MaxLabels usize = 4096
+	MaxFixups usize = 8192
+
+	// AArch64 condition codes
+	CondEQ u8 = 0
+	CondNE u8 = 1
+	CondCS u8 = 2  // unsigned >=
+	CondCC u8 = 3  // unsigned <
+	CondHI u8 = 8  // unsigned >
+	CondLS u8 = 9  // unsigned <=
+	CondGE u8 = 10 // signed >=
+	CondLT u8 = 11 // signed <
+	CondGT u8 = 12 // signed >
+	CondLE u8 = 13 // signed <=
+
+	FixB26    u8 = 1 // B imm26
+	FixBcond  u8 = 2 // B.cond imm19
+	FixBL26   u8 = 3 // BL imm26 (to FuncID)
+)
+
+type State struct {
+	Code       [MaxCode]byte
+	CodeLen    u32
+	OutBuf     [MaxOut]byte
+	OutLen     usize
+	Labels     [MaxLabels]u32
+	LabelBound [MaxLabels]bool
+	LabelCount u32
+	FixPos     [MaxFixups]u32
+	FixTarget  [MaxFixups]u32
+	FixKind    [MaxFixups]u8
+	FixCond    [MaxFixups]u8
+	FixCount   u32
+	FuncOff    [ir.MaxFuncs]u32
+	ValOff     [1024]u32 // byte offset from SP (8-byte aligned)
+	ValBase    u32
+}
+
+func (s *State) Reset() {
+	s.CodeLen = 0
+	s.OutLen = 0
+	s.LabelCount = 1
+	s.FixCount = 0
+}
+
+func (s *State) emit32(w u32) {
+	if usize(s.CodeLen)+4 <= MaxCode {
+		s.Code[s.CodeLen+0] = byte(w)
+		s.Code[s.CodeLen+1] = byte(w >> 8)
+		s.Code[s.CodeLen+2] = byte(w >> 16)
+		s.Code[s.CodeLen+3] = byte(w >> 24)
+		s.CodeLen += 4
+	}
+}
+
+func (s *State) newLabel() u32 {
+	if usize(s.LabelCount) >= MaxLabels { return 0 }
+	id := s.LabelCount
+	s.LabelCount++
+	s.LabelBound[id] = false
+	return id
+}
+
+func (s *State) bindLabel(id u32) {
+	if usize(id) < MaxLabels {
+		s.Labels[id] = s.CodeLen
+		s.LabelBound[id] = true
+	}
+}
+
+func (s *State) addFix(kind u8, target u32, cond u8) {
+	if usize(s.FixCount) < MaxFixups {
+		s.FixPos[s.FixCount] = s.CodeLen
+		s.FixTarget[s.FixCount] = target
+		s.FixKind[s.FixCount] = kind
+		s.FixCond[s.FixCount] = cond
+		s.FixCount++
+	}
+}
+
+// AArch64 64-bit instruction encoders
+func (s *State) movz(rd u8, imm16 u16, hw u8) {
+	// MOVZ Xd, #imm16, LSL #(hw*16)
+	s.emit32(0xD2800000 | (u32(hw&3) << 21) | (u32(imm16) << 5) | u32(rd&31))
+}
+func (s *State) movk(rd u8, imm16 u16, hw u8) {
+	s.emit32(0xF2800000 | (u32(hw&3) << 21) | (u32(imm16) << 5) | u32(rd&31))
+}
+func (s *State) movn(rd u8, imm16 u16, hw u8) {
+	s.emit32(0x92800000 | (u32(hw&3) << 21) | (u32(imm16) << 5) | u32(rd&31))
+}
+func (s *State) loadImm64(rd u8, val i64) {
+	v := u64(val)
+	if val < 0 && val >= -65536 {
+		s.movn(rd, u16(^v), 0)
+		return
+	}
+	s.movz(rd, u16(v&0xFFFF), 0)
+	if ((v >> 16) & 0xFFFF) != 0 { s.movk(rd, u16((v>>16)&0xFFFF), 1) }
+	if ((v >> 32) & 0xFFFF) != 0 { s.movk(rd, u16((v>>32)&0xFFFF), 2) }
+	if ((v >> 48) & 0xFFFF) != 0 { s.movk(rd, u16((v>>48)&0xFFFF), 3) }
+}
+func (s *State) addImm(rd u8, rn u8, imm12 u16) {
+	s.emit32(0x91000000 | (u32(imm12&0xFFF) << 10) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) subImm(rd u8, rn u8, imm12 u16) {
+	s.emit32(0xD1000000 | (u32(imm12&0xFFF) << 10) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) addReg(rd u8, rn u8, rm u8) {
+	s.emit32(0x8B000000 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) subReg(rd u8, rn u8, rm u8) {
+	s.emit32(0xCB000000 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) mulReg(rd u8, rn u8, rm u8) {
+	// MADD Xd, Xn, Xm, XZR
+	s.emit32(0x9B007C00 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) sdivReg(rd u8, rn u8, rm u8) {
+	s.emit32(0x9AC00C00 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) andReg(rd u8, rn u8, rm u8) {
+	s.emit32(0x8A000000 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) orrReg(rd u8, rn u8, rm u8) {
+	s.emit32(0xAA000000 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) eorReg(rd u8, rn u8, rm u8) {
+	s.emit32(0xCA000000 | (u32(rm&31) << 16) | (u32(rn&31) << 5) | u32(rd&31))
+}
+func (s *State) cmpReg(rn u8, rm u8) {
+	// SUBS XZR, Xn, Xm
+	s.emit32(0xEB00001F | (u32(rm&31) << 16) | (u32(rn&31) << 5))
+}
+func (s *State) cmpImm(rn u8, imm12 u16) {
+	// SUBS XZR, Xn, #imm12
+	s.emit32(0xF100001F | (u32(imm12&0xFFF) << 10) | (u32(rn&31) << 5))
+}
+func (s *State) cset(rd u8, cond u8) {
+	// CSINC Xd, XZR, XZR, invert(cond)
+	inv := cond ^ 1
+	s.emit32(0x9A9F07E0 | (u32(inv&15) << 12) | u32(rd&31))
+}
+func (s *State) ldrUoff(rt u8, rn u8, byteOff u32) {
+	imm12 := (byteOff >> 3) & 0xFFF
+	s.emit32(0xF9400000 | (imm12 << 10) | (u32(rn&31) << 5) | u32(rt&31))
+}
+func (s *State) strUoff(rt u8, rn u8, byteOff u32) {
+	imm12 := (byteOff >> 3) & 0xFFF
+	s.emit32(0xF9000000 | (imm12 << 10) | (u32(rn&31) << 5) | u32(rt&31))
+}
+func (s *State) bLbl(lbl u32) { s.addFix(FixB26, lbl, 0); s.emit32(0x14000000) }
+func (s *State) bCond(cond u8, lbl u32) { s.addFix(FixBcond, lbl, cond); s.emit32(0x54000000 | u32(cond&15)) }
+func (s *State) blFunc(fid u32) { s.addFix(FixBL26, fid, 0); s.emit32(0x94000000) }
+func (s *State) ret() { s.emit32(0xD65F03C0) }
+func (s *State) svc0() { s.emit32(0xD4000001) }
+
+func (s const *State) offOf(v u32) u32 {
+	if v < s.ValBase { return 16 }
+	idx := usize(v - s.ValBase)
+	if idx >= 1024 { return 16 }
+	return s.ValOff[idx]
+}
+
+func cmpToA64Cond(cmpOp u8) u8 {
+	if cmpOp == ir.CmpEq { return CondEQ }
+	if cmpOp == ir.CmpNe { return CondNE }
+	if cmpOp == ir.CmpSLt { return CondLT }
+	if cmpOp == ir.CmpSLe { return CondLE }
+	if cmpOp == ir.CmpSGt { return CondGT }
+	if cmpOp == ir.CmpSGe { return CondGE }
+	if cmpOp == ir.CmpULt { return CondCC }
+	if cmpOp == ir.CmpULe { return CondLS }
+	if cmpOp == ir.CmpUGt { return CondHI }
+	if cmpOp == ir.CmpUGe { return CondCS }
+	return CondEQ
+}
+
+// CompileModule compiles an fMIR Module into native 64-bit ARM64 (AArch64) machine code!
+func CompileModule(m const *ir.Module, s *State) bool {
+	s.Reset()
+
+	// _start: BL entryFunc; MOV X8, #93 (SYS_exit); SVC #0 (X0 already holds exit code!)
+	entryFn := u32(0)
+	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount { entryFn = u32(m.EntryFunc) }
+	s.blFunc(entryFn)
+	s.movz(8, 93, 0)
+	s.svc0()
+
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		fn := m.Funcs[fi]
+		s.FuncOff[fi] = s.CodeLen
+		if fn.BlockCount == 0 { s.ret(); continue }
+
+		// Frame layout: [SP+0] = saved X29 (FP), [SP+8] = saved X30 (LR), [SP+16..] = Val slots + Allocas
+		var minV u32 = m.ValCount
+		var maxV u32 = 0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 {
+					if ins.Dst < minV { minV = ins.Dst }
+					if ins.Dst > maxV { maxV = ins.Dst }
+				}
+			}
+		}
+		if minV > maxV { minV = 1 }
+		s.ValBase = minV
+		var curOff u32 = 16
+		for v := minV; v <= maxV && usize(v-minV) < 1024; v++ {
+			s.ValOff[usize(v-minV)] = curOff
+			curOff += 8
+		}
+		var allocaOff [128]u32
+		var allocaVal [128]u32
+		var allocaCnt usize = 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpAlloca && allocaCnt < 128 {
+					allocaOff[allocaCnt] = curOff
+					allocaVal[allocaCnt] = ins.Dst
+					allocaCnt++
+					curOff += 8
+				}
+			}
+		}
+		frameSz := (curOff + 15) & ^u32(15)
+		if frameSz > 4080 { frameSz = 4080 }
+
+		var blkLbl [256]u32
+		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
+			blkLbl[rel] = s.newLabel()
+		}
+
+		// Prologue: SUB SP, SP, #frameSz; STR X29, [SP, #0]; STR X30, [SP, #8]
+		s.subImm(31, 31, u16(frameSz))
+		s.strUoff(29, 31, 0)
+		s.strUoff(30, 31, 8)
+		for pi := u32(0); pi < fn.ParamCount && pi < 8; pi++ {
+			s.strUoff(u8(pi), 31, s.offOf(m.ParamVals[fn.ParamStart+pi]))
+		}
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			if usize(rel) < 256 { s.bindLabel(blkLbl[rel]) }
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpConstInt {
+					s.loadImm64(9, m.Consts[ins.A])
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
+					s.ldrUoff(9, 31, s.offOf(ins.A))
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpAlloca {
+					var ao u32 = 16
+					for ai := usize(0); ai < allocaCnt; ai++ {
+						if allocaVal[ai] == ins.Dst { ao = allocaOff[ai]; break }
+					}
+					s.addImm(9, 31, u16(ao))
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpFieldAddr {
+					s.ldrUoff(9, 31, s.offOf(ins.A))
+					if ins.B != 0 { s.addImm(9, 9, u16(ins.B&0xFFF)) }
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpLoad {
+					s.ldrUoff(10, 31, s.offOf(ins.A))
+					s.ldrUoff(9, 10, ins.B)
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpStore {
+					s.ldrUoff(10, 31, s.offOf(ins.A))
+					s.ldrUoff(9, 31, s.offOf(ins.B))
+					s.strUoff(9, 10, ins.C)
+				} else if op == ir.OpBinary {
+					s.ldrUoff(9, 31, s.offOf(ins.A))
+					s.ldrUoff(10, 31, s.offOf(ins.B))
+					if ins.Aux == ir.BinAdd { s.addReg(9, 9, 10) }
+					if ins.Aux == ir.BinSub { s.subReg(9, 9, 10) }
+					if ins.Aux == ir.BinMul { s.mulReg(9, 9, 10) }
+					if ins.Aux == ir.BinSDiv { s.sdivReg(9, 9, 10) }
+					if ins.Aux == ir.BinAnd { s.andReg(9, 9, 10) }
+					if ins.Aux == ir.BinOr { s.orrReg(9, 9, 10) }
+					if ins.Aux == ir.BinXor { s.eorReg(9, 9, 10) }
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpCmp {
+					s.ldrUoff(9, 31, s.offOf(ins.A))
+					s.ldrUoff(10, 31, s.offOf(ins.B))
+					s.cmpReg(9, 10)
+					s.cset(9, cmpToA64Cond(ins.Aux))
+					s.strUoff(9, 31, s.offOf(ins.Dst))
+				} else if op == ir.OpCall {
+					for k := u32(0); k < ins.C && k < 8; k++ {
+						s.ldrUoff(u8(k), 31, s.offOf(m.Args[ins.B+k]))
+					}
+					s.blFunc(ins.A)
+					if ins.Dst != 0 { s.strUoff(0, 31, s.offOf(ins.Dst)) }
+				} else if op == ir.OpBr {
+					trel := ins.A - fn.BlockStart
+					if usize(trel) < 256 { s.bLbl(blkLbl[trel]) }
+				} else if op == ir.OpCondBr {
+					s.ldrUoff(9, 31, s.offOf(ins.A))
+					s.cmpImm(9, 0)
+					trel := ins.B - fn.BlockStart
+					frel := ins.C - fn.BlockStart
+					if usize(trel) < 256 { s.bCond(CondNE, blkLbl[trel]) }
+					if usize(frel) < 256 { s.bLbl(blkLbl[frel]) }
+				} else if op == ir.OpReturn {
+					if ins.Aux >= 1 && ins.A != 0 { s.ldrUoff(0, 31, s.offOf(ins.A)) }
+					s.ldrUoff(29, 31, 0)
+					s.ldrUoff(30, 31, 8)
+					s.addImm(31, 31, u16(frameSz))
+					s.ret()
+				}
+			}
+		}
+	}
+
+	// Patch all 32-bit branch & BL fixups
+	for i := u32(0); i < s.FixCount; i++ {
+		pos := s.FixPos[i]
+		var target u32 = 0
+		if s.FixKind[i] == FixBL26 {
+			if usize(s.FixTarget[i]) >= ir.MaxFuncs { return false }
+			target = s.FuncOff[s.FixTarget[i]]
+		} else {
+			lbl := s.FixTarget[i]
+			if usize(lbl) >= MaxLabels || !s.LabelBound[lbl] { return false }
+			target = s.Labels[lbl]
+		}
+		wDelta := (i32(target) - i32(pos)) >> 2
+		var inst u32 = 0
+		if s.FixKind[i] == FixB26 {
+			inst = 0x14000000 | u32(wDelta&0x03FFFFFF)
+		} else if s.FixKind[i] == FixBL26 {
+			inst = 0x94000000 | u32(wDelta&0x03FFFFFF)
+		} else if s.FixKind[i] == FixBcond {
+			inst = 0x54000000 | (u32(wDelta&0x7FFFF) << 5) | u32(s.FixCond[i]&15)
+		}
+		s.Code[pos+0] = byte(inst); s.Code[pos+1] = byte(inst >> 8)
+		s.Code[pos+2] = byte(inst >> 16); s.Code[pos+3] = byte(inst >> 24)
+	}
+	return true
+}
+
+func put1(b []byte, o usize, v u8) { if o < len(b) { b[o] = v } }
+func put2(b []byte, o usize, v u16) { put1(b, o, u8(v)); put1(b, o+1, u8(v>>8)) }
+func put4(b []byte, o usize, v u32) { put2(b, o, u16(v)); put2(b, o+2, u16(v>>16)) }
+func put8(b []byte, o usize, v u64) { put4(b, o, u32(v)); put4(b, o+4, u32(v>>32)) }
+
+// LinkELF64 emits a static Linux ARM64 ELF64 binary (EM_AARCH64 = 183).
+func LinkELF64(s *State) bool {
+	total := usize(ELFCodeOff) + usize(s.CodeLen)
+	if total > MaxOut { return false }
+	for i := usize(0); i < total; i++ { s.OutBuf[i] = 0 }
+	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
+	put1(s.OutBuf[:], 4, 2); put1(s.OutBuf[:], 5, 1); put1(s.OutBuf[:], 6, 1)
+	put2(s.OutBuf[:], 16, 2)   // ET_EXEC
+	put2(s.OutBuf[:], 18, 183) // EM_AARCH64
+	put4(s.OutBuf[:], 20, 1)
+	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 32, 64)
+	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, 2); put2(s.OutBuf[:], 58, 64)
+
+	put4(s.OutBuf[:], 64+0, 1); put4(s.OutBuf[:], 64+4, 5)
+	put8(s.OutBuf[:], 64+8, ELFCodeOff); put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff); put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 64+32, u64(s.CodeLen)); put8(s.OutBuf[:], 64+40, u64(s.CodeLen)); put8(s.OutBuf[:], 64+48, 0x1000)
+
+	put4(s.OutBuf[:], 120+0, 0x6474E551); put4(s.OutBuf[:], 120+4, 6); put8(s.OutBuf[:], 120+48, 16)
+
+	for i := usize(0); i < usize(s.CodeLen); i++ { s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i] }
+	s.OutLen = total
+	return true
+}
+
+// Built-in 64-bit AArch64 ISA VM for Triple-Oracle Verification!
+type AArch64VM struct {
+	X    [32]u64 // X0..X30, X31=SP
+	Mem  [16384]byte
+	PC   u32
+	N    bool
+	Z    bool
+	C    bool
+	V    bool
+}
+
+func (vm *AArch64VM) read64(addr u64) u64 {
+	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return 0 }
+	o := usize(addr - 0x10000)
+	var v u64 = 0
+	for k := usize(0); k < 8; k++ { v |= u64(vm.Mem[o+k]) << u64(k*8) }
+	return v
+}
+
+func (vm *AArch64VM) write64(addr u64, v u64) {
+	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return }
+	o := usize(addr - 0x10000)
+	for k := usize(0); k < 8; k++ { vm.Mem[o+k] = byte(v >> u64(k*8)) }
+}
+
+func (vm const *AArch64VM) condTrue(c u8) bool {
+	if c == CondEQ { return vm.Z }
+	if c == CondNE { return !vm.Z }
+	if c == CondCS { return vm.C }
+	if c == CondCC { return !vm.C }
+	if c == CondHI { return vm.C && !vm.Z }
+	if c == CondLS { return !vm.C || vm.Z }
+	if c == CondGE { return vm.N == vm.V }
+	if c == CondLT { return vm.N != vm.V }
+	if c == CondGT { return !vm.Z && (vm.N == vm.V) }
+	if c == CondLE { return vm.Z || (vm.N != vm.V) }
+	return false
+}
+
+// ExecStart executes the compiled AArch64 binary from `_start` (PC=0) until `SVC #0` (SYS_exit) and returns X0!
+func (vm *AArch64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
+	for i := usize(0); i < 32; i++ { vm.X[i] = 0 }
+	vm.X[31] = 0x13F00 // SP near top of 16 KiB stack
+	vm.PC = 0
+	for step := u32(0); step < maxSteps; step++ {
+		if usize(vm.PC)+4 > MaxCode { return 0, false }
+		w := u32(s.Code[vm.PC]) | (u32(s.Code[vm.PC+1]) << 8) | (u32(s.Code[vm.PC+2]) << 16) | (u32(s.Code[vm.PC+3]) << 24)
+		curPC := vm.PC
+		vm.PC += 4
+
+		if w == 0xD4000001 { // SVC #0
+			if vm.X[8] == 93 { return i64(vm.X[0]), true }
+		} else if w == 0xD65F03C0 { // RET
+			vm.PC = u32(vm.X[30])
+		} else if (w & 0xFC000000) == 0x94000000 { // BL imm26
+			var imm i32 = i32(w & 0x03FFFFFF)
+			if (imm & 0x02000000) != 0 { imm |= -67108864 }
+			vm.X[30] = u64(curPC + 4)
+			vm.PC = u32(i32(curPC) + imm*4)
+		} else if (w & 0xFC000000) == 0x14000000 { // B imm26
+			var imm i32 = i32(w & 0x03FFFFFF)
+			if (imm & 0x02000000) != 0 { imm |= -67108864 }
+			vm.PC = u32(i32(curPC) + imm*4)
+		} else if (w & 0xFF000010) == 0x54000000 { // B.cond imm19
+			cond := u8(w & 15)
+			if vm.condTrue(cond) {
+				var imm i32 = i32((w >> 5) & 0x7FFFF)
+				if (imm & 0x40000) != 0 { imm |= -524288 }
+				vm.PC = u32(i32(curPC) + imm*4)
+			}
+		} else if (w & 0xFF800000) == 0xD2800000 { // MOVZ
+			rd := w & 31; imm := u64((w >> 5) & 0xFFFF); hw := u64((w >> 21) & 3) * 16
+			vm.X[rd] = imm << hw
+		} else if (w & 0xFF800000) == 0xF2800000 { // MOVK
+			rd := w & 31; imm := u64((w >> 5) & 0xFFFF); hw := u64((w >> 21) & 3) * 16
+			vm.X[rd] = (vm.X[rd] & ^(u64(0xFFFF) << hw)) | (imm << hw)
+		} else if (w & 0xFF800000) == 0x92800000 { // MOVN
+			rd := w & 31; imm := u64((w >> 5) & 0xFFFF); hw := u64((w >> 21) & 3) * 16
+			vm.X[rd] = ^(imm << hw)
+		} else if (w & 0xFFC00000) == 0x91000000 { // ADD imm12
+			rd := w & 31; rn := (w >> 5) & 31; imm := u64((w >> 10) & 0xFFF)
+			vm.X[rd] = vm.X[rn] + imm
+		} else if (w & 0xFFC00000) == 0xD1000000 { // SUB imm12
+			rd := w & 31; rn := (w >> 5) & 31; imm := u64((w >> 10) & 0xFFF)
+			vm.X[rd] = vm.X[rn] - imm
+		} else if (w & 0xFFC0001F) == 0xF100001F { // CMP imm12
+			rn := (w >> 5) & 31; a := vm.X[rn]; b := u64((w >> 10) & 0xFFF); r := a - b
+			vm.Z = (r == 0); vm.N = (i64(r) < 0); vm.C = a >= b
+			vm.V = ((i64(a) < 0) != (i64(b) < 0)) && ((i64(r) < 0) != (i64(a) < 0))
+		} else if (w & 0xFFE0FC1F) == 0xEB00001F { // CMP reg
+			rn := (w >> 5) & 31; rm := (w >> 16) & 31; a := vm.X[rn]; b := vm.X[rm]; r := a - b
+			vm.Z = (r == 0); vm.N = (i64(r) < 0); vm.C = a >= b
+			vm.V = ((i64(a) < 0) != (i64(b) < 0)) && ((i64(r) < 0) != (i64(a) < 0))
+		} else if (w & 0xFFFF0FE0) == 0x9A9F07E0 { // CSET
+			rd := w & 31; cond := u8(((w >> 12) & 15) ^ 1)
+			if vm.condTrue(cond) { vm.X[rd] = 1 } else { vm.X[rd] = 0 }
+		} else if (w & 0xFFE0FC00) == 0x8B000000 { // ADD reg
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31
+			vm.X[rd] = vm.X[rn] + vm.X[rm]
+		} else if (w & 0xFFE0FC00) == 0xCB000000 { // SUB reg
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31
+			vm.X[rd] = vm.X[rn] - vm.X[rm]
+		} else if (w & 0xFFE0FC00) == 0x9B007C00 { // MUL reg
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31
+			vm.X[rd] = vm.X[rn] * vm.X[rm]
+		} else if (w & 0xFFE0FC00) == 0x9AC00C00 { // SDIV
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31
+			d := i64(vm.X[rm]); if d != 0 { vm.X[rd] = u64(i64(vm.X[rn]) / d) }
+		} else if (w & 0xFFE0FC00) == 0x8A000000 { // AND
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31; vm.X[rd] = vm.X[rn] & vm.X[rm]
+		} else if (w & 0xFFE0FC00) == 0xAA000000 { // ORR
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31; vm.X[rd] = vm.X[rn] | vm.X[rm]
+		} else if (w & 0xFFE0FC00) == 0xCA000000 { // EOR
+			rd := w & 31; rn := (w >> 5) & 31; rm := (w >> 16) & 31; vm.X[rd] = vm.X[rn] ^ vm.X[rm]
+		} else if (w & 0xFFC00000) == 0xF9400000 { // LDR uoff
+			rt := w & 31; rn := (w >> 5) & 31; off := u64((w>>10)&0xFFF) * 8
+			vm.X[rt] = vm.read64(vm.X[rn] + off)
+		} else if (w & 0xFFC00000) == 0xF9000000 { // STR uoff
+			rt := w & 31; rn := (w >> 5) & 31; off := u64((w>>10)&0xFFF) * 8
+			vm.write64(vm.X[rn]+off, vm.X[rt])
+		}
+	}
+	return 0, false
+}

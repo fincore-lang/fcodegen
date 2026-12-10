@@ -1,9 +1,12 @@
-# fCodegen — Verified Zero-Toolchain Multi-Target Compiler Backend for fMIR
+# fCodegen — Verified Zero-Toolchain 8-Target Compiler Backend for fMIR
 
-`fCodegen` is the pure-FinCore, zero-LLVM, zero-GCC compiler backend for [`fincore-lang/fmir`](https://github.com/fincore-lang/fmir), with SAT/bitvector translation validation powered by [`fincore-lang/fsolve`](https://github.com/fincore-lang/fsolve):
+`fCodegen` is the pure-FinCore, zero-LLVM, zero-GCC compiler backend for [`fincore-lang/fmir`](https://github.com/fincore-lang/fmir), with 64-bit SAT bitvector translation validation powered by [`fincore-lang/fsolve`](https://github.com/fincore-lang/fsolve) and GPU gating via [`fincore-lang/fverify`](https://github.com/fincore-lang/fverify):
 
-- **`opt/`** — Proof-preserving optimizer (constant folding, copy propagation, `PFDischarged` assert elision, DCE, bounded E-Graph algebraic rewrites).
-- **`backend/x64/`** — x86-64 `MInst` + ISLE declarative peephole rewriter + **Alive2 SAT/BV bit-exact verifier** + static Linux **ELF64** linker + static Windows **PE32+ (`.exe`)** linker.
-- **`backend/wasm/`** — WebAssembly 1.0 binary backend (single-block fast path + universal `loop + br_table` CFG dispatch).
-- **`backend/rp2040/`** — ARMv6-M Cortex-M0+ Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + Microsoft UF2 + built-in Thumb-16 VM.
-- **`backend/avr/`** — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in bit-accurate AVR VM.
+- **`opt/`** — Proof-preserving optimizer (constant folding, copy prop, `PFDischarged` assert elision, DCE, bounded E-Graph).
+- **`backend/x64/`** — x86-64 `MInst` + ISLE rewriter + **Alive2 64-bit SAT verifier** + static Linux **ELF64** (with `.symtab`) + static Windows **PE32+ (`.exe`)**.
+- **`backend/aarch64/`** — ARM64 (ARMv8-A) encoder + static Linux **AArch64 ELF64 (`EM_AARCH64`)** + built-in 64-bit **AArch64VM**.
+- **`backend/riscv64/`** — RISC-V 64 (RV64IM) encoder + static Linux **RISC-V 64 ELF64 (`EM_RISCV`)** + built-in 64-bit **RV64VM**.
+- **`backend/wasm/`** — WebAssembly 1.0 binary backend (single-block fast path + `loop + br_table` CFG dispatch).
+- **`backend/rp2040/`** — ARMv6-M Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + Microsoft UF2 + built-in **ThumbVM**.
+- **`backend/avr/`** — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in **AVRVM**.
+- **`backend/wgsl/`** — Proof-Gated **WebGPU WGSL** compute shader backend (strictly requires `fverify` `IsGPUSafe`).

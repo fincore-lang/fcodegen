@@ -1,5 +1,7 @@
-// Zero-Toolchain Static Linux x86-64 ELF64 Linker (`backend/x64/elf.fc`).
+// Zero-Toolchain Static Linux x86-64 ELF64 Linker with optional Symbol Table (`backend/x64/elf.fc`).
 package x64 pure
+
+import "github.com/fincore-lang/fmir/ir"
 
 const (
 	ELFBaseVaddr u64 = 0x400000
@@ -22,15 +24,115 @@ func put8(buf []byte, off usize, v u64) {
 	put4(buf, off, u32(v)); put4(buf, off+4, u32(v>>32))
 }
 
+func putShdr(buf []byte, off usize, name u32, shType u32, flags u64, addr u64, foff u64, size u64, link u32, info u32, align u64, entsize u64) {
+	put4(buf, off+0, name)
+	put4(buf, off+4, shType)
+	put8(buf, off+8, flags)
+	put8(buf, off+16, addr)
+	put8(buf, off+24, foff)
+	put8(buf, off+32, size)
+	put4(buf, off+40, link)
+	put4(buf, off+44, info)
+	put8(buf, off+48, align)
+	put8(buf, off+56, entsize)
+}
+
 // LinkELF64 emits a complete, executable, NX-stack static Linux x86-64 ELF64 binary
 // into `s.OutBuf[:s.OutLen]`. Zero external assembler or linker required!
 func LinkELF64(s *State) bool {
-	total := usize(ELFCodeOff) + usize(s.CodeLen)
-	if total > MaxOutBuf {
+	return LinkELF64WithSymbols(s, nil)
+}
+
+// LinkELF64WithSymbols emits an executable ELF64 binary with full `.symtab`/`.strtab`
+// function symbols (when `m != nil`) for GDB / objdump inspection.
+func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
+	codeEnd := usize(ELFCodeOff) + usize(s.CodeLen)
+	if codeEnd+4096 > MaxOutBuf {
 		return false
 	}
-	for i := usize(0); i < total; i++ {
+	for i := usize(0); i < codeEnd; i++ {
 		s.OutBuf[i] = 0
+	}
+
+	// Copy .text machine code
+	for i := usize(0); i < usize(s.CodeLen); i++ {
+		s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i]
+	}
+
+	var shOff u64 = 0
+	var shNum u16 = 0
+	var shStrNdx u16 = 0
+	total := codeEnd
+
+	if m != nil && m.FuncCount > 0 {
+		// Align to 8 bytes for section tables
+		pos := (codeEnd + 7) & ^usize(7)
+		for i := codeEnd; i < pos; i++ { s.OutBuf[i] = 0 }
+
+		// .shstrtab
+		shstrOff := pos
+		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00"
+		for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
+		shstrLen := len(shstr)
+		pos += shstrLen
+
+		// .strtab (symbol names: _start + every fMIR function)
+		strtabOff := pos
+		put1(s.OutBuf[:], pos, 0); pos++
+		startNameIdx := u32(pos - strtabOff)
+		stName := "_start\x00"
+		for i := usize(0); i < len(stName); i++ { put1(s.OutBuf[:], pos+i, stName[i]) }
+		pos += len(stName)
+
+		var fnNameIdx [MaxFuncs]u32
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+			fnNameIdx[fi] = u32(pos - strtabOff)
+			nm := m.Strings.Slice(m.Funcs[fi].NameStr)
+			for k := usize(0); k < len(nm); k++ { put1(s.OutBuf[:], pos+k, nm[k]) }
+			pos += len(nm)
+			put1(s.OutBuf[:], pos, 0); pos++
+		}
+		strtabLen := pos - strtabOff
+
+		// .symtab (24 bytes per Elf64_Sym: null + _start + funcs)
+		pos = (pos + 7) & ^usize(7)
+		symtabOff := pos
+		// Sym 0: STN_UNDEF
+		for k := usize(0); k < 24; k++ { put1(s.OutBuf[:], pos+k, 0) }
+		pos += 24
+		// Sym 1: _start (STB_GLOBAL=1, STT_FUNC=2 => info=0x12)
+		put4(s.OutBuf[:], pos+0, startNameIdx)
+		put1(s.OutBuf[:], pos+4, 0x12)
+		put1(s.OutBuf[:], pos+5, 0)
+		put2(s.OutBuf[:], pos+6, 1) // .text section index
+		put8(s.OutBuf[:], pos+8, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff))
+		put8(s.OutBuf[:], pos+16, 16)
+		pos += 24
+		// Syms 2..: functions
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+			put4(s.OutBuf[:], pos+0, fnNameIdx[fi])
+			put1(s.OutBuf[:], pos+4, 0x12)
+			put1(s.OutBuf[:], pos+5, 0)
+			put2(s.OutBuf[:], pos+6, 1)
+			put8(s.OutBuf[:], pos+8, ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fi].StartOff))
+			put8(s.OutBuf[:], pos+16, 0)
+			pos += 24
+		}
+		symtabLen := pos - symtabOff
+
+		// Section Headers (5 sections: null, .text, .strtab, .symtab, .shstrtab)
+		pos = (pos + 7) & ^usize(7)
+		shOff = u64(pos)
+		shNum = 5
+		shStrNdx = 4
+		if pos+5*64 <= MaxOutBuf {
+			for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
+			putShdr(s.OutBuf[:], pos+64, 1, 1, 6, ELFBaseVaddr+ELFCodeOff, ELFCodeOff, u64(s.CodeLen), 0, 0, 16, 0) // .text
+			putShdr(s.OutBuf[:], pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)                     // .strtab
+			putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)                   // .symtab
+			putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)                      // .shstrtab
+			total = pos + 5*64
+		}
 	}
 
 	// ELF64 Header (64 bytes)
@@ -42,17 +144,19 @@ func LinkELF64(s *State) bool {
 	put2(s.OutBuf[:], 18, 62) // EM_X86_64
 	put4(s.OutBuf[:], 20, 1)  // EV_CURRENT
 	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff)) // e_entry
-	put8(s.OutBuf[:], 32, 64) // e_phoff
-	put8(s.OutBuf[:], 40, 0)  // e_shoff
-	put4(s.OutBuf[:], 48, 0)  // e_flags
-	put2(s.OutBuf[:], 52, 64) // e_ehsize
-	put2(s.OutBuf[:], 54, 56) // e_phentsize
-	put2(s.OutBuf[:], 56, 2)  // e_phnum (PT_LOAD RX + PT_GNU_STACK RW)
-	put2(s.OutBuf[:], 58, 64) // e_shentsize
+	put8(s.OutBuf[:], 32, 64)   // e_phoff
+	put8(s.OutBuf[:], 40, shOff) // e_shoff
+	put4(s.OutBuf[:], 48, 0)    // e_flags
+	put2(s.OutBuf[:], 52, 64)   // e_ehsize
+	put2(s.OutBuf[:], 54, 56)   // e_phentsize
+	put2(s.OutBuf[:], 56, 2)    // e_phnum
+	put2(s.OutBuf[:], 58, 64)   // e_shentsize
+	put2(s.OutBuf[:], 60, shNum)
+	put2(s.OutBuf[:], 62, shStrNdx)
 
 	// Phdr 0: PT_LOAD (PF_R | PF_X = 5)
-	put4(s.OutBuf[:], 64+0, 1) // PT_LOAD
-	put4(s.OutBuf[:], 64+4, 5) // PF_R | PF_X
+	put4(s.OutBuf[:], 64+0, 1)
+	put4(s.OutBuf[:], 64+4, 5)
 	put8(s.OutBuf[:], 64+8, ELFCodeOff)
 	put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff)
 	put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
@@ -65,10 +169,6 @@ func LinkELF64(s *State) bool {
 	put4(s.OutBuf[:], 120+4, 6)
 	put8(s.OutBuf[:], 120+48, 16)
 
-	// Copy .text machine code
-	for i := usize(0); i < usize(s.CodeLen); i++ {
-		s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i]
-	}
 	s.OutLen = total
 	return true
 }

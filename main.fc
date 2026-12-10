@@ -14,9 +14,12 @@ import (
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
 	"github.com/fincore-lang/fcodegen/backend/wasm"
 	"github.com/fincore-lang/fcodegen/backend/rp2040"
 	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
 var gMod ir.Module
@@ -26,9 +29,12 @@ var gVR verify.VRangeState
 var gOpt opt.OptState
 var gX64 x64.State
 var gLC x64.LowerCtx
+var gA64 aarch64.State
+var gRV riscv64.State
 var gWasm wasm.State
 var gRP rp2040.State
 var gAVR avr.State
+var gWGSL wgsl.State
 var gBuf [8192]byte
 
 func buildDemoModule() {
@@ -87,7 +93,7 @@ func main(io Stdio, fs FS, env Env) error {
 	if argc >= 2 { cmd = env.Arg(1) }
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fcodegen v0.1.0 (Zero-Toolchain Native Backend: x64 ELF64/PE32+ ISLE+Alive2, Wasm32, RP2040, AVR)\n"))
+		_ = io.WriteStdout(const []byte("fcodegen v0.2.0 (8 Zero-Toolchain Targets: x64 ELF64/PE32+ ISLE+Alive2, AArch64 ELF64, RISC-V 64 ELF64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\n"))
 		return nil
 	}
 	buildDemoModule()
@@ -96,8 +102,26 @@ func main(io Stdio, fs FS, env Env) error {
 	opt.OptimizeModule(&gMod, &gOpt)
 
 	if ir.BytesEqStr(cb, "emit-x64") && argc >= 3 {
-		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64(&gX64) {
+		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64WithSymbols(&gX64, &gMod) {
 			return fs.WriteFile(env.Arg(2), gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
+	}
+	if ir.BytesEqStr(cb, "emit-arm64") && argc >= 3 {
+		if aarch64.CompileModule(&gMod, &gA64) && aarch64.LinkELF64(&gA64) {
+			return fs.WriteFile(env.Arg(2), gA64.OutBuf[:gA64.OutLen])
+		}
+		return ErrIO
+	}
+	if ir.BytesEqStr(cb, "emit-riscv64") && argc >= 3 {
+		if riscv64.CompileModule(&gMod, &gRV) && riscv64.LinkELF64(&gRV) {
+			return fs.WriteFile(env.Arg(2), gRV.OutBuf[:gRV.OutLen])
+		}
+		return ErrIO
+	}
+	if ir.BytesEqStr(cb, "emit-wgsl") && argc >= 3 {
+		if wgsl.CompileModule(&gMod, &gWGSL) {
+			return fs.WriteFile(env.Arg(2), gWGSL.OutBuf[:gWGSL.OutLen])
 		}
 		return ErrIO
 	}

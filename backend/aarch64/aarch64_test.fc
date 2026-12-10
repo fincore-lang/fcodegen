@@ -1,0 +1,82 @@
+package aarch64_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+)
+
+var m ir.Module
+var vm eval.VM
+var st aarch64.State
+var avm aarch64.AArch64VM
+
+func TestCompileFMIRToAArch64ELF64AndExecuteInARM64VM(t *testing.T) {
+	m.Reset("arm64_demo", ir.LayoutX64())
+	p1 := [1]u32{ir.TyI64}
+	sumFn := m.AddFunc("sum_to", p1[:], ir.TyI64)
+	entry := m.AddBlock(sumFn, ir.HintNone)
+	hdr := m.AddBlock(sumFn, ir.HintLoopHeader)
+	body := m.AddBlock(sumFn, ir.HintNone)
+	exit := m.AddBlock(sumFn, ir.HintLoopExit)
+
+	pn := m.FuncParamVal(sumFn, 0)
+	c0 := m.EmitConstInt(entry, ir.TyI64, 0)
+	c1 := m.EmitConstInt(entry, ir.TyI64, 1)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	pI := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 1})
+	pAcc := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: 2})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
+	m.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	curI := m.NewVal(ir.TyI64)
+	m.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
+	cond := m.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	m.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+
+	curAcc := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
+	newAcc := m.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
+	nextI := m.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	finalAcc := m.NewVal(ir.TyI64)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
+	m.EmitRet(exit, finalAcc)
+
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+	c10 := m.EmitConstInt(mb, ir.TyI64, 10)
+	cArgs := [1]u32{c10}
+	res := m.EmitCall(mb, sumFn, cArgs[:], ir.TyI64)
+	m.EmitRet(mb, res)
+
+	// Oracle 1: EvalVM
+	noArgs := [0]i64{}
+	rVM := vm.Run(&m, mainFn, noArgs[:], 10000)
+	if !rVM.OK || rVM.IntVal != 55 {
+		t.Error("EvalVM expected 55")
+	}
+
+	// Compile & Link AArch64 ELF64 (EM_AARCH64 = 183)
+	if !aarch64.CompileModule(&m, &st) || !aarch64.LinkELF64(&st) {
+		t.Error("AArch64 compile/link failed")
+	}
+	if st.OutBuf[0] != 0x7F || st.OutBuf[1] != 'E' || st.OutBuf[18] != 183 {
+		t.Error("expected valid EM_AARCH64 ELF64 header")
+	}
+
+	// Oracle 2: Execute emitted ARM64 machine code from _start in AArch64VM!
+	exitCode, ok := avm.ExecStart(&st, 10000)
+	if !ok || exitCode != 55 {
+		t.Error("AArch64VM execution did not match EvalVM (expected 55)")
+	}
+}

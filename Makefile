@@ -11,9 +11,12 @@ build:
 test:
 	$(FINC) test -v ./opt
 	$(FINC) test -v ./backend/x64
+	$(FINC) test -v ./backend/aarch64
+	$(FINC) test -v ./backend/riscv64
 	$(FINC) test -v ./backend/wasm
 	$(FINC) test -v ./backend/rp2040
 	$(FINC) test -v ./backend/avr
+	$(FINC) test -v ./backend/wgsl
 
 clean:
 	rm -rf bin

@@ -1,0 +1,453 @@
+// Package riscv64 implements a pure Zero-Toolchain RISC-V 64 (RV64IM) machine code
+// encoder, static Linux RISC-V 64 ELF64 (EM_RISCV=243) linker, and a built-in
+// 64-bit RV64IM ISA VM for Triple-Oracle verification of fMIR!
+package riscv64 pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	ELFBaseVaddr u64 = 0x400000
+	ELFCodeOff   u64 = 0x1000
+
+	MaxCode   usize = 131072
+	MaxOut    usize = 262144
+	MaxLabels usize = 4096
+	MaxFixups usize = 8192
+
+	// RV64 registers
+	RZero u8 = 0
+	RRA   u8 = 1
+	RSP   u8 = 2
+	RT0   u8 = 5
+	RT1   u8 = 6
+	RT2   u8 = 7
+	RA0   u8 = 10
+	RA7   u8 = 17
+
+	FixJAL   u8 = 1 // JAL x0, lbl (unconditional jump)
+	FixBNE   u8 = 2 // BNE rs1, x0, lbl
+	FixCall  u8 = 3 // JAL ra, funcID
+)
+
+type State struct {
+	Code       [MaxCode]byte
+	CodeLen    u32
+	OutBuf     [MaxOut]byte
+	OutLen     usize
+	Labels     [MaxLabels]u32
+	LabelBound [MaxLabels]bool
+	LabelCount u32
+	FixPos     [MaxFixups]u32
+	FixTarget  [MaxFixups]u32
+	FixKind    [MaxFixups]u8
+	FixRs1     [MaxFixups]u8
+	FixCount   u32
+	FuncOff    [ir.MaxFuncs]u32
+	ValOff     [1024]u32
+	ValBase    u32
+}
+
+func (s *State) Reset() {
+	s.CodeLen = 0
+	s.OutLen = 0
+	s.LabelCount = 1
+	s.FixCount = 0
+}
+
+func (s *State) emit32(w u32) {
+	if usize(s.CodeLen)+4 <= MaxCode {
+		s.Code[s.CodeLen+0] = byte(w)
+		s.Code[s.CodeLen+1] = byte(w >> 8)
+		s.Code[s.CodeLen+2] = byte(w >> 16)
+		s.Code[s.CodeLen+3] = byte(w >> 24)
+		s.CodeLen += 4
+	}
+}
+
+func (s *State) newLabel() u32 {
+	if usize(s.LabelCount) >= MaxLabels { return 0 }
+	id := s.LabelCount
+	s.LabelCount++
+	s.LabelBound[id] = false
+	return id
+}
+
+func (s *State) bindLabel(id u32) {
+	if usize(id) < MaxLabels {
+		s.Labels[id] = s.CodeLen
+		s.LabelBound[id] = true
+	}
+}
+
+func (s *State) addFix(kind u8, target u32, rs1 u8) {
+	if usize(s.FixCount) < MaxFixups {
+		s.FixPos[s.FixCount] = s.CodeLen
+		s.FixTarget[s.FixCount] = target
+		s.FixKind[s.FixCount] = kind
+		s.FixRs1[s.FixCount] = rs1
+		s.FixCount++
+	}
+}
+
+// RV64IM instruction encoders
+func encR(funct7 u32, rs2 u8, rs1 u8, funct3 u32, rd u8, op u32) u32 {
+	return (funct7 << 25) | (u32(rs2&31) << 20) | (u32(rs1&31) << 15) | (funct3 << 12) | (u32(rd&31) << 7) | op
+}
+func encI(imm i32, rs1 u8, funct3 u32, rd u8, op u32) u32 {
+	return (u32(imm&0xFFF) << 20) | (u32(rs1&31) << 15) | (funct3 << 12) | (u32(rd&31) << 7) | op
+}
+func encS(imm i32, rs2 u8, rs1 u8, funct3 u32, op u32) u32 {
+	u := u32(imm)
+	return (((u >> 5) & 0x7F) << 25) | (u32(rs2&31) << 20) | (u32(rs1&31) << 15) | (funct3 << 12) | ((u & 0x1F) << 7) | op
+}
+func encB(imm i32, rs2 u8, rs1 u8, funct3 u32) u32 {
+	u := u32(imm)
+	b12 := (u >> 12) & 1
+	b11 := (u >> 11) & 1
+	b10_5 := (u >> 5) & 0x3F
+	b4_1 := (u >> 1) & 0xF
+	return (b12 << 31) | (b10_5 << 25) | (u32(rs2&31) << 20) | (u32(rs1&31) << 15) | (funct3 << 12) | (b4_1 << 8) | (b11 << 7) | 0x63
+}
+func encJ(imm i32, rd u8) u32 {
+	u := u32(imm)
+	b20 := (u >> 20) & 1
+	b19_12 := (u >> 12) & 0xFF
+	b11 := (u >> 11) & 1
+	b10_1 := (u >> 1) & 0x3FF
+	return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (u32(rd&31) << 7) | 0x6F
+}
+
+func (s *State) addi(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 0, rd, 0x13)) }
+func (s *State) lui(rd u8, imm20 u32) { s.emit32((imm20 << 12) | (u32(rd&31) << 7) | 0x37) }
+func (s *State) ld(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x03)) }
+func (s *State) sd(rs2 u8, rs1 u8, imm i32) { s.emit32(encS(imm, rs2, rs1, 3, 0x23)) }
+func (s *State) add(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 0, rd, 0x33)) }
+func (s *State) sub(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 0, rd, 0x33)) }
+func (s *State) mul(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 0, rd, 0x33)) }
+func (s *State) div(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 4, rd, 0x33)) }
+func (s *State) and(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 7, rd, 0x33)) }
+func (s *State) or(rd u8, rs1 u8, rs2 u8)  { s.emit32(encR(0x00, rs2, rs1, 6, rd, 0x33)) }
+func (s *State) xor(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 4, rd, 0x33)) }
+func (s *State) slt(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 2, rd, 0x33)) }
+func (s *State) sltu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 3, rd, 0x33)) }
+func (s *State) xori(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 4, rd, 0x13)) }
+func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x13)) }
+func (s *State) ret() { s.emit32(encI(0, RRA, 0, RZero, 0x67)) } // JALR x0, 0(ra)
+func (s *State) ecall() { s.emit32(0x00000073) }
+
+func (s *State) loadImm(rd u8, val i64) {
+	if val >= -2048 && val <= 2047 {
+		s.addi(rd, RZero, i32(val))
+		return
+	}
+	v32 := u32(val)
+	lo := i32(v32 & 0xFFF)
+	if lo >= 2048 { lo -= 4096 }
+	hi := u32(i32(v32)-lo) >> 12
+	s.lui(rd, hi)
+	if lo != 0 { s.addi(rd, rd, lo) }
+}
+
+func (s const *State) offOf(v u32) i32 {
+	if v < s.ValBase { return 16 }
+	idx := usize(v - s.ValBase)
+	if idx >= 1024 { return 16 }
+	return i32(s.ValOff[idx])
+}
+
+// CompileModule compiles an fMIR Module into native 64-bit RISC-V (RV64IM) machine code!
+func CompileModule(m const *ir.Module, s *State) bool {
+	s.Reset()
+
+	// _start: JAL ra, entryFn; ADDI a7, x0, 93 (SYS_exit); ECALL (a0 holds exit code!)
+	entryFn := u32(0)
+	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount { entryFn = u32(m.EntryFunc) }
+	s.addFix(FixCall, entryFn, 0); s.emit32(0x6F)
+	s.addi(RA7, RZero, 93)
+	s.ecall()
+
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		fn := m.Funcs[fi]
+		s.FuncOff[fi] = s.CodeLen
+		if fn.BlockCount == 0 { s.ret(); continue }
+
+		var minV u32 = m.ValCount
+		var maxV u32 = 0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 {
+					if ins.Dst < minV { minV = ins.Dst }
+					if ins.Dst > maxV { maxV = ins.Dst }
+				}
+			}
+		}
+		if minV > maxV { minV = 1 }
+		s.ValBase = minV
+		var curOff u32 = 16 // [SP+0] = saved RA
+		for v := minV; v <= maxV && usize(v-minV) < 1024; v++ {
+			s.ValOff[usize(v-minV)] = curOff
+			curOff += 8
+		}
+		var allocaOff [128]i32
+		var allocaVal [128]u32
+		var allocaCnt usize = 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpAlloca && allocaCnt < 128 {
+					allocaOff[allocaCnt] = i32(curOff)
+					allocaVal[allocaCnt] = ins.Dst
+					allocaCnt++
+					curOff += 8
+				}
+			}
+		}
+		frameSz := i32((curOff + 15) & ^u32(15))
+		if frameSz > 2032 { frameSz = 2032 }
+
+		var blkLbl [256]u32
+		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
+			blkLbl[rel] = s.newLabel()
+		}
+
+		// Prologue: ADDI sp, sp, -frameSz; SD ra, 0(sp)
+		s.addi(RSP, RSP, -frameSz)
+		s.sd(RRA, RSP, 0)
+		for pi := u32(0); pi < fn.ParamCount && pi < 8; pi++ {
+			s.sd(RA0+u8(pi), RSP, s.offOf(m.ParamVals[fn.ParamStart+pi]))
+		}
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			if usize(rel) < 256 { s.bindLabel(blkLbl[rel]) }
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpConstInt {
+					s.loadImm(RT0, m.Consts[ins.A])
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpAlloca {
+					var ao i32 = 16
+					for ai := usize(0); ai < allocaCnt; ai++ {
+						if allocaVal[ai] == ins.Dst { ao = allocaOff[ai]; break }
+					}
+					s.addi(RT0, RSP, ao)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpFieldAddr {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					if ins.B != 0 { s.addi(RT0, RT0, i32(ins.B)) }
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpLoad {
+					s.ld(RT1, RSP, s.offOf(ins.A))
+					s.ld(RT0, RT1, i32(ins.B))
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpStore {
+					s.ld(RT1, RSP, s.offOf(ins.A))
+					s.ld(RT0, RSP, s.offOf(ins.B))
+					s.sd(RT0, RT1, i32(ins.C))
+				} else if op == ir.OpBinary {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.ld(RT1, RSP, s.offOf(ins.B))
+					if ins.Aux == ir.BinAdd { s.add(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinSub { s.sub(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinMul { s.mul(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinSDiv { s.div(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinAnd { s.and(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinOr { s.or(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinXor { s.xor(RT0, RT0, RT1) }
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpCmp {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.ld(RT1, RSP, s.offOf(ins.B))
+					if ins.Aux == ir.CmpSLt { s.slt(RT0, RT0, RT1) } else if ins.Aux == ir.CmpSGt { s.slt(RT0, RT1, RT0) } else if ins.Aux == ir.CmpSLe {
+						s.slt(RT0, RT1, RT0); s.xori(RT0, RT0, 1) // !(b < a)
+					} else if ins.Aux == ir.CmpSGe {
+						s.slt(RT0, RT0, RT1); s.xori(RT0, RT0, 1) // !(a < b)
+					} else if ins.Aux == ir.CmpEq {
+						s.sub(RT0, RT0, RT1); s.sltiu(RT0, RT0, 1) // (a-b) == 0
+					} else if ins.Aux == ir.CmpNe {
+						s.sub(RT0, RT0, RT1); s.sltu(RT0, RZero, RT0)
+					} else if ins.Aux == ir.CmpULt { s.sltu(RT0, RT0, RT1) } else if ins.Aux == ir.CmpULe {
+						s.sltu(RT0, RT1, RT0); s.xori(RT0, RT0, 1)
+					}
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpCall {
+					for k := u32(0); k < ins.C && k < 8; k++ {
+						s.ld(RA0+u8(k), RSP, s.offOf(m.Args[ins.B+k]))
+					}
+					s.addFix(FixCall, ins.A, 0); s.emit32(0x6F)
+					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+				} else if op == ir.OpBr {
+					trel := ins.A - fn.BlockStart
+					if usize(trel) < 256 { s.addFix(FixJAL, blkLbl[trel], 0); s.emit32(0x6F) }
+				} else if op == ir.OpCondBr {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					trel := ins.B - fn.BlockStart
+					frel := ins.C - fn.BlockStart
+					if usize(trel) < 256 { s.addFix(FixBNE, blkLbl[trel], RT0); s.emit32(0x63) }
+					if usize(frel) < 256 { s.addFix(FixJAL, blkLbl[frel], 0); s.emit32(0x6F) }
+				} else if op == ir.OpReturn {
+					if ins.Aux >= 1 && ins.A != 0 { s.ld(RA0, RSP, s.offOf(ins.A)) }
+					s.ld(RRA, RSP, 0)
+					s.addi(RSP, RSP, frameSz)
+					s.ret()
+				}
+			}
+		}
+	}
+
+	// Patch JAL / BNE / Call fixups
+	for i := u32(0); i < s.FixCount; i++ {
+		pos := s.FixPos[i]
+		var target u32 = 0
+		if s.FixKind[i] == FixCall {
+			if usize(s.FixTarget[i]) >= ir.MaxFuncs { return false }
+			target = s.FuncOff[s.FixTarget[i]]
+		} else {
+			lbl := s.FixTarget[i]
+			if usize(lbl) >= MaxLabels || !s.LabelBound[lbl] { return false }
+			target = s.Labels[lbl]
+		}
+		delta := i32(target) - i32(pos)
+		var inst u32 = 0
+		if s.FixKind[i] == FixJAL { inst = encJ(delta, RZero) } else if s.FixKind[i] == FixCall { inst = encJ(delta, RRA) } else if s.FixKind[i] == FixBNE { inst = encB(delta, RZero, s.FixRs1[i], 1) }
+		s.Code[pos+0] = byte(inst); s.Code[pos+1] = byte(inst >> 8)
+		s.Code[pos+2] = byte(inst >> 16); s.Code[pos+3] = byte(inst >> 24)
+	}
+	return true
+}
+
+func put1(b []byte, o usize, v u8) { if o < len(b) { b[o] = v } }
+func put2(b []byte, o usize, v u16) { put1(b, o, u8(v)); put1(b, o+1, u8(v>>8)) }
+func put4(b []byte, o usize, v u32) { put2(b, o, u16(v)); put2(b, o+2, u16(v>>16)) }
+func put8(b []byte, o usize, v u64) { put4(b, o, u32(v)); put4(b, o+4, u32(v>>32)) }
+
+// LinkELF64 emits a static Linux RISC-V 64 ELF64 binary (EM_RISCV = 243).
+func LinkELF64(s *State) bool {
+	total := usize(ELFCodeOff) + usize(s.CodeLen)
+	if total > MaxOut { return false }
+	for i := usize(0); i < total; i++ { s.OutBuf[i] = 0 }
+	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
+	put1(s.OutBuf[:], 4, 2); put1(s.OutBuf[:], 5, 1); put1(s.OutBuf[:], 6, 1)
+	put2(s.OutBuf[:], 16, 2)   // ET_EXEC
+	put2(s.OutBuf[:], 18, 243) // EM_RISCV
+	put4(s.OutBuf[:], 20, 1)
+	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 32, 64)
+	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, 2); put2(s.OutBuf[:], 58, 64)
+
+	put4(s.OutBuf[:], 64+0, 1); put4(s.OutBuf[:], 64+4, 5)
+	put8(s.OutBuf[:], 64+8, ELFCodeOff); put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff); put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 64+32, u64(s.CodeLen)); put8(s.OutBuf[:], 64+40, u64(s.CodeLen)); put8(s.OutBuf[:], 64+48, 0x1000)
+
+	put4(s.OutBuf[:], 120+0, 0x6474E551); put4(s.OutBuf[:], 120+4, 6); put8(s.OutBuf[:], 120+48, 16)
+
+	for i := usize(0); i < usize(s.CodeLen); i++ { s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i] }
+	s.OutLen = total
+	return true
+}
+
+// Built-in 64-bit RV64IM ISA VM for Triple-Oracle Verification!
+type RV64VM struct {
+	X   [32]u64
+	Mem [16384]byte
+	PC  u32
+}
+
+func (vm *RV64VM) read64(addr u64) u64 {
+	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return 0 }
+	o := usize(addr - 0x10000)
+	var v u64 = 0
+	for k := usize(0); k < 8; k++ { v |= u64(vm.Mem[o+k]) << u64(k*8) }
+	return v
+}
+
+func (vm *RV64VM) write64(addr u64, v u64) {
+	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return }
+	o := usize(addr - 0x10000)
+	for k := usize(0); k < 8; k++ { vm.Mem[o+k] = byte(v >> u64(k*8)) }
+}
+
+func signExt(v u32, bits u32) i64 {
+	shift := u64(64 - bits)
+	return i64(u64(v) << shift) >> shift
+}
+
+// ExecStart executes the compiled RV64IM binary from `_start` until ECALL (SYS_exit=93) and returns a0!
+func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
+	for i := usize(0); i < 32; i++ { vm.X[i] = 0 }
+	vm.X[RSP] = 0x13F00
+	vm.PC = 0
+	for step := u32(0); step < maxSteps; step++ {
+		vm.X[0] = 0
+		if usize(vm.PC)+4 > MaxCode { return 0, false }
+		w := u32(s.Code[vm.PC]) | (u32(s.Code[vm.PC+1]) << 8) | (u32(s.Code[vm.PC+2]) << 16) | (u32(s.Code[vm.PC+3]) << 24)
+		curPC := vm.PC
+		vm.PC += 4
+		op := w & 0x7F
+		rd := (w >> 7) & 31
+		f3 := (w >> 12) & 7
+		rs1 := (w >> 15) & 31
+		rs2 := (w >> 20) & 31
+		f7 := (w >> 25) & 0x7F
+
+		if w == 0x00000073 { // ECALL
+			if vm.X[RA7] == 93 { return i64(vm.X[RA0]), true }
+		} else if op == 0x37 { // LUI
+			vm.X[rd] = u64(signExt(w&0xFFFFF000, 32))
+		} else if op == 0x13 { // OP-IMM
+			imm := signExt(w>>20, 12)
+			if f3 == 0 { vm.X[rd] = u64(i64(vm.X[rs1]) + imm) }
+			if f3 == 3 { if vm.X[rs1] < u64(imm) { vm.X[rd] = 1 } else { vm.X[rd] = 0 } }
+			if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ u64(imm) }
+		} else if op == 0x33 { // OP (RV64IM)
+			if f7 == 0x01 {
+				if f3 == 0 { vm.X[rd] = vm.X[rs1] * vm.X[rs2] }
+				if f3 == 4 { d := i64(vm.X[rs2]); if d != 0 { vm.X[rd] = u64(i64(vm.X[rs1]) / d) } }
+			} else if f3 == 0 {
+				if f7 == 0x20 { vm.X[rd] = vm.X[rs1] - vm.X[rs2] } else { vm.X[rd] = vm.X[rs1] + vm.X[rs2] }
+			} else if f3 == 2 {
+				if i64(vm.X[rs1]) < i64(vm.X[rs2]) { vm.X[rd] = 1 } else { vm.X[rd] = 0 }
+			} else if f3 == 3 {
+				if vm.X[rs1] < vm.X[rs2] { vm.X[rd] = 1 } else { vm.X[rd] = 0 }
+			} else if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ vm.X[rs2] } else if f3 == 6 { vm.X[rd] = vm.X[rs1] | vm.X[rs2] } else if f3 == 7 { vm.X[rd] = vm.X[rs1] & vm.X[rs2] }
+		} else if op == 0x03 && f3 == 3 { // LD
+			imm := signExt(w>>20, 12)
+			vm.X[rd] = vm.read64(u64(i64(vm.X[rs1]) + imm))
+		} else if op == 0x23 && f3 == 3 { // SD
+			imm := signExt(((w>>25)<<5)|((w>>7)&31), 12)
+			vm.write64(u64(i64(vm.X[rs1])+imm), vm.X[rs2])
+		} else if op == 0x6F { // JAL
+			b20 := (w >> 31) & 1; b10_1 := (w >> 21) & 0x3FF; b11 := (w >> 20) & 1; b19_12 := (w >> 12) & 0xFF
+			imm := signExt((b20<<20)|(b19_12<<12)|(b11<<11)|(b10_1<<1), 21)
+			if rd != 0 { vm.X[rd] = u64(curPC + 4) }
+			vm.PC = u32(i64(curPC) + imm)
+		} else if op == 0x67 { // JALR
+			imm := signExt(w>>20, 12)
+			target := u32(i64(vm.X[rs1])+imm) & ^u32(1)
+			if rd != 0 { vm.X[rd] = u64(curPC + 4) }
+			vm.PC = target
+		} else if op == 0x63 { // BRANCH
+			b12 := (w >> 31) & 1; b10_5 := (w >> 25) & 0x3F; b4_1 := (w >> 8) & 0xF; b11 := (w >> 7) & 1
+			imm := signExt((b12<<12)|(b11<<11)|(b10_5<<5)|(b4_1<<1), 13)
+			take := false
+			if f3 == 0 { take = (vm.X[rs1] == vm.X[rs2]) }
+			if f3 == 1 { take = (vm.X[rs1] != vm.X[rs2]) }
+			if take { vm.PC = u32(i64(curPC) + imm) }
+		}
+	}
+	return 0, false
+}

@@ -1,0 +1,48 @@
+package wgsl_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
+)
+
+var m ir.Module
+var andSt verify.AndersenState
+var vrSt verify.VRangeState
+var wst wgsl.State
+
+func TestProofGatedWGSLComputeShaderEmission(t *testing.T) {
+	m.Reset("gpu_kernels", ir.LayoutWasm32())
+
+	// Kernel 1 (GPU-SAFE): pure relu(x) -> compiles to WGSL!
+	pF := [1]u32{ir.TyF32}
+	k1 := m.AddFunc("relu_kernel", pF[:], ir.TyF32)
+	b1 := m.AddBlock(k1, ir.HintNone)
+	px := m.FuncParamVal(k1, 0)
+	z := m.EmitConstFloat(b1, ir.TyF32, 0.0)
+	rArgs := [2]u32{px, z}
+	out := m.EmitDialect(b1, ir.DialectNN, ir.NNOpReLU, ir.TyF32, rArgs[:])
+	m.EmitRet(b1, out)
+
+	// Kernel 2 (NOT GPU-SAFE): heap AllocLinear -> MUST be rejected by GPU gate!
+	pI := [1]u32{ir.TyI32}
+	k2 := m.AddFunc("host_only", pI[:], ir.TyI32)
+	b2 := m.AddBlock(k2, ir.HintNone)
+	aid := m.AddAllocSite(k2, ir.TyI32, 1)
+	lp := m.NewVal(ir.TyRawPtr)
+	m.Emit(b2, ir.Inst{Op: ir.OpAllocLinear, Dst: lp, TypeID: ir.TyI32, A: aid})
+	m.Emit(b2, ir.Inst{Op: ir.OpDealloc, A: lp, B: aid})
+	m.EmitRet(b2, m.FuncParamVal(k2, 0))
+
+	verify.RunAll(&m, &andSt, &vrSt)
+	if !wgsl.CompileModule(&m, &wst) {
+		t.Error("expected WGSL compilation to succeed for GPU-safe kernel")
+	}
+	if wst.EmittedKernels != 1 || wst.SkippedUnsafe != 1 {
+		t.Error("expected 1 GPU-safe kernel emitted and 1 host-only function skipped")
+	}
+	if wst.OutLen < 120 {
+		t.Error("expected valid WGSL shader source output")
+	}
+}
