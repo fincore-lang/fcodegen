@@ -1,0 +1,249 @@
+// On-Demand Zero-GC x86-64 Runtime Emitters (`backend/x64/runtime.fc`).
+//
+// Emits pure machine code ONLY when the fMIR module uses the corresponding ops:
+//   1. Zero-GC Perceus RC + Slab Allocator (`OpAllocLinear`, `OpDealloc`,
+//      `OpRetain`, `OpRelease`, `OpIsUnique`) backed by Linux `mmap` (zero libc).
+//   2. One-Shot Delimited Continuation / Fiber Runtime (`OpContStart`,
+//      `OpContYield`, `OpContResume`) with full callee-saved register switching.
+package x64 pure
+
+type RuntimeLabels struct {
+	BssBase           u32
+	NeedAlloc         bool
+	NeedCont          bool
+	LblAllocLinear    u32
+	LblDealloc        u32
+	LblRetain         u32
+	LblRelease        u32
+	LblIsUnique       u32
+	LblContStart      u32
+	LblContYield      u32
+	LblContResume     u32
+	LblContTrampoline u32
+}
+
+func emitPushCallee6(s *State) {
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBX})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R12})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R13})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R14})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R15})
+}
+
+func emitPopCallee6(s *State) {
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R15})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R14})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R13})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R12})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBX})
+}
+
+// EmitZeroGCRuntime appends the requested zero-GC runtime routines to `s`.
+// BSS layout at `rt.BssBase` (32 bytes):
+//   +0:  slabCur
+//   +8:  slabEnd
+//   +16: freeHead
+//   +24: curCont
+func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
+	if !rt.NeedAlloc && !rt.NeedCont {
+		return
+	}
+	bss := i64(rt.BssBase)
+
+	// -----------------------------------------------------------------------
+	// 1. _fc_rt_alloc_linear(rdi=size) -> rax=ptr (16B header: [-16]=rc=1, [-8]=size)
+	if rt.NeedAlloc || rt.NeedCont {
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblAllocLinear)})
+		minOK := s.NewLabel()
+		fastBump := s.NewLabel()
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 16})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCAE, Imm: i64(minOK)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 16})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(minOK)})
+		// rdi = (rdi + 15) & -16; r11 = rdi + 16
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 15})
+		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: -16})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: R11, Imm: 16})
+
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: R10, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R10, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: R11})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCBE, Imm: i64(fastBump)})
+
+		// Slow path: Linux mmap(0, 65536, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R11})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 9})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 65536})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 3})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R10, Imm: 0x22})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: -1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
+		s.EmitM(MInst{Op: MOpSyscall})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R11})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
+
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 65536})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RCX, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: R11})
+
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(fastBump)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDX, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RDI, Disp: 8})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 16})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// 2. _fc_rt_retain(rdi=ptr): rc++
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblRetain)})
+		retDone := s.NewLabel()
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(retDone)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: -16})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RAX, Disp: -16})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(retDone)})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// 3. _fc_rt_is_unique(rdi=ptr) -> rax = (ptr != 0 && rc == 1)
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblIsUnique)})
+		uniqDone := s.NewLabel()
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(uniqDone)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: RDI, Disp: -16})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 1})
+		s.EmitM(MInst{Op: MOpSetcc, Aux: CCE, DstK: MKReg, DstR: RAX})
+		s.EmitM(MInst{Op: MOpMovzx8, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(uniqDone)})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// 4. _fc_rt_dealloc(rdi=ptr): rc = 0; push onto intrusive free-list
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblDealloc)})
+		deDone := s.NewLabel()
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(deDone)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RAX, Disp: -16})
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R10, Disp: 16})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RCX, Disp: -8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDI, Disp: 16})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(deDone)})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// 5. _fc_rt_release(rdi=ptr): if --rc == 0 { dealloc(ptr) }
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblRelease)})
+		relDone := s.NewLabel()
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(relDone)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: -16})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RAX, Disp: -16})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCG, Imm: i64(relDone)})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(rt.LblDealloc)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(relDone)})
+		s.EmitM(MInst{Op: MOpRet})
+	}
+
+	// -----------------------------------------------------------------------
+	// 6. One-Shot Delimited Continuation / Fiber Runtime
+	// Cont struct (64B at stackTop):
+	//   +0:  parent_rsp
+	//   +8:  child_rsp
+	//   +16: state (0=running, 1=suspended, 2=done)
+	//   +24: val
+	//   +32: prev_cur_cont
+	if rt.NeedCont {
+		// _fc_rt_cont_start(rdi=fnPtr, rsi=argVal) -> rax=contPtr
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContStart)})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBX}) // 3 pushes => 16B aligned before call!
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 4160})
+		s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblAllocLinear)})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBX})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RSI})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
+
+		// rcx = stackTop = contPtr = rax + 4096
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 4096})
+		// Populate initial child stack frame below rcx
+		s.EmitM(MInst{Op: MOpMovLbl, DstK: MKReg, DstR: R8, Imm: i64(rt.LblContTrampoline)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R8, Disp: -8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R8, Disp: -16})  // RBX
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R8, Disp: -24})  // RBP
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RCX, Disp: -32}) // R12 = contPtr
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RDI, Disp: -40}) // R13 = fnPtr
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RSI, Disp: -48}) // R14 = argVal
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R8, Disp: -56})  // R15
+
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R9, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 56})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R9, Disp: 8}) // child_rsp
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R9, Disp: 16}) // state = suspended
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// _fc_rt_cont_trampoline: entered via ret from _fc_rt_cont_resume (rsp == stackTop, 16B aligned!)
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContTrampoline)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: R14})
+		s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: R13})
+		// Worker returned final result in RAX; R12 == contPtr
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 2})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R12, SrcR: R9, Disp: 16}) // state = done
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R12, SrcR: RAX, Disp: 24})
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R12, Disp: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: R9, Disp: 24}) // curCont = prev
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: R12, Disp: 0}) // rsp = parent_rsp
+		emitPopCallee6(s)
+		s.EmitM(MInst{Op: MOpRet})
+
+		// _fc_rt_cont_yield(rdi=yieldVal) -> rax=resumeVal
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContYield)})
+		emitPushCallee6(s)
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R11, SrcR: R10, Disp: 24}) // r11 = curCont
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: RSP, Disp: 8})  // child_rsp = rsp
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: R9, Disp: 16})  // state = suspended
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: RDI, Disp: 24}) // val = yieldVal
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R11, Disp: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: R9, Disp: 24})  // curCont = prev
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: R11, Disp: 0})  // rsp = parent_rsp
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDI})           // return yieldVal
+		emitPopCallee6(s)
+		s.EmitM(MInst{Op: MOpRet})
+
+		// _fc_rt_cont_resume(rdi=contPtr, rsi=resumeVal) -> rax=yieldOrRetVal
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContResume)})
+		emitPushCallee6(s)
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RSP, Disp: 0}) // parent_rsp = rsp
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R10, Disp: 24}) // prev = curCont
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: R9, Disp: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDI, Disp: 24}) // curCont = contPtr
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: R9, Disp: 16})  // state = running
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: RDI, Disp: 8})  // rsp = child_rsp
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RSI})           // return resumeVal to yield
+		emitPopCallee6(s)
+		s.EmitM(MInst{Op: MOpRet})
+	}
+}

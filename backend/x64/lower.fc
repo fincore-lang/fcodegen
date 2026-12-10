@@ -117,6 +117,39 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		s.BssLen += sz
 	}
 
+	// Pre-scan module for on-demand Zero-GC Perceus RC / Continuation runtime hooks
+	rt := RuntimeLabels{}
+	if !win64 {
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				op := m.Insts[blk.InstStart+ii].Op
+				if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+					rt.NeedAlloc = true
+				}
+				if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
+					rt.NeedCont = true
+				}
+			}
+		}
+		if rt.NeedAlloc || rt.NeedCont {
+			s.BssLen = (s.BssLen + 7) & ^u32(7)
+			rt.BssBase = s.BssLen
+			s.BssLen += 32
+			rt.LblAllocLinear = s.NewLabel()
+			rt.LblDealloc = s.NewLabel()
+			rt.LblRetain = s.NewLabel()
+			rt.LblRelease = s.NewLabel()
+			rt.LblIsUnique = s.NewLabel()
+		}
+		if rt.NeedCont {
+			rt.LblContStart = s.NewLabel()
+			rt.LblContYield = s.NewLabel()
+			rt.LblContResume = s.NewLabel()
+			rt.LblContTrampoline = s.NewLabel()
+		}
+	}
+
 	// Emit `_start` entry wrapper calling EntryFunc and exiting cleanly with its return value!
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount {
@@ -483,12 +516,74 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
 					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 					s.EmitM(MInst{Op: MOpRet})
+				} else if op == ir.OpAllocLinear && !win64 {
+					if ins.B != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})
+					} else {
+						sz := m.Types.SizeOf(ins.TypeID)
+						if sz < 16 { sz = 16 }
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: i64(sz)})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblAllocLinear)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpDealloc && !win64 {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblDealloc)})
+				} else if op == ir.OpRetain && !win64 {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRetain)})
+				} else if op == ir.OpRelease && !win64 {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRelease)})
+				} else if op == ir.OpIsUnique && !win64 {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblIsUnique)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpContStart && !win64 {
+					s.EmitM(MInst{Op: MOpMovFunc, DstK: MKReg, DstR: RDI, Imm: i64(ins.A)})
+					if ins.B != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.B)})
+					} else {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 0})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContStart)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpContYield && !win64 {
+					if ins.A != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					} else {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContYield)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpContResume && !win64 {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					if ins.B != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.B)})
+					} else {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 0})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContResume)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
 				} else if op == ir.OpUnreachable {
 					s.EmitM(MInst{Op: MOpUd2})
 				}
 			}
 		}
 	}
+
+	// Emit on-demand Zero-GC Perceus RC + Delimited Continuation runtime
+	EmitZeroGCRuntime(s, &rt)
 
 	// Apply ISLE peephole optimizations before encoding!
 	_ = ApplyISLE(s)

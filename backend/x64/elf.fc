@@ -85,6 +85,10 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), roVaddr+u64(fx.Target))
 		} else if fx.Kind == FixAbsBss64 {
 			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), bssVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
+			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fx.Target].StartOff))
+		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
+			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Labels[fx.Target]))
 		}
 	}
 	// Copy .rodata

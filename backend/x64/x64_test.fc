@@ -203,3 +203,67 @@ func TestX64SSE2FloatsSubWordFatPtrRegionAndDWARF4(t *testing.T) {
 		t.Error("per-instruction RUP TV failed on parity module (expected 3/3)")
 	}
 }
+
+func TestX64ZeroGCPerceusRCAndDelimitedContinuations(t *testing.T) {
+	m.Reset("rt_demo.fc", ir.LayoutX64())
+	p1 := [1]u32{ir.TyI64}
+	workerFn := m.AddFunc("worker", p1[:], ir.TyI64)
+	wb := m.AddBlock(workerFn, ir.HintNone)
+	wArg := m.FuncParamVal(workerFn, 0)
+	c5 := m.EmitConstInt(wb, ir.TyI64, 5)
+	y1 := m.EmitBin(wb, ir.BinAdd, ir.TyI64, wArg, c5)
+	resumed := m.NewVal(ir.TyI64)
+	m.Emit(wb, ir.Inst{Op: ir.OpContYield, Dst: resumed, TypeID: ir.TyI64, A: y1})
+	wRet := m.EmitBin(wb, ir.BinAdd, ir.TyI64, y1, resumed)
+	m.EmitRet(wb, wRet)
+
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+
+	// 1. Perceus RC + Slab Allocator
+	sz64 := m.EmitConstInt(mb, ir.TyI64, 64)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrLinear, true)
+	p := m.NewVal(ptrTy)
+	m.Emit(mb, ir.Inst{Op: ir.OpAllocLinear, Dst: p, TypeID: ptrTy, A: 1, B: sz64})
+	c9 := m.EmitConstInt(mb, ir.TyI64, 9)
+	m.Emit(mb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p, B: c9})
+	u1 := m.NewVal(ir.TyBool)
+	m.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u1, TypeID: ir.TyBool, A: p})
+	m.Emit(mb, ir.Inst{Op: ir.OpRetain, A: p, B: 1})
+	u2 := m.NewVal(ir.TyBool)
+	m.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u2, TypeID: ir.TyBool, A: p})
+	m.Emit(mb, ir.Inst{Op: ir.OpRelease, A: p, B: 1})
+	u3 := m.NewVal(ir.TyBool)
+	m.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u3, TypeID: ir.TyBool, A: p})
+	v := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyI64, A: p})
+	m.Emit(mb, ir.Inst{Op: ir.OpRelease, A: p, B: 1})
+
+	// 2. One-Shot Delimited Continuation
+	c10 := m.EmitConstInt(mb, ir.TyI64, 10)
+	c0 := m.EmitConstInt(mb, ir.TyI64, 0)
+	c17 := m.EmitConstInt(mb, ir.TyI64, 17)
+	cont := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpContStart, Dst: cont, TypeID: ir.TyRawPtr, A: workerFn, B: c10})
+	yv := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpContResume, Dst: yv, TypeID: ir.TyI64, A: cont, B: c0})
+	fv := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpContResume, Dst: fv, TypeID: ir.TyI64, A: cont, B: c17})
+
+	// Return (v + u1 + u3 - u2) + (yv + fv) == (9+1+1-0) + (15+32) == 58
+	s1 := m.EmitBin(mb, ir.BinAdd, ir.TyI64, v, u1)
+	s2 := m.EmitBin(mb, ir.BinAdd, ir.TyI64, s1, u3)
+	s3 := m.EmitBin(mb, ir.BinSub, ir.TyI64, s2, u2)
+	s4 := m.EmitBin(mb, ir.BinAdd, ir.TyI64, yv, fv)
+	tot := m.EmitBin(mb, ir.BinAdd, ir.TyI64, s3, s4)
+	m.EmitRet(mb, tot)
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("ELF64 with Zero-GC Perceus RC + Delimited Continuations failed")
+	}
+	if xSt.BssLen < 32 {
+		t.Error("expected runtime BSS segment >= 32 bytes")
+	}
+}

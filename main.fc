@@ -93,8 +93,65 @@ func main(io Stdio, fs FS, env Env) error {
 	if argc >= 2 { cmd = env.Arg(1) }
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fcodegen v0.4.0 (8 Zero-Toolchain Targets: x64 ELF64+DWARF4+SSE2/PE32+ ISLE+Alive2+RUP-TV, AArch64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\n"))
+		_ = io.WriteStdout(const []byte("fcodegen v0.5.0 (8 Zero-Toolchain Targets + On-Demand Zero-GC Perceus RC & Delimited Continuation Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
 		return nil
+	}
+	if ir.BytesEqStr(cb, "emit-x64-rt") && argc >= 3 {
+		gMod.Reset("rt_demo.fc", ir.LayoutX64())
+		p1 := [1]u32{ir.TyI64}
+		workerFn := gMod.AddFunc("worker", p1[:], ir.TyI64)
+		wb := gMod.AddBlock(workerFn, ir.HintNone)
+		wArg := gMod.FuncParamVal(workerFn, 0)
+		c5 := gMod.EmitConstInt(wb, ir.TyI64, 5)
+		y1 := gMod.EmitBin(wb, ir.BinAdd, ir.TyI64, wArg, c5)
+		resumed := gMod.NewVal(ir.TyI64)
+		gMod.Emit(wb, ir.Inst{Op: ir.OpContYield, Dst: resumed, TypeID: ir.TyI64, A: y1})
+		wRet := gMod.EmitBin(wb, ir.BinAdd, ir.TyI64, y1, resumed)
+		gMod.EmitRet(wb, wRet)
+
+		empty := [0]u32{}
+		mainFn := gMod.AddFunc("main", empty[:], ir.TyI64)
+		gMod.EntryFunc = i32(mainFn)
+		mb := gMod.AddBlock(mainFn, ir.HintNone)
+		sz64 := gMod.EmitConstInt(mb, ir.TyI64, 64)
+		ptrTy := gMod.Types.InternPtr(ir.TyI64, ir.AddrLinear, true)
+		p := gMod.NewVal(ptrTy)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpAllocLinear, Dst: p, TypeID: ptrTy, A: 1, B: sz64})
+		c9 := gMod.EmitConstInt(mb, ir.TyI64, 9)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p, B: c9})
+		u1 := gMod.NewVal(ir.TyBool)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u1, TypeID: ir.TyBool, A: p})
+		gMod.Emit(mb, ir.Inst{Op: ir.OpRetain, A: p, B: 1})
+		u2 := gMod.NewVal(ir.TyBool)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u2, TypeID: ir.TyBool, A: p})
+		gMod.Emit(mb, ir.Inst{Op: ir.OpRelease, A: p, B: 1})
+		u3 := gMod.NewVal(ir.TyBool)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpIsUnique, Dst: u3, TypeID: ir.TyBool, A: p})
+		v := gMod.NewVal(ir.TyI64)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyI64, A: p})
+		gMod.Emit(mb, ir.Inst{Op: ir.OpRelease, A: p, B: 1})
+
+		c10 := gMod.EmitConstInt(mb, ir.TyI64, 10)
+		c0 := gMod.EmitConstInt(mb, ir.TyI64, 0)
+		c17 := gMod.EmitConstInt(mb, ir.TyI64, 17)
+		cont := gMod.NewVal(ir.TyRawPtr)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpContStart, Dst: cont, TypeID: ir.TyRawPtr, A: workerFn, B: c10})
+		yv := gMod.NewVal(ir.TyI64)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpContResume, Dst: yv, TypeID: ir.TyI64, A: cont, B: c0})
+		fv := gMod.NewVal(ir.TyI64)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpContResume, Dst: fv, TypeID: ir.TyI64, A: cont, B: c17})
+
+		s1 := gMod.EmitBin(mb, ir.BinAdd, ir.TyI64, v, u1)
+		s2 := gMod.EmitBin(mb, ir.BinAdd, ir.TyI64, s1, u3)
+		s3 := gMod.EmitBin(mb, ir.BinSub, ir.TyI64, s2, u2)
+		s4 := gMod.EmitBin(mb, ir.BinAdd, ir.TyI64, yv, fv)
+		tot := gMod.EmitBin(mb, ir.BinAdd, ir.TyI64, s3, s4)
+		gMod.EmitRet(mb, tot)
+
+		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64WithSymbols(&gX64, &gMod) {
+			return fs.WriteFile(env.Arg(2), gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
 	}
 	if ir.BytesEqStr(cb, "emit-x64-parity") && argc >= 3 {
 		gMod.Reset("parity_demo.fc", ir.LayoutX64())

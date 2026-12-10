@@ -90,6 +90,9 @@ const (
 	MOpCvtSI2SD   u8 = 43 // cvtsi2sd xmm(DstR), r64(SrcR)
 	MOpCvtTSD2SI  u8 = 44 // cvttsd2si r64(DstR), xmm(SrcR)
 	MOpLoc        u8 = 45 // DWARF v4 debug source location: Disp=fileID, Imm=line
+	MOpCallLbl    u8 = 46 // call rel32 Lbl(Imm) (runtime helper call)
+	MOpMovFunc    u8 = 47 // movabs $func_vaddr(Imm), %dstR
+	MOpMovLbl     u8 = 48 // movabs $lbl_vaddr(Imm), %dstR
 
 	MaxMInsts   usize = 32768
 	MaxCodeBuf  usize = 262144
@@ -105,6 +108,8 @@ const (
 	FixPEImp     u8 = 3 // Win64 RIP-relative call to IAT slot 0 (ExitProcess)
 	FixAbsRo64   u8 = 4 // 64-bit vaddr of rodata offset
 	FixAbsBss64  u8 = 5 // 64-bit vaddr of bss offset
+	FixAbsFunc64 u8 = 6 // 64-bit vaddr of fMIR FuncID
+	FixAbsLbl64  u8 = 7 // 64-bit vaddr of local label ID
 )
 
 type MInst struct {
@@ -523,6 +528,25 @@ func (s *State) EncodeMInsts() {
 				s.Lines[s.LineCount] = LineEntry{CodeOff: s.CodeLen, FileID: u32(in.Disp), Line: u32(in.Imm)}
 				s.LineCount++
 			}
+		} else if op == MOpCallLbl {
+			s.emit1(0xE8)
+			s.addFixup(FixRel32Lbl, u32(in.Imm))
+		} else if op == MOpMovFunc {
+			s.emit1(rex(true, 0, in.DstR))
+			s.emit1(0xB8 + (in.DstR & 7))
+			if usize(s.FixupCount) < MaxFixups {
+				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsFunc64, Target: u32(in.Imm)}
+				s.FixupCount++
+			}
+			s.emit8(0)
+		} else if op == MOpMovLbl {
+			s.emit1(rex(true, 0, in.DstR))
+			s.emit1(0xB8 + (in.DstR & 7))
+			if usize(s.FixupCount) < MaxFixups {
+				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsLbl64, Target: u32(in.Imm)}
+				s.FixupCount++
+			}
+			s.emit8(0)
 		}
 	}
 
