@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout FinCore compiler
+        uses: actions/checkout@v4
+        with:
+          repository: fincore-lang/fincore
+          path: .fincore
+      - name: Build FinCore compiler
+        run: |
+          make -C .fincore finc
+          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
+      - name: Fetch deps, test all 8 backends, and execute live native ELF64 binaries
+        run: |
+          set -euo pipefail
+          finc version
+          finc get
+          FINC=finc make all
+          ./bin/fcodegen emit-x64-parity /tmp/fc_parity
+          chmod +x /tmp/fc_parity
+          set +e; /tmp/fc_parity; rc=$?; set -e; test "$rc" -eq 50
+          ./bin/fcodegen emit-x64-rt /tmp/fc_rt
+          chmod +x /tmp/fc_rt
+          set +e; /tmp/fc_rt; rc=$?; set -e; test "$rc" -eq 58
+          ./bin/fcodegen emit-x64-map-fmt /tmp/fc_map
+          chmod +x /tmp/fc_map
+          test "$(/tmp/fc_map)" = "map[7]=42 del[9]=0"
