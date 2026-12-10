@@ -91,7 +91,8 @@ func (w *State) Reset() {
 }
 
 func appendU8(buf []byte, ln *usize, v u8) {
-	if *ln < len(buf) { buf[*ln] = v; *ln++ }
+	n := *ln
+	if n < len(buf) { buf[n] = v; *ln = n + 1 }
 }
 
 func appendUleb(buf []byte, ln *usize, val u32) {
