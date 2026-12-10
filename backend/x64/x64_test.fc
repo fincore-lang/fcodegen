@@ -267,3 +267,49 @@ func TestX64ZeroGCPerceusRCAndDelimitedContinuations(t *testing.T) {
 		t.Error("expected runtime BSS segment >= 32 bytes")
 	}
 }
+
+func TestX64ZeroGCMapAndStdoutRuntime(t *testing.T) {
+	m.Reset("map_fmt_demo.go", ir.LayoutX64())
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyVoid)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+
+	noA := [0]u32{}
+	mp := m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapNew, ir.TyRawPtr, noA[:])
+	k7 := m.EmitConstInt(mb, ir.TyI64, 7)
+	v42 := m.EmitConstInt(mb, ir.TyI64, 42)
+	k9 := m.EmitConstInt(mb, ir.TyI64, 9)
+	v99 := m.EmitConstInt(mb, ir.TyI64, 99)
+	sA1 := [3]u32{mp, k7, v42}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapSet, ir.TyVoid, sA1[:])
+	sA2 := [3]u32{mp, k9, v99}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapSet, ir.TyVoid, sA2[:])
+	dA := [2]u32{mp, k9}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapDel, ir.TyVoid, dA[:])
+	gA1 := [2]u32{mp, k7}
+	got7 := m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapGet, ir.TyI64, gA1[:])
+	gA2 := [2]u32{mp, k9}
+	got9 := m.EmitDialect(mb, ir.DialectGo, ir.GoOpMapGet, ir.TyI64, gA2[:])
+
+	s1 := m.Strings.InternStr("map[7]=")
+	p1 := m.NewVal(ir.TyStr)
+	m.Emit(mb, ir.Inst{Op: ir.OpConstBytes, Dst: p1, TypeID: ir.TyStr, A: s1})
+	pa1 := [1]u32{p1}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintStr, ir.TyVoid, pa1[:])
+	pa2 := [1]u32{got7}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintInt, ir.TyVoid, pa2[:])
+	s2 := m.Strings.InternStr(" del[9]=")
+	p2 := m.NewVal(ir.TyStr)
+	m.Emit(mb, ir.Inst{Op: ir.OpConstBytes, Dst: p2, TypeID: ir.TyStr, A: s2})
+	pa3 := [1]u32{p2}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintStr, ir.TyVoid, pa3[:])
+	pa4 := [1]u32{got9}
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintInt, ir.TyVoid, pa4[:])
+	_ = m.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintNewline, ir.TyVoid, noA[:])
+	m.Emit(mb, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("ELF64 with Zero-GC Map + Stdout runtime failed")
+	}
+}

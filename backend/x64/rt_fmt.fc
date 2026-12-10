@@ -1,0 +1,107 @@
+// On-Demand Zero-Libc Linux Stdout Formatting Runtime (`backend/x64/rt_fmt.fc`).
+// Emits `_fc_rt_print_i64`, `_fc_rt_print_cstr`, and `_fc_rt_print_nl` directly
+// via raw Linux `write(1, buf, len)` syscall (nr=1).
+package x64 pure
+
+func emitFmtRuntime(s *State, rt const *RuntimeLabels) {
+	if !rt.NeedFmt {
+		return
+	}
+
+	// 1. _fc_rt_print_cstr(rdi=cstrPtr): compute strlen and write(1, ptr, len)
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblPrintStr)})
+	strDone := s.NewLabel()
+	strLoop := s.NewLabel()
+	strEmit := s.NewLabel()
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(strDone)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(strLoop)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RDI})
+	s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RDX})
+	s.EmitM(MInst{Op: MOpLoadW, Aux: 1, Pad: 0, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RCX, Disp: 0})
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(strEmit)})
+	s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 1})
+	s.EmitM(MInst{Op: MOpJmp, Imm: i64(strLoop)})
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(strEmit)})
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(strDone)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RDI})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+	s.EmitM(MInst{Op: MOpSyscall})
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(strDone)})
+	s.EmitM(MInst{Op: MOpRet})
+
+	// 2. _fc_rt_print_nl(): write(1, "\n", 1)
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblPrintNL)})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 16})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 10})
+	s.EmitM(MInst{Op: MOpStoreW, Aux: 1, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 0})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RSP})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 1})
+	s.EmitM(MInst{Op: MOpSyscall})
+	s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 16})
+	s.EmitM(MInst{Op: MOpRet})
+
+	// 3. _fc_rt_print_i64(rdi=val): format signed 64-bit decimal into stack buf and write(1, ...)
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblPrintInt)})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 32})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: RBP})  // write ptr moving down
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})    // isNeg = 0
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDI})
+
+	notNeg := s.NewLabel()
+	zeroCase := s.NewLabel()
+	digLoop := s.NewLabel()
+	afterDig := s.NewLabel()
+	doWrite := s.NewLabel()
+
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCGE, Imm: i64(notNeg)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 1})
+	s.EmitM(MInst{Op: MOpNeg, DstK: MKReg, DstR: RAX})
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(notNeg)})
+
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(zeroCase)})
+
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(digLoop)})
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(afterDig)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 10})
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 48})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 1})
+	s.EmitM(MInst{Op: MOpStoreW, Aux: 1, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RDX, Disp: 0})
+	s.EmitM(MInst{Op: MOpJmp, Imm: i64(digLoop)})
+
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(zeroCase)})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 48})
+	s.EmitM(MInst{Op: MOpStoreW, Aux: 1, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RCX, Disp: 0})
+
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(afterDig)})
+	s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
+	s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(doWrite)})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 45})
+	s.EmitM(MInst{Op: MOpStoreW, Aux: 1, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RCX, Disp: 0})
+
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(doWrite)})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RBP})
+	s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: R8})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: R8})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 1})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+	s.EmitM(MInst{Op: MOpSyscall})
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+	s.EmitM(MInst{Op: MOpRet})
+}

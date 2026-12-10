@@ -117,22 +117,31 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		s.BssLen += sz
 	}
 
-	// Pre-scan module for on-demand Zero-GC Perceus RC / Continuation runtime hooks
+	// Pre-scan module for on-demand Zero-GC Perceus RC / Continuation / Map / Fmt runtime hooks
 	rt := RuntimeLabels{}
 	if !win64 {
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
-				op := m.Insts[blk.InstStart+ii].Op
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
 				if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					rt.NeedAlloc = true
 				}
 				if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
 					rt.NeedCont = true
 				}
+				if op == ir.OpDialectOp && ins.Aux == ir.DialectGo {
+					if ins.A == ir.GoOpMapNew || ins.A == ir.GoOpMapGet || ins.A == ir.GoOpMapSet || ins.A == ir.GoOpMapDel {
+						rt.NeedMap = true
+					}
+					if ins.A == ir.GoOpPrintInt || ins.A == ir.GoOpPrintStr || ins.A == ir.GoOpPrintNewline {
+						rt.NeedFmt = true
+					}
+				}
 			}
 		}
-		if rt.NeedAlloc || rt.NeedCont {
+		if rt.NeedAlloc || rt.NeedCont || rt.NeedMap {
 			s.BssLen = (s.BssLen + 7) & ^u32(7)
 			rt.BssBase = s.BssLen
 			s.BssLen += 32
@@ -148,26 +157,46 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 			rt.LblContResume = s.NewLabel()
 			rt.LblContTrampoline = s.NewLabel()
 		}
+		if rt.NeedMap {
+			rt.LblMapNew = s.NewLabel()
+			rt.LblMapGet = s.NewLabel()
+			rt.LblMapSet = s.NewLabel()
+			rt.LblMapDel = s.NewLabel()
+		}
+		if rt.NeedFmt {
+			rt.LblPrintInt = s.NewLabel()
+			rt.LblPrintStr = s.NewLabel()
+			rt.LblPrintNL = s.NewLabel()
+		}
 	}
 
-	// Emit `_start` entry wrapper calling EntryFunc and exiting cleanly with its return value!
+	// Emit `_start` entry wrapper calling EntryFunc and exiting cleanly with its return value (or 0 if void)!
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount {
 		entryFn = u32(m.EntryFunc)
 	}
+	entryIsVoid := entryFn < m.FuncCount && m.Funcs[entryFn].RetTypeID == ir.TyVoid
 	s.EntryOff = 0
 
-	// _start prologue: align stack, call EntryFunc, exit(rax)
+	// _start prologue: align stack, call EntryFunc, exit(rax or 0)
 	if win64 {
 		// Win64: sub $40, %rsp; call entryFn; mov %rax, %rcx; call *__imp_ExitProcess(%rip)
 		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 40})
 		s.EmitM(MInst{Op: MOpCall, Imm: i64(entryFn)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		if entryIsVoid {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 0})
+		} else {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		}
 		// Emit placeholder for RIP-relative call to ExitProcess IAT (patched by pe.fc)
 	} else {
-		// Linux SysV: call entryFn; mov %rax, %rdi; mov $60, %rax; syscall
+		// Linux SysV: call entryFn; mov %rax/$0, %rdi; mov $60, %rax; syscall
 		s.EmitM(MInst{Op: MOpCall, Imm: i64(entryFn)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
+		if entryIsVoid {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+		} else {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
+		}
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
 		s.EmitM(MInst{Op: MOpSyscall})
 	}
@@ -574,6 +603,37 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContResume)})
 					if ins.Dst != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpDialectOp && ins.Aux == ir.DialectGo && !win64 {
+					if ins.A == ir.GoOpMapNew {
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblMapNew)})
+						if ins.Dst != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						}
+					} else if ins.A == ir.GoOpMapSet && ins.C >= 3 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(m.Args[ins.B+0])})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(m.Args[ins.B+1])})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDX, Disp: lc.slotOf(m.Args[ins.B+2])})
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblMapSet)})
+					} else if ins.A == ir.GoOpMapGet && ins.C >= 2 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(m.Args[ins.B+0])})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(m.Args[ins.B+1])})
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblMapGet)})
+						if ins.Dst != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						}
+					} else if ins.A == ir.GoOpMapDel && ins.C >= 2 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(m.Args[ins.B+0])})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(m.Args[ins.B+1])})
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblMapDel)})
+					} else if ins.A == ir.GoOpPrintInt && ins.C >= 1 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(m.Args[ins.B+0])})
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblPrintInt)})
+					} else if ins.A == ir.GoOpPrintStr && ins.C >= 1 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(m.Args[ins.B+0])})
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblPrintStr)})
+					} else if ins.A == ir.GoOpPrintNewline {
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblPrintNL)})
 					}
 				} else if op == ir.OpUnreachable {
 					s.EmitM(MInst{Op: MOpUd2})

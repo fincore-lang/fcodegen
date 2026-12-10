@@ -93,8 +93,51 @@ func main(io Stdio, fs FS, env Env) error {
 	if argc >= 2 { cmd = env.Arg(1) }
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fcodegen v0.5.0 (8 Zero-Toolchain Targets + On-Demand Zero-GC Perceus RC & Delimited Continuation Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
+		_ = io.WriteStdout(const []byte("fcodegen v0.6.0 (8 Zero-Toolchain Targets + Zero-GC Perceus RC, Continuations, Hash Map & Stdout Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
 		return nil
+	}
+	if ir.BytesEqStr(cb, "emit-x64-map-fmt") && argc >= 3 {
+		gMod.Reset("map_fmt_demo.go", ir.LayoutX64())
+		empty := [0]u32{}
+		mainFn := gMod.AddFunc("main", empty[:], ir.TyVoid)
+		gMod.EntryFunc = i32(mainFn)
+		mb := gMod.AddBlock(mainFn, ir.HintNone)
+		noA := [0]u32{}
+		mp := gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapNew, ir.TyRawPtr, noA[:])
+		k7 := gMod.EmitConstInt(mb, ir.TyI64, 7)
+		v42 := gMod.EmitConstInt(mb, ir.TyI64, 42)
+		k9 := gMod.EmitConstInt(mb, ir.TyI64, 9)
+		v99 := gMod.EmitConstInt(mb, ir.TyI64, 99)
+		sA1 := [3]u32{mp, k7, v42}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapSet, ir.TyVoid, sA1[:])
+		sA2 := [3]u32{mp, k9, v99}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapSet, ir.TyVoid, sA2[:])
+		dA := [2]u32{mp, k9}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapDel, ir.TyVoid, dA[:])
+		gA1 := [2]u32{mp, k7}
+		got7 := gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapGet, ir.TyI64, gA1[:])
+		gA2 := [2]u32{mp, k9}
+		got9 := gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpMapGet, ir.TyI64, gA2[:])
+		s1 := gMod.Strings.InternStr("map[7]=")
+		p1 := gMod.NewVal(ir.TyStr)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpConstBytes, Dst: p1, TypeID: ir.TyStr, A: s1})
+		pa1 := [1]u32{p1}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintStr, ir.TyVoid, pa1[:])
+		pa2 := [1]u32{got7}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintInt, ir.TyVoid, pa2[:])
+		s2 := gMod.Strings.InternStr(" del[9]=")
+		p2 := gMod.NewVal(ir.TyStr)
+		gMod.Emit(mb, ir.Inst{Op: ir.OpConstBytes, Dst: p2, TypeID: ir.TyStr, A: s2})
+		pa3 := [1]u32{p2}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintStr, ir.TyVoid, pa3[:])
+		pa4 := [1]u32{got9}
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintInt, ir.TyVoid, pa4[:])
+		_ = gMod.EmitDialect(mb, ir.DialectGo, ir.GoOpPrintNewline, ir.TyVoid, noA[:])
+		gMod.Emit(mb, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64WithSymbols(&gX64, &gMod) {
+			return fs.WriteFile(env.Arg(2), gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
 	}
 	if ir.BytesEqStr(cb, "emit-x64-rt") && argc >= 3 {
 		gMod.Reset("rt_demo.fc", ir.LayoutX64())
