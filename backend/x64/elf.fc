@@ -24,6 +24,23 @@ func put8(buf []byte, off usize, v u64) {
 	put4(buf, off, u32(v)); put4(buf, off+4, u32(v>>32))
 }
 
+func putSLEB128(buf []byte, pos usize, val i64) usize {
+	for step := u32(0); step < 12; step++ {
+		b := u8(val & 0x7F)
+		val = val >> 7
+		done := (val == 0 && (b & 0x40) == 0) || (val == -1 && (b & 0x40) != 0)
+		if !done {
+			b |= 0x80
+		}
+		put1(buf, pos, b)
+		pos++
+		if done {
+			break
+		}
+	}
+	return pos
+}
+
 func putShdr(buf []byte, off usize, name u32, shType u32, flags u64, addr u64, foff u64, size u64, link u32, info u32, align u64, entsize u64) {
 	put4(buf, off+0, name)
 	put4(buf, off+4, shType)
@@ -87,7 +104,7 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 
 		// .shstrtab
 		shstrOff := pos
-		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00"
+		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_line\x00"
 		for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
 		shstrLen := len(shstr)
 		pos += shstrLen
@@ -136,18 +153,84 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 		}
 		symtabLen := pos - symtabOff
 
-		// Section Headers (5 sections: null, .text, .strtab, .symtab, .shstrtab)
+		// Optional DWARF v4 .debug_line section
+		var dbgOff usize = 0
+		var dbgLen usize = 0
+		if s.LineCount > 0 && pos+256 < MaxOutBuf {
+			dbgOff = pos
+			put4(s.OutBuf[:], pos, 0); pos += 4 // unit_length placeholder
+			put2(s.OutBuf[:], pos, 4); pos += 2 // DWARF v4
+			hdrLenPos := pos
+			put4(s.OutBuf[:], pos, 0); pos += 4 // header_length placeholder
+			hdrStart := pos
+			put1(s.OutBuf[:], pos, 1); pos++ // min_inst_length
+			put1(s.OutBuf[:], pos, 1); pos++ // max_ops_per_inst (DWARF v4)
+			put1(s.OutBuf[:], pos, 1); pos++ // default_is_stmt
+			put1(s.OutBuf[:], pos, 0xFB); pos++ // line_base = -5
+			put1(s.OutBuf[:], pos, 14); pos++   // line_range = 14
+			put1(s.OutBuf[:], pos, 13); pos++   // opcode_base = 13
+			stdOps := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
+			for k := usize(0); k < 12; k++ { put1(s.OutBuf[:], pos, stdOps[k]); pos++ }
+			put1(s.OutBuf[:], pos, 0); pos++ // include_directories (empty)
+			// file_names[1]: module name
+			mn := m.Strings.Slice(m.NameStr)
+			if len(mn) == 0 {
+				defNm := "module.fmir"
+				for k := usize(0); k < len(defNm); k++ { put1(s.OutBuf[:], pos, defNm[k]); pos++ }
+			} else {
+				for k := usize(0); k < len(mn); k++ { put1(s.OutBuf[:], pos, mn[k]); pos++ }
+			}
+			put1(s.OutBuf[:], pos, 0); pos++ // NUL
+			put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
+			put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
+			put1(s.OutBuf[:], pos, 0); pos++ // size = 0
+			put1(s.OutBuf[:], pos, 0); pos++ // end of file_names
+			put4(s.OutBuf[:], hdrLenPos, u32(pos-hdrStart))
+
+			var prevLine i64 = 1
+			for li := u32(0); li < s.LineCount && pos+32 < MaxOutBuf; li++ {
+				le := s.Lines[li]
+				// DW_LNE_set_address (extended opcode 2, len 9)
+				put1(s.OutBuf[:], pos, 0); pos++
+				put1(s.OutBuf[:], pos, 9); pos++
+				put1(s.OutBuf[:], pos, 2); pos++
+				put8(s.OutBuf[:], pos, ELFBaseVaddr+ELFCodeOff+u64(le.CodeOff)); pos += 8
+				delta := i64(le.Line) - prevLine
+				if delta != 0 {
+					put1(s.OutBuf[:], pos, 3); pos++ // DW_LNS_advance_line
+					pos = putSLEB128(s.OutBuf[:], pos, delta)
+					prevLine = i64(le.Line)
+				}
+				put1(s.OutBuf[:], pos, 1); pos++ // DW_LNS_copy
+			}
+			// End sequence at end of .text
+			put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 9); pos++
+			put1(s.OutBuf[:], pos, 2); pos++
+			put8(s.OutBuf[:], pos, ELFBaseVaddr+ELFCodeOff+u64(s.CodeLen)); pos += 8
+			put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 1); pos++
+			put1(s.OutBuf[:], pos, 1); pos++ // DW_LNE_end_sequence
+			dbgLen = pos - dbgOff
+			put4(s.OutBuf[:], dbgOff, u32(dbgLen-4))
+		}
+
+		// Section Headers (5 or 6 sections: null, .text, .strtab, .symtab, .shstrtab [, .debug_line])
 		pos = (pos + 7) & ^usize(7)
 		shOff = u64(pos)
 		shNum = 5
+		if dbgLen > 0 { shNum = 6 }
 		shStrNdx = 4
-		if pos+5*64 <= MaxOutBuf {
+		if pos+usize(shNum)*64 <= MaxOutBuf {
 			for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
 			putShdr(s.OutBuf[:], pos+64, 1, 1, 6, ELFBaseVaddr+ELFCodeOff, ELFCodeOff, u64(s.CodeLen), 0, 0, 16, 0) // .text
 			putShdr(s.OutBuf[:], pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)                     // .strtab
 			putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)                   // .symtab
 			putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)                      // .shstrtab
-			total = pos + 5*64
+			if dbgLen > 0 {
+				putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0) // .debug_line
+			}
+			total = pos + usize(shNum)*64
 		}
 	}
 

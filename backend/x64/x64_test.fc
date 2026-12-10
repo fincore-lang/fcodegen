@@ -136,3 +136,70 @@ func TestCompileFMIRToELF64AndWindowsPE32Plus(t *testing.T) {
 		t.Error("per-instruction RUP translation validation failed")
 	}
 }
+
+func TestX64SSE2FloatsSubWordFatPtrRegionAndDWARF4(t *testing.T) {
+	m.Reset("parity_demo.fc", ir.LayoutX64())
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	b := m.AddBlock(mainFn, ir.HintNone)
+
+	// 1. DWARF v4 OpLoc markers (lines 10, 20, 30)
+	m.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 10, C: 1})
+
+	// 2. SSE2 f64 math: (3.5 * 10.0) + 7.0 == 42.0 -> i64(42)
+	f35 := m.EmitConstFloat(b, ir.TyF64, 3.5)
+	f10 := m.EmitConstFloat(b, ir.TyF64, 10.0)
+	f7 := m.EmitConstFloat(b, ir.TyF64, 7.0)
+	fProd := m.EmitBin(b, ir.BinFMul, ir.TyF64, f35, f10)
+	fSum := m.EmitBin(b, ir.BinFAdd, ir.TyF64, fProd, f7)
+	i42 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Dst: i42, TypeID: ir.TyI64, Aux: ir.CastFPToSI, A: fSum})
+
+	// 3. Scoped Region + Sub-word 1B/2B load/store + 16B FatPtr round-trip
+	m.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 20, C: 1})
+	regTok := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: regTok, TypeID: ir.TyI64, A: 1})
+	sz32 := m.EmitConstInt(b, ir.TyI64, 32)
+	ptrTy := m.Types.InternPtr(ir.TyU8, ir.AddrRegion, true)
+	rPtr := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: rPtr, TypeID: ptrTy, A: regTok, B: sz32, C: 1})
+	c5 := m.EmitConstInt(b, ir.TyU8, 5)
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: rPtr, B: c5, C: 0})
+	ld5 := m.NewVal(ir.TyU8)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: ld5, TypeID: ir.TyU8, A: rPtr, B: 0})
+
+	// FatPtr: data = rPtr, meta = 3 -> FatMeta should recover 3
+	c3 := m.EmitConstInt(b, ir.TyI64, 3)
+	fatTy := m.Types.InternSlice(ir.TyU8)
+	fp := m.NewVal(fatTy)
+	m.Emit(b, ir.Inst{Op: ir.OpFatMake, Dst: fp, TypeID: fatTy, A: rPtr, B: c3})
+	meta := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpFatMeta, Dst: meta, TypeID: ir.TyI64, A: fp})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: regTok})
+
+	// Final result: 42 + 5 + 3 = 50 (exercising BinAdd & BinSub for RUP TV too!)
+	m.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 30, C: 1})
+	t1 := m.EmitBin(b, ir.BinAdd, ir.TyI64, i42, ld5)
+	t2 := m.EmitBin(b, ir.BinAdd, ir.TyI64, t1, meta)
+	c0 := m.EmitConstInt(b, ir.TyI64, 0)
+	res := m.EmitBin(b, ir.BinSub, ir.TyI64, t2, c0)
+	m.EmitRet(b, res)
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("ELF64 with SSE2 + Sub-word + Region + FatPtr + DWARF4 failed")
+	}
+	if xSt.LineCount != 3 {
+		t.Error("expected 3 DWARF v4 line table entries")
+	}
+	// Verify ELF64 section count is 6 (includes .debug_line)
+	shNum := u16(xSt.OutBuf[60]) | (u16(xSt.OutBuf[61]) << 8)
+	if shNum != 6 {
+		t.Error("expected 6 ELF64 sections including .debug_line")
+	}
+	// Verify RUP translation validation passes for BOTH BinAdd and BinSub with 0 failures!
+	tvRep := x64.ValidateLoweringTV(&m, &bmcCtx)
+	if tvRep.CheckedOps != 3 || tvRep.ProvenRUP != 3 || tvRep.FailedOps != 0 {
+		t.Error("per-instruction RUP TV failed on parity module (expected 3/3)")
+	}
+}

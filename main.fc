@@ -93,8 +93,49 @@ func main(io Stdio, fs FS, env Env) error {
 	if argc >= 2 { cmd = env.Arg(1) }
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fcodegen v0.2.0 (8 Zero-Toolchain Targets: x64 ELF64/PE32+ ISLE+Alive2, AArch64 ELF64, RISC-V 64 ELF64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\n"))
+		_ = io.WriteStdout(const []byte("fcodegen v0.4.0 (8 Zero-Toolchain Targets: x64 ELF64+DWARF4+SSE2/PE32+ ISLE+Alive2+RUP-TV, AArch64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\n"))
 		return nil
+	}
+	if ir.BytesEqStr(cb, "emit-x64-parity") && argc >= 3 {
+		gMod.Reset("parity_demo.fc", ir.LayoutX64())
+		empty := [0]u32{}
+		mainFn := gMod.AddFunc("main", empty[:], ir.TyI64)
+		gMod.EntryFunc = i32(mainFn)
+		b := gMod.AddBlock(mainFn, ir.HintNone)
+		gMod.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 10, C: 1})
+		f35 := gMod.EmitConstFloat(b, ir.TyF64, 3.5)
+		f10 := gMod.EmitConstFloat(b, ir.TyF64, 10.0)
+		f7 := gMod.EmitConstFloat(b, ir.TyF64, 7.0)
+		fProd := gMod.EmitBin(b, ir.BinFMul, ir.TyF64, f35, f10)
+		fSum := gMod.EmitBin(b, ir.BinFAdd, ir.TyF64, fProd, f7)
+		i42 := gMod.NewVal(ir.TyI64)
+		gMod.Emit(b, ir.Inst{Op: ir.OpCast, Dst: i42, TypeID: ir.TyI64, Aux: ir.CastFPToSI, A: fSum})
+		gMod.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 20, C: 1})
+		regTok := gMod.NewVal(ir.TyI64)
+		gMod.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: regTok, TypeID: ir.TyI64, A: 1})
+		sz32 := gMod.EmitConstInt(b, ir.TyI64, 32)
+		ptrTy := gMod.Types.InternPtr(ir.TyU8, ir.AddrRegion, true)
+		rPtr := gMod.NewVal(ptrTy)
+		gMod.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: rPtr, TypeID: ptrTy, A: regTok, B: sz32, C: 1})
+		c5 := gMod.EmitConstInt(b, ir.TyU8, 5)
+		gMod.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: rPtr, B: c5, C: 0})
+		ld5 := gMod.NewVal(ir.TyU8)
+		gMod.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: ld5, TypeID: ir.TyU8, A: rPtr, B: 0})
+		c3 := gMod.EmitConstInt(b, ir.TyI64, 3)
+		fatTy := gMod.Types.InternSlice(ir.TyU8)
+		fp := gMod.NewVal(fatTy)
+		gMod.Emit(b, ir.Inst{Op: ir.OpFatMake, Dst: fp, TypeID: fatTy, A: rPtr, B: c3})
+		meta := gMod.NewVal(ir.TyI64)
+		gMod.Emit(b, ir.Inst{Op: ir.OpFatMeta, Dst: meta, TypeID: ir.TyI64, A: fp})
+		gMod.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: regTok})
+		gMod.Emit(b, ir.Inst{Op: ir.OpLoc, A: 1, B: 30, C: 1})
+		t1 := gMod.EmitBin(b, ir.BinAdd, ir.TyI64, i42, ld5)
+		res := gMod.EmitBin(b, ir.BinAdd, ir.TyI64, t1, meta)
+		gMod.EmitRet(b, res)
+		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64WithSymbols(&gX64, &gMod) {
+			return fs.WriteFile(env.Arg(2), gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
 	}
 	buildDemoModule()
 	if !ir.ValidateModule(&gMod).OK { return ErrIO }

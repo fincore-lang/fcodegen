@@ -75,8 +75,21 @@ const (
 	MOpUd2      u8 = 28
 	MOpCallReg  u8 = 29 // call *%reg (indirect call / closure)
 	MOpRepStosb u8 = 30 // rep stosb (zero-init)
-	MOpMovRo    u8 = 31 // movabs $rodata_vaddr(Imm), %dstR
-	MOpMovBss   u8 = 32 // movabs $bss_vaddr(Imm), %dstR
+	MOpMovRo      u8 = 31 // movabs $rodata_vaddr(Imm), %dstR
+	MOpMovBss     u8 = 32 // movabs $bss_vaddr(Imm), %dstR
+	MOpLoadW      u8 = 33 // Aux=width(1/2/4/8), Pad=1 signed, dst(reg) = *[srcR+Disp]
+	MOpStoreW     u8 = 34 // Aux=width(1/2/4/8), *[dstR+Disp] = src(reg)
+	MOpDiv        u8 = 35 // unsigned RDX:RAX / srcR -> RAX=quot, RDX=rem
+	MOpMovToXmm   u8 = 36 // movq xmm(DstR), r64(SrcR)
+	MOpMovFromXmm u8 = 37 // movq r64(DstR), xmm(SrcR)
+	MOpAddSD      u8 = 38 // addsd xmm(DstR), xmm(SrcR)
+	MOpSubSD      u8 = 39 // subsd xmm(DstR), xmm(SrcR)
+	MOpMulSD      u8 = 40 // mulsd xmm(DstR), xmm(SrcR)
+	MOpDivSD      u8 = 41 // divsd xmm(DstR), xmm(SrcR)
+	MOpUcomiSD    u8 = 42 // ucomisd xmm(DstR), xmm(SrcR)
+	MOpCvtSI2SD   u8 = 43 // cvtsi2sd xmm(DstR), r64(SrcR)
+	MOpCvtTSD2SI  u8 = 44 // cvttsd2si r64(DstR), xmm(SrcR)
+	MOpLoc        u8 = 45 // DWARF v4 debug source location: Disp=fileID, Imm=line
 
 	MaxMInsts   usize = 32768
 	MaxCodeBuf  usize = 262144
@@ -85,6 +98,7 @@ const (
 	MaxLabels   usize = 8192
 	MaxFixups   usize = 16384
 	MaxFuncs    usize = 512
+	MaxLines    usize = 4096
 
 	FixRel32Lbl  u8 = 1
 	FixRel32Func u8 = 2
@@ -118,6 +132,12 @@ type FuncSpan struct {
 	NameLen  u16
 }
 
+type LineEntry struct {
+	CodeOff u32
+	FileID  u32
+	Line    u32
+}
+
 type State struct {
 	MInsts     [MaxMInsts]MInst
 	MInstCount u32
@@ -141,6 +161,9 @@ type State struct {
 	FuncCount  u32
 	EntryOff   u32
 
+	Lines      [MaxLines]LineEntry
+	LineCount  u32
+
 	OutBuf     [MaxOutBuf]byte
 	OutLen     usize
 
@@ -156,6 +179,7 @@ func (s *State) Reset() {
 	s.FixupCount = 0
 	s.FuncCount = 0
 	s.EntryOff = 0
+	s.LineCount = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
 }
@@ -418,6 +442,87 @@ func (s *State) EncodeMInsts() {
 				s.FixupCount++
 			}
 			s.emit8(0)
+		} else if op == MOpLoadW {
+			w := in.Aux
+			signed := in.Pad != 0
+			if w == 1 {
+				s.emit1(rex(true, in.DstR, in.SrcR))
+				s.emit1(0x0F)
+				if signed { s.emit1(0xBE) } else { s.emit1(0xB6) }
+				s.emitModRMDisp(in.DstR, in.SrcR, in.Disp)
+			} else if w == 2 {
+				s.emit1(rex(true, in.DstR, in.SrcR))
+				s.emit1(0x0F)
+				if signed { s.emit1(0xBF) } else { s.emit1(0xB7) }
+				s.emitModRMDisp(in.DstR, in.SrcR, in.Disp)
+			} else if w == 4 {
+				if signed {
+					s.emit1(rex(true, in.DstR, in.SrcR))
+					s.emit1(0x63)
+					s.emitModRMDisp(in.DstR, in.SrcR, in.Disp)
+				} else {
+					if in.DstR >= 8 || in.SrcR >= 8 { s.emit1(rex(false, in.DstR, in.SrcR)) }
+					s.emit1(0x8B)
+					s.emitModRMDisp(in.DstR, in.SrcR, in.Disp)
+				}
+			} else {
+				s.emit1(rex(true, in.DstR, in.SrcR))
+				s.emit1(0x8B)
+				s.emitModRMDisp(in.DstR, in.SrcR, in.Disp)
+			}
+		} else if op == MOpStoreW {
+			w := in.Aux
+			if w == 1 {
+				if in.SrcR >= 4 || in.DstR >= 8 { s.emit1(rex(false, in.SrcR, in.DstR)) }
+				s.emit1(0x88)
+				s.emitModRMDisp(in.SrcR, in.DstR, in.Disp)
+			} else if w == 2 {
+				s.emit1(0x66)
+				if in.SrcR >= 8 || in.DstR >= 8 { s.emit1(rex(false, in.SrcR, in.DstR)) }
+				s.emit1(0x89)
+				s.emitModRMDisp(in.SrcR, in.DstR, in.Disp)
+			} else if w == 4 {
+				if in.SrcR >= 8 || in.DstR >= 8 { s.emit1(rex(false, in.SrcR, in.DstR)) }
+				s.emit1(0x89)
+				s.emitModRMDisp(in.SrcR, in.DstR, in.Disp)
+			} else {
+				s.emit1(rex(true, in.SrcR, in.DstR))
+				s.emit1(0x89)
+				s.emitModRMDisp(in.SrcR, in.DstR, in.Disp)
+			}
+		} else if op == MOpDiv {
+			s.emit1(rex(true, 0, in.SrcR))
+			s.emit1(0xF7)
+			s.emitModRMReg(6, in.SrcR)
+		} else if op == MOpMovToXmm {
+			s.emit1(0x66)
+			s.emit1(rex(true, in.DstR, in.SrcR))
+			s.emit1(0x0F); s.emit1(0x6E)
+			s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpMovFromXmm {
+			s.emit1(0x66)
+			s.emit1(rex(true, in.SrcR, in.DstR))
+			s.emit1(0x0F); s.emit1(0x7E)
+			s.emitModRMReg(in.SrcR, in.DstR)
+		} else if op == MOpAddSD {
+			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x58); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpSubSD {
+			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x5C); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpMulSD {
+			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x59); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpDivSD {
+			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x5E); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpUcomiSD {
+			s.emit1(0x66); s.emit1(0x0F); s.emit1(0x2E); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtSI2SD {
+			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2A); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtTSD2SI {
+			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpLoc {
+			if usize(s.LineCount) < MaxLines && in.Imm > 0 {
+				s.Lines[s.LineCount] = LineEntry{CodeOff: s.CodeLen, FileID: u32(in.Disp), Line: u32(in.Imm)}
+				s.LineCount++
+			}
 		}
 	}
 
