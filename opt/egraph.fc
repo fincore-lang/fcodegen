@@ -32,7 +32,7 @@ func RunEGraphRewrites(m *ir.Module, isConst const []bool, constVal const []i64)
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
-			if ins.Op != ir.OpBinary || ins.Dst == 0 {
+			if ins.Op != ir.OpBinary || ins.Dst == 0 || m.Types.IsFloat(ins.TypeID) {
 				continue
 			}
 			a := ins.A
@@ -83,19 +83,22 @@ func RunEGraphRewrites(m *ir.Module, isConst const []bool, constVal const []i64)
 					rewrites++
 					continue
 				}
-				// Strength reduction: x * (2^k) -> x << k (when shift const can be reused)
+				// Strength reduction: x * (2^k) -> x << k (only reusing a dominating const in the SAME function's entry block!)
 				if ins.Aux == ir.BinMul {
-					if sh, ok := isPow2I64(vb); ok {
-						// Find existing shift const value or create new const in-place?
-						// Re-use B only if we can rewrite B's const? No, B might be used elsewhere!
-						// Only strength-reduce if sh fits and we check a dedicated const value exists.
-						for ci := u32(0); ci < m.InstCount; ci++ {
-							if m.Insts[ci].Op == ir.OpConstInt && m.Insts[ci].A < m.ConstCount && m.Consts[m.Insts[ci].A] == i64(sh) && m.Insts[ci].Dst != 0 {
-								m.Insts[idx].Aux = ir.BinShl
-								m.Insts[idx].B = m.Insts[ci].Dst
-								m.AddProofFlags(blk.FuncID, idx, ir.PassEGraph, ir.PFShiftInRange)
-								rewrites++
-								break
+					if sh, ok := isPow2I64(vb); ok && blk.FuncID < m.FuncCount {
+						entryBid := m.Funcs[blk.FuncID].EntryBlock
+						if entryBid > 0 && entryBid < m.BlockCount {
+							eb := m.Blocks[entryBid]
+							lim := eb.InstStart + eb.InstCount
+							if entryBid == bi && idx < lim { lim = idx }
+							for ci := eb.InstStart; ci < lim; ci++ {
+								if m.Insts[ci].Op == ir.OpConstInt && m.Insts[ci].A < m.ConstCount && m.Consts[m.Insts[ci].A] == i64(sh) && m.Insts[ci].Dst != 0 {
+									m.Insts[idx].Aux = ir.BinShl
+									m.Insts[idx].B = m.Insts[ci].Dst
+									m.AddProofFlags(blk.FuncID, idx, ir.PassEGraph, ir.PFShiftInRange)
+									rewrites++
+									break
+								}
 							}
 						}
 					}

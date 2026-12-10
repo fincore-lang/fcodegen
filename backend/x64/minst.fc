@@ -29,6 +29,8 @@ const (
 	CCNE u8 = 5  // !=
 	CCBE u8 = 6  // unsigned <=
 	CCA  u8 = 7  // unsigned >
+	CCP  u8 = 10 // parity (unordered NaN after ucomisd)
+	CCNP u8 = 11 // not parity (ordered after ucomisd)
 	CCL  u8 = 12 // signed <
 	CCGE u8 = 13 // signed >=
 	CCLE u8 = 14 // signed <=
@@ -93,15 +95,26 @@ const (
 	MOpCallLbl    u8 = 46 // call rel32 Lbl(Imm) (runtime helper call)
 	MOpMovFunc    u8 = 47 // movabs $func_vaddr(Imm), %dstR
 	MOpMovLbl     u8 = 48 // movabs $lbl_vaddr(Imm), %dstR
+	MOpRepMovsb   u8 = 49 // cld; rep movsb (memcpy: rdi=dst, rsi=src, rcx=len)
+	MOpAddSS      u8 = 50 // addss xmm(DstR), xmm(SrcR)
+	MOpSubSS      u8 = 51 // subss xmm(DstR), xmm(SrcR)
+	MOpMulSS      u8 = 52 // mulss xmm(DstR), xmm(SrcR)
+	MOpDivSS      u8 = 53 // divss xmm(DstR), xmm(SrcR)
+	MOpUcomiSS    u8 = 54 // ucomiss xmm(DstR), xmm(SrcR)
+	MOpCvtSI2SS   u8 = 55 // cvtsi2ss xmm(DstR), r64(SrcR)
+	MOpCvtTSS2SI  u8 = 56 // cvttss2si r64(DstR), xmm(SrcR)
+	MOpCvtSD2SS   u8 = 57 // cvtsd2ss xmm(DstR), xmm(SrcR)
+	MOpCvtSS2SD   u8 = 58 // cvtss2sd xmm(DstR), xmm(SrcR)
+	MOpJmpReg     u8 = 59 // jmp *%reg (longjmp / computed jump)
 
-	MaxMInsts   usize = 32768
-	MaxCodeBuf  usize = 262144
-	MaxRoBuf    usize = 65536
-	MaxOutBuf   usize = 393216
-	MaxLabels   usize = 8192
-	MaxFixups   usize = 16384
-	MaxFuncs    usize = 512
-	MaxLines    usize = 4096
+	MaxMInsts   usize = 1048576
+	MaxCodeBuf  usize = 6 * 1024 * 1024
+	MaxRoBuf    usize = 1024 * 1024
+	MaxOutBuf   usize = 8 * 1024 * 1024
+	MaxLabels   usize = 262144
+	MaxFixups   usize = 524288
+	MaxFuncs    usize = 4096
+	MaxLines    usize = 65536
 
 	FixRel32Lbl  u8 = 1
 	FixRel32Func u8 = 2
@@ -152,8 +165,10 @@ type State struct {
 
 	RoBuf      [MaxRoBuf]byte
 	RoLen      u32
-	BssLen     u32
-	GlobOff    [512]u32
+	BssLen      u32
+	BssRetBuf   u32
+	BssProcArgs u32
+	GlobOff     [2048]u32
 
 	Labels     [MaxLabels]u32
 	LabelBound [MaxLabels]bool
@@ -430,7 +445,9 @@ func (s *State) EncodeMInsts() {
 			if in.SrcR >= 8 { s.emit1(0x41) }
 			s.emit1(0xFF); s.emitModRMReg(2, in.SrcR)
 		} else if op == MOpRepStosb {
-			s.emit1(0xF3); s.emit1(0xAA)
+			s.emit1(0xFC); s.emit1(0xF3); s.emit1(0xAA)
+		} else if op == MOpRepMovsb {
+			s.emit1(0xFC); s.emit1(0xF3); s.emit1(0xA4)
 		} else if op == MOpMovRo {
 			s.emit1(rex(true, 0, in.DstR))
 			s.emit1(0xB8 + (in.DstR & 7))
@@ -523,6 +540,27 @@ func (s *State) EncodeMInsts() {
 			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2A); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpCvtTSD2SI {
 			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpAddSS {
+			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x58); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpSubSS {
+			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x5C); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpMulSS {
+			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x59); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpDivSS {
+			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x5E); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpUcomiSS {
+			s.emit1(0x0F); s.emit1(0x2E); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtSI2SS {
+			s.emit1(0xF3); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2A); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtTSS2SI {
+			s.emit1(0xF3); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtSD2SS {
+			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x5A); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpCvtSS2SD {
+			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x5A); s.emitModRMReg(in.DstR, in.SrcR)
+		} else if op == MOpJmpReg {
+			if in.SrcR >= 8 { s.emit1(0x41) }
+			s.emit1(0xFF); s.emitModRMReg(4, in.SrcR)
 		} else if op == MOpLoc {
 			if usize(s.LineCount) < MaxLines && in.Imm > 0 {
 				s.Lines[s.LineCount] = LineEntry{CodeOff: s.CodeLen, FileID: u32(in.Disp), Line: u32(in.Imm)}

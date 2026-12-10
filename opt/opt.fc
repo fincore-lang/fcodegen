@@ -60,7 +60,7 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 				if ins.Op == ir.OpConstInt && ins.Dst != 0 && ins.A < m.ConstCount {
 					st.IsConst[ins.Dst] = true
 					st.ConstVal[ins.Dst] = m.Consts[ins.A]
-				} else if ins.Op == ir.OpCopy && ins.Dst != 0 && ins.A != 0 {
+				} else if ins.Op == ir.OpCopy && ins.Dst != 0 && ins.A != 0 && m.Types.SizeOf(m.ValType[ins.Dst]) == m.Types.SizeOf(m.ValType[ins.A]) {
 					st.CopyOf[ins.Dst] = ins.A
 				} else if ins.Op == ir.OpAssert && (ins.ProofFlags&ir.PFDischarged) != 0 {
 					// Statically verified obligation -> zero runtime check!
@@ -86,9 +86,15 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 				} else if op == ir.OpUnary || op == ir.OpCopy || op == ir.OpLoad || op == ir.OpCast || op == ir.OpCondBr || op == ir.OpAssert || op == ir.OpAssume {
 					na := resolveCopy(st, ins.A)
 					if na != ins.A { ins.A = na; changed = true }
-				} else if op == ir.OpReturn && ins.Aux >= 1 && ins.A != 0 {
+				} else if op == ir.OpReturn && ins.Aux == 1 && ins.A != 0 {
 					na := resolveCopy(st, ins.A)
 					if na != ins.A { ins.A = na; changed = true }
+				} else if op == ir.OpReturn && ins.Aux >= 2 {
+					for k := u32(0); k < ins.B; k++ {
+						av := m.Args[ins.A+k]
+						nv := resolveCopy(st, av)
+						if nv != av { m.Args[ins.A+k] = nv; changed = true }
+					}
 				} else if op == ir.OpSelect {
 					na := resolveCopy(st, ins.A)
 					nb := resolveCopy(st, ins.B)
@@ -112,7 +118,7 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
-				if ins.Op == ir.OpBinary && ins.Dst != 0 && st.IsConst[ins.A] && st.IsConst[ins.B] {
+				if ins.Op == ir.OpBinary && ins.Dst != 0 && !m.Types.IsFloat(ins.TypeID) && m.Types.SizeOf(ins.TypeID) == 8 && st.IsConst[ins.A] && st.IsConst[ins.B] {
 					a := st.ConstVal[ins.A]
 					b := st.ConstVal[ins.B]
 					var res i64 = 0
@@ -163,10 +169,10 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
-				if op == ir.OpNop || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpLoc {
+				if op == ir.OpNop || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpClosureEnv || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpLoc {
 					continue
 				}
-				if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+				if op == ir.OpCall || op == ir.OpCallIndirect || (op == ir.OpSyscall && ins.Aux == 0) || op == ir.OpDialectOp {
 					if op == ir.OpCallIndirect || op == ir.OpSyscall {
 						if ins.A < m.ValCount { st.UseCnt[ins.A]++ }
 					}
@@ -176,13 +182,31 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 					}
 					continue
 				}
-				if ins.A > 0 && ins.A < m.ValCount && op != ir.OpRegionEnter && op != ir.OpRegionExit {
+				if op == ir.OpSyscall && ins.Aux == 1 {
+					continue
+				}
+				if op == ir.OpReturn && ins.Aux >= 2 {
+					for k := u32(0); k < ins.B; k++ {
+						av := m.Args[ins.A+k]
+						if av < m.ValCount { st.UseCnt[av]++ }
+					}
+					continue
+				}
+				if op == ir.OpSwitch {
+					if ins.A < m.ValCount { st.UseCnt[ins.A]++ }
+					for k := u32(0); k < u32(ins.Aux); k++ {
+						cv := m.Args[ins.C+k*2]
+						if cv < m.ValCount { st.UseCnt[cv]++ }
+					}
+					continue
+				}
+				if ins.A > 0 && ins.A < m.ValCount && op != ir.OpRegionEnter && op != ir.OpRegionExit && op != ir.OpAllocLinear && op != ir.OpRegionAlloc && !(op == ir.OpContStart && ins.Aux == 0) {
 					st.UseCnt[ins.A]++
 				}
-				if (op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake) && ins.B > 0 && ins.B < m.ValCount {
+				if (op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy || op == ir.OpAllocLinear || op == ir.OpRegionAlloc || op == ir.OpContStart || (op == ir.OpContYield && ins.Aux == 1) || op == ir.OpContResume || op == ir.OpLongJmp || (op == ir.OpZeroInit && ins.Aux == 1)) && ins.B > 0 && ins.B < m.ValCount {
 					st.UseCnt[ins.B]++
 				}
-				if (op == ir.OpSelect || op == ir.OpFatMake) && ins.C > 0 && ins.C < m.ValCount {
+				if (op == ir.OpSelect || op == ir.OpFatMake || (op == ir.OpMemCopy && ins.Aux == 0) || (op == ir.OpContStart && ins.Aux == 1) || (op == ir.OpContYield && ins.Aux == 1)) && ins.C > 0 && ins.C < m.ValCount {
 					st.UseCnt[ins.C]++
 				}
 			}
