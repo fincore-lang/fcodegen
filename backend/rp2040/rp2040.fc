@@ -313,6 +313,26 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.thLdrSP(1, s.slotOf(ins.A))
 					s.thLdrSP(0, s.slotOf(ins.B))
 					s.thStrReg(0, 1)
+				} else if op == ir.OpUnary {
+					s.thLdrSP(0, s.slotOf(ins.A))
+					if ins.Aux == ir.UnNot {
+						tLbl := s.newLabel()
+						doneLbl := s.newLabel()
+						s.thCmpImm(0, 0)
+						s.thBcc(CondEQ, tLbl)
+						s.thMovImm(0, 0)
+						s.thB(doneLbl)
+						s.bindLabel(tLbl)
+						s.thMovImm(0, 1)
+						s.bindLabel(doneLbl)
+					} else if ins.Aux == ir.UnNeg {
+						s.thMovImm(1, 0)
+						s.thSubReg(0, 1, 0)
+					} else if ins.Aux == ir.UnBitNot {
+						s.loadConst32(1, -1)
+						s.thEor(0, 1)
+					}
+					s.thStrSP(0, s.slotOf(ins.Dst))
 				} else if op == ir.OpBinary {
 					s.thLdrSP(0, s.slotOf(ins.A))
 					s.thLdrSP(1, s.slotOf(ins.B))

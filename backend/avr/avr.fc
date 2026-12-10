@@ -267,6 +267,25 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.load16(30, s.addrOf(ins.A)) // Z = ptr
 					s.load16(24, s.addrOf(ins.B))
 					s.stZ(24); s.stdZ1(25)
+				} else if op == ir.OpUnary {
+					if ins.Aux == ir.UnNot {
+						s.load16(24, s.addrOf(ins.A))
+						s.ldi(22, 0); s.ldi(23, 0)
+						s.cp(24, 22); s.cpc(25, 23)
+						tLbl := s.newLabel()
+						doneLbl := s.newLabel()
+						s.brbs(BitZ, tLbl)
+						s.ldi(24, 0); s.ldi(25, 0); s.rjmp(doneLbl)
+						s.bindLabel(tLbl)
+						s.ldi(24, 1); s.ldi(25, 0)
+						s.bindLabel(doneLbl)
+						s.store16(s.addrOf(ins.Dst), 24)
+					} else if ins.Aux == ir.UnNeg {
+						s.load16(22, s.addrOf(ins.A))
+						s.ldi(24, 0); s.ldi(25, 0)
+						s.sub(24, 22); s.sbc(25, 23)
+						s.store16(s.addrOf(ins.Dst), 24)
+					}
 				} else if op == ir.OpBinary {
 					s.load16(24, s.addrOf(ins.A))
 					s.load16(22, s.addrOf(ins.B))
@@ -285,6 +304,12 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					} else if ins.Aux == ir.CmpSLt {
 						s.cp(24, 22); s.cpc(25, 23)
 						s.brbs(BitS, tLbl)
+					} else if ins.Aux == ir.CmpSGt {
+						s.cp(22, 24); s.cpc(23, 25)
+						s.brbs(BitS, tLbl)
+					} else if ins.Aux == ir.CmpSGe {
+						s.cp(24, 22); s.cpc(25, 23)
+						s.brbc(BitS, tLbl)
 					} else if ins.Aux == ir.CmpEq {
 						s.cp(24, 22); s.cpc(25, 23)
 						s.brbs(BitZ, tLbl)
