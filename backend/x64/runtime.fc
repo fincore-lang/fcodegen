@@ -167,10 +167,10 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		regFastZero := s.NewLabel()
 		regSlowMmap := s.NewLabel()
 
-		// Guard negative or overflowing sizes (> 256 MiB)
+		// Guard negative or overflowing sizes (> ~2 GiB)
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCL, Imm: i64(regTrap)})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0x10000000})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0x7FFF0000})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCG, Imm: i64(regTrap)})
 		// aligned = max(16, (rdi + 15) & -16)
 		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 15})
