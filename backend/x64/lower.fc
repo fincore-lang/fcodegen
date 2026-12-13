@@ -12,7 +12,7 @@ type LowerCtx struct {
 	ValExtraSz [ir.MaxVals]i32
 	ValIsConst [ir.MaxVals]bool
 	ValConst   [ir.MaxVals]i64
-	BlkLbl     [2048]u32
+	BlkLbl     [ir.MaxBlocks]u32
 	FrameSz    i32
 	EnvOff     i32
 	SretOff    i32
@@ -579,8 +579,11 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 		if win64 { frameSz += 32 } // shadow space
 		lc.FrameSz = frameSz
 
-		// Allocate labels for every block
-		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 2048; rel++ {
+		// Allocate labels for every block (fail loudly instead of dropping branches)
+		if usize(fn.BlockCount) > ir.MaxBlocks {
+			return false
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			lc.BlkLbl[rel] = s.NewLabel()
 		}
 
@@ -643,7 +646,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			bid := fn.BlockStart + rel
 			blk := m.Blocks[bid]
-			if usize(rel) < 2048 {
+			if usize(rel) < ir.MaxBlocks {
 				s.EmitM(MInst{Op: MOpLabel, Imm: i64(lc.BlkLbl[rel])})
 			}
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -1171,19 +1174,19 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						caseVal := m.Args[ins.C+ci*2]
 						caseBlk := m.Args[ins.C+ci*2+1]
 						trel := caseBlk - fn.BlockStart
-						if usize(trel) < 2048 {
+						if usize(trel) < ir.MaxBlocks {
 							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(caseVal)})
 							s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX})
 							s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(lc.BlkLbl[trel])})
 						}
 					}
 					drel := ins.B - fn.BlockStart
-					if usize(drel) < 2048 {
+					if usize(drel) < ir.MaxBlocks {
 						s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[drel])})
 					}
 				} else if op == ir.OpBr {
 					trel := ins.A - fn.BlockStart
-					if usize(trel) < 2048 {
+					if usize(trel) < ir.MaxBlocks {
 						s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[trel])})
 					}
 				} else if op == ir.OpCondBr {
@@ -1191,8 +1194,8 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
 					tRel := ins.B - fn.BlockStart
 					fRel := ins.C - fn.BlockStart
-					if usize(tRel) < 2048 { s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(lc.BlkLbl[tRel])}) }
-					if usize(fRel) < 2048 { s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[fRel])}) }
+					if usize(tRel) < ir.MaxBlocks { s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(lc.BlkLbl[tRel])}) }
+					if usize(fRel) < ir.MaxBlocks { s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[fRel])}) }
 				} else if op == ir.OpReturn {
 					retRegs := [4]u8{RAX, RDX, RCX, R8}
 					if ins.Aux == 1 && ins.A != 0 {
