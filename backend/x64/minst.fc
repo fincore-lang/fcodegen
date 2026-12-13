@@ -196,6 +196,14 @@ type State struct {
 	Lines      [MaxLines]LineEntry
 	LineCount  u32
 
+	DebugFiles     [512]u32
+	DebugFileLens  [512]u16
+	DebugFileCount u32
+	DebugCompOff   u32
+	DebugCompLen   u16
+	DebugStrBuf    [65536]byte
+	DebugStrLen    u32
+
 	OutBuf     [MaxOutBuf]byte
 	OutLen     usize
 
@@ -213,8 +221,55 @@ func (s *State) Reset() {
 	s.FuncCount = 0
 	s.EntryOff = 0
 	s.LineCount = 0
+	s.DebugFileCount = 0
+	s.DebugCompOff = 0
+	s.DebugCompLen = 0
+	s.DebugStrLen = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
+}
+
+func (s *State) appendDebugStr(data const []byte) (u32, u16) {
+	off := s.DebugStrLen
+	n := len(data)
+	if n > 65535 {
+		n = 65535
+	}
+	if usize(off)+n > len(s.DebugStrBuf) {
+		return 0, 0
+	}
+	for i := usize(0); i < n; i++ {
+		s.DebugStrBuf[usize(off)+i] = data[i]
+	}
+	s.DebugStrLen += u32(n)
+	return off, u16(n)
+}
+
+func (s *State) AddDebugFile(path const []byte) u32 {
+	if usize(s.DebugFileCount) >= len(s.DebugFiles) {
+		return 0
+	}
+	off, ln := s.appendDebugStr(path)
+	idx := s.DebugFileCount
+	s.DebugFiles[idx] = off
+	s.DebugFileLens[idx] = ln
+	s.DebugFileCount++
+	return idx + 1 // 1-based DWARF file index
+}
+
+func (s *State) SetDebugCompDir(dir const []byte) {
+	off, ln := s.appendDebugStr(dir)
+	s.DebugCompOff = off
+	s.DebugCompLen = ln
+}
+
+func (s *State) SetFuncDebugName(fi u32, name const []byte) {
+	if usize(fi) >= MaxFuncs {
+		return
+	}
+	off, ln := s.appendDebugStr(name)
+	s.Funcs[fi].NameOff = off
+	s.Funcs[fi].NameLen = ln
 }
 
 func (s *State) AddRodata(data const []byte) u32 {

@@ -204,16 +204,23 @@ func TestX64SSE2FloatsSubWordFatPtrRegionAndDWARF4(t *testing.T) {
 	res := m.EmitBin(b, ir.BinSub, ir.TyI64, t2, c0)
 	m.EmitRet(b, res)
 
-	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
-		t.Error("ELF64 with SSE2 + Sub-word + Region + FatPtr + DWARF4 failed")
+	if !x64.CompileModule(&m, &xSt, &lc, false) {
+		t.Error("CompileModule with SSE2 + Sub-word + Region + FatPtr + DWARF4 failed")
+	}
+	_ = xSt.AddDebugFile(const []byte("parity_demo.fc"))
+	_ = xSt.AddDebugFile(const []byte("helper.fc"))
+	xSt.SetDebugCompDir(const []byte("/tmp"))
+	xSt.SetFuncDebugName(mainFn, const []byte("main.main"))
+	if !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("LinkELF64WithSymbols with DWARF v4 failed")
 	}
 	if xSt.LineCount != 3 {
 		t.Error("expected 3 DWARF v4 line table entries")
 	}
-	// Verify ELF64 section count is 6 (includes .debug_line)
+	// Verify ELF64 section count is 8 (includes .debug_abbrev, .debug_info, .debug_line)
 	shNum := u16(xSt.OutBuf[60]) | (u16(xSt.OutBuf[61]) << 8)
-	if shNum != 6 {
-		t.Error("expected 6 ELF64 sections including .debug_line")
+	if shNum != 8 {
+		t.Error("expected 8 ELF64 sections including .debug_abbrev/.debug_info/.debug_line")
 	}
 	// Verify RUP translation validation passes for BOTH BinAdd and BinSub with 0 failures!
 	tvRep := x64.ValidateLoweringTV(&m, &bmcCtx)

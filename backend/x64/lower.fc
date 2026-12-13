@@ -454,6 +454,13 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 			s.Funcs[fi].StartOff = s.Labels[lbl]
 		}
 	}
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		endOff := s.CodeLen
+		if fi+1 < m.FuncCount && usize(fi+1) < MaxFuncs && s.Funcs[fi+1].StartOff > s.Funcs[fi].StartOff {
+			endOff = s.Funcs[fi+1].StartOff
+		}
+		s.Funcs[fi].EndOff = endOff
+	}
 	// Re-patch FixRel32Func now that s.Funcs[*].StartOff is populated!
 	for fi := u32(0); fi < s.FixupCount; fi++ {
 		fx := s.Fixups[fi]

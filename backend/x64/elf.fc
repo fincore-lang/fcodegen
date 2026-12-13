@@ -24,6 +24,38 @@ func put8(buf []byte, off usize, v u64) {
 	put4(buf, off, u32(v)); put4(buf, off+4, u32(v>>32))
 }
 
+func putULEB128(buf []byte, pos usize, val u64) usize {
+	for step := u32(0); step < 12; step++ {
+		b := u8(val & 0x7F)
+		val = val >> 7
+		if val != 0 {
+			b |= 0x80
+		}
+		put1(buf, pos, b)
+		pos++
+		if val == 0 {
+			break
+		}
+	}
+	return pos
+}
+
+func putBytesZ(buf []byte, pos usize, data const []byte) usize {
+	for i := usize(0); i < len(data); i++ {
+		put1(buf, pos+i, data[i])
+	}
+	put1(buf, pos+len(data), 0)
+	return pos + len(data) + 1
+}
+
+func putStrZ(buf []byte, pos usize, s string) usize {
+	for i := usize(0); i < len(s); i++ {
+		put1(buf, pos+i, s[i])
+	}
+	put1(buf, pos+len(s), 0)
+	return pos + len(s) + 1
+}
+
 func putSLEB128(buf []byte, pos usize, val i64) usize {
 	for step := u32(0); step < 12; step++ {
 		b := u8(val & 0x7F)
@@ -108,7 +140,7 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 
 		// .shstrtab
 		shstrOff := pos
-		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_line\x00"
+		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00"
 		for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
 		shstrLen := len(shstr)
 		pos += shstrLen
@@ -147,20 +179,100 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 		pos += 24
 		// Syms 2..: functions
 		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+			var fsz u64 = 0
+			if s.Funcs[fi].EndOff > s.Funcs[fi].StartOff {
+				fsz = u64(s.Funcs[fi].EndOff - s.Funcs[fi].StartOff)
+			}
 			put4(s.OutBuf[:], pos+0, fnNameIdx[fi])
 			put1(s.OutBuf[:], pos+4, 0x12)
 			put1(s.OutBuf[:], pos+5, 0)
 			put2(s.OutBuf[:], pos+6, 1)
 			put8(s.OutBuf[:], pos+8, ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fi].StartOff))
-			put8(s.OutBuf[:], pos+16, 0)
+			put8(s.OutBuf[:], pos+16, fsz)
 			pos += 24
 		}
 		symtabLen := pos - symtabOff
 
-		// Optional DWARF v4 .debug_line section
+		// Optional DWARF v4 .debug_abbrev, .debug_info, and .debug_line sections
+		var abbrevOff usize = 0
+		var abbrevLen usize = 0
+		var infoOff usize = 0
+		var infoLen usize = 0
 		var dbgOff usize = 0
 		var dbgLen usize = 0
-		if s.LineCount > 0 && pos+256 < MaxOutBuf {
+		if s.LineCount > 0 && pos+512 < MaxOutBuf {
+			// .debug_abbrev (DWARF v4: Abbrev 1 = DW_TAG_compile_unit, Abbrev 2 = DW_TAG_subprogram)
+			abbrevOff = pos
+			put1(s.OutBuf[:], pos, 1); pos++    // abbrev code 1
+			put1(s.OutBuf[:], pos, 0x11); pos++ // DW_TAG_compile_unit
+			put1(s.OutBuf[:], pos, 1); pos++    // DW_CHILDREN_yes
+			put1(s.OutBuf[:], pos, 0x25); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_producer (DW_FORM_string)
+			put1(s.OutBuf[:], pos, 0x13); pos++; put1(s.OutBuf[:], pos, 0x05); pos++ // DW_AT_language (DW_FORM_data2)
+			put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_name (DW_FORM_string)
+			put1(s.OutBuf[:], pos, 0x1B); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_comp_dir (DW_FORM_string)
+			put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_low_pc (DW_FORM_addr)
+			put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_high_pc (DW_FORM_addr)
+			put1(s.OutBuf[:], pos, 0x10); pos++; put1(s.OutBuf[:], pos, 0x17); pos++ // DW_AT_stmt_list (DW_FORM_sec_offset)
+			put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 2); pos++    // abbrev code 2
+			put1(s.OutBuf[:], pos, 0x2E); pos++ // DW_TAG_subprogram
+			put1(s.OutBuf[:], pos, 0); pos++    // DW_CHILDREN_no
+			put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_name (DW_FORM_string)
+			put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_low_pc (DW_FORM_addr)
+			put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_high_pc (DW_FORM_addr)
+			put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 0); pos++ // end of abbrev table
+			abbrevLen = pos - abbrevOff
+
+			// .debug_info (DWARF v4 CU + DW_TAG_subprogram per function)
+			infoOff = pos
+			put4(s.OutBuf[:], pos, 0); pos += 4 // unit_length placeholder
+			put2(s.OutBuf[:], pos, 4); pos += 2 // version = 4
+			put4(s.OutBuf[:], pos, 0); pos += 4 // debug_abbrev_offset = 0
+			put1(s.OutBuf[:], pos, 8); pos++    // address_size = 8
+			put1(s.OutBuf[:], pos, 1); pos++    // Abbrev 1: DW_TAG_compile_unit
+			pos = putStrZ(s.OutBuf[:], pos, "finc")
+			put2(s.OutBuf[:], pos, 0x000C); pos += 2 // DW_LANG_C99
+			if s.DebugFileCount > 0 {
+				fo := usize(s.DebugFiles[0])
+				fl := usize(s.DebugFileLens[0])
+				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
+			} else if mn := m.Strings.Slice(m.NameStr); len(mn) > 0 {
+				pos = putBytesZ(s.OutBuf[:], pos, mn)
+			} else {
+				pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+			}
+			if s.DebugCompLen > 0 {
+				co := usize(s.DebugCompOff)
+				cl := usize(s.DebugCompLen)
+				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[co:co+cl])
+			} else {
+				pos = putStrZ(s.OutBuf[:], pos, ".")
+			}
+			textVaddr := ELFBaseVaddr + ELFCodeOff
+			put8(s.OutBuf[:], pos, textVaddr); pos += 8
+			put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
+			put4(s.OutBuf[:], pos, 0); pos += 4 // DW_AT_stmt_list
+			for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs && pos+512 < MaxOutBuf; fi++ {
+				if s.Funcs[fi].EndOff <= s.Funcs[fi].StartOff {
+					continue
+				}
+				put1(s.OutBuf[:], pos, 2); pos++ // Abbrev 2: DW_TAG_subprogram
+				if s.Funcs[fi].NameLen > 0 {
+					no := usize(s.Funcs[fi].NameOff)
+					nl := usize(s.Funcs[fi].NameLen)
+					pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[no:no+nl])
+				} else {
+					pos = putBytesZ(s.OutBuf[:], pos, m.Strings.Slice(m.Funcs[fi].NameStr))
+				}
+				put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].StartOff)); pos += 8
+				put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].EndOff)); pos += 8
+			}
+			put1(s.OutBuf[:], pos, 0); pos++ // end of CU children
+			infoLen = pos - infoOff
+			put4(s.OutBuf[:], infoOff, u32(infoLen-4))
+
+			// .debug_line (DWARF v4 multi-file line number program)
 			dbgOff = pos
 			put4(s.OutBuf[:], pos, 0); pos += 4 // unit_length placeholder
 			put2(s.OutBuf[:], pos, 4); pos += 2 // DWARF v4
@@ -176,29 +288,56 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			stdOps := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
 			for k := usize(0); k < 12; k++ { put1(s.OutBuf[:], pos, stdOps[k]); pos++ }
 			put1(s.OutBuf[:], pos, 0); pos++ // include_directories (empty)
-			// file_names[1]: module name
-			mn := m.Strings.Slice(m.NameStr)
-			if len(mn) == 0 {
-				defNm := "module.fmir"
-				for k := usize(0); k < len(defNm); k++ { put1(s.OutBuf[:], pos, defNm[k]); pos++ }
+			if s.DebugFileCount > 0 {
+				for fi := u32(0); fi < s.DebugFileCount && pos+512 < MaxOutBuf; fi++ {
+					fo := usize(s.DebugFiles[fi])
+					fl := usize(s.DebugFileLens[fi])
+					pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
+					put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
+					put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
+					put1(s.OutBuf[:], pos, 0); pos++ // size = 0
+				}
 			} else {
-				for k := usize(0); k < len(mn); k++ { put1(s.OutBuf[:], pos, mn[k]); pos++ }
+				mn := m.Strings.Slice(m.NameStr)
+				if len(mn) == 0 {
+					pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+				} else {
+					pos = putBytesZ(s.OutBuf[:], pos, mn)
+				}
+				put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
+				put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
+				put1(s.OutBuf[:], pos, 0); pos++ // size = 0
 			}
-			put1(s.OutBuf[:], pos, 0); pos++ // NUL
-			put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
-			put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
-			put1(s.OutBuf[:], pos, 0); pos++ // size = 0
 			put1(s.OutBuf[:], pos, 0); pos++ // end of file_names
 			put4(s.OutBuf[:], hdrLenPos, u32(pos-hdrStart))
 
+			var prevFile u32 = 1
 			var prevLine i64 = 1
-			for li := u32(0); li < s.LineCount && pos+32 < MaxOutBuf; li++ {
+			var prevAddr u64 = 0
+			addrSet := false
+			for li := u32(0); li < s.LineCount && pos+48 < MaxOutBuf; li++ {
 				le := s.Lines[li]
+				addr := textVaddr + u64(le.CodeOff)
+				if addrSet && addr < prevAddr {
+					put1(s.OutBuf[:], pos, 0); pos++
+					put1(s.OutBuf[:], pos, 1); pos++
+					put1(s.OutBuf[:], pos, 1); pos++ // DW_LNE_end_sequence
+					prevFile = 1
+					prevLine = 1
+					addrSet = false
+				}
+				if le.FileID > 0 && le.FileID != prevFile {
+					put1(s.OutBuf[:], pos, 4); pos++ // DW_LNS_set_file
+					pos = putULEB128(s.OutBuf[:], pos, u64(le.FileID))
+					prevFile = le.FileID
+				}
 				// DW_LNE_set_address (extended opcode 2, len 9)
 				put1(s.OutBuf[:], pos, 0); pos++
 				put1(s.OutBuf[:], pos, 9); pos++
 				put1(s.OutBuf[:], pos, 2); pos++
-				put8(s.OutBuf[:], pos, ELFBaseVaddr+ELFCodeOff+u64(le.CodeOff)); pos += 8
+				put8(s.OutBuf[:], pos, addr); pos += 8
+				prevAddr = addr
+				addrSet = true
 				delta := i64(le.Line) - prevLine
 				if delta != 0 {
 					put1(s.OutBuf[:], pos, 3); pos++ // DW_LNS_advance_line
@@ -211,7 +350,7 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			put1(s.OutBuf[:], pos, 0); pos++
 			put1(s.OutBuf[:], pos, 9); pos++
 			put1(s.OutBuf[:], pos, 2); pos++
-			put8(s.OutBuf[:], pos, ELFBaseVaddr+ELFCodeOff+u64(s.CodeLen)); pos += 8
+			put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
 			put1(s.OutBuf[:], pos, 0); pos++
 			put1(s.OutBuf[:], pos, 1); pos++
 			put1(s.OutBuf[:], pos, 1); pos++ // DW_LNE_end_sequence
@@ -219,11 +358,11 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			put4(s.OutBuf[:], dbgOff, u32(dbgLen-4))
 		}
 
-		// Section Headers (5 or 6 sections: null, .text, .strtab, .symtab, .shstrtab [, .debug_line])
+		// Section Headers (5 without debug, 8 with DWARF: null, .text, .strtab, .symtab, .shstrtab [, .debug_abbrev, .debug_info, .debug_line])
 		pos = (pos + 7) & ^usize(7)
 		shOff = u64(pos)
 		shNum = 5
-		if dbgLen > 0 { shNum = 6 }
+		if dbgLen > 0 { shNum = 8 }
 		shStrNdx = 4
 		if pos+usize(shNum)*64 <= MaxOutBuf {
 			for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
@@ -232,7 +371,9 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)                   // .symtab
 			putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)                      // .shstrtab
 			if dbgLen > 0 {
-				putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0) // .debug_line
+				putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0) // .debug_abbrev
+				putShdr(s.OutBuf[:], pos+384, 47, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)     // .debug_info
+				putShdr(s.OutBuf[:], pos+448, 59, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0)       // .debug_line
 			}
 			total = pos + usize(shNum)*64
 		}
