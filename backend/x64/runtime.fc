@@ -21,6 +21,7 @@ type RuntimeLabels struct {
 	NeedThreadSpawn   bool
 	NeedMap           bool
 	NeedFmt           bool
+	NeedWinSyscall    bool
 	LblRegionEnter    u32
 	LblRegionAlloc    u32
 	LblRegionExit     u32
@@ -44,6 +45,7 @@ type RuntimeLabels struct {
 	LblPrintInt       u32
 	LblPrintStr       u32
 	LblPrintNL        u32
+	LblWinSyscall     u32
 }
 
 func emitPushCallee6(s *State) {
@@ -115,7 +117,7 @@ func emitSpinUnlock(s *State, lockAddr i64) {
 //   +32: initial static BSS chunk header (prev=+0, next=+8, end=+16, prevCur=+24) + payload
 // R15 carries the active continuation. Each stack saves its own R15 on suspension.
 func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
-	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedMap && !rt.NeedFmt {
+	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedMap && !rt.NeedFmt && !rt.NeedWinSyscall {
 		return
 	}
 	bss := i64(rt.BssBase)
@@ -228,24 +230,34 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: R9, Disp: 0})
 		s.EmitM(MInst{Op: MOpJmp, Imm: i64(regFastZero)})
 
-		// Slow path: Win64 traps cleanly on fixed BSS overflow; Linux mmaps a reusable chunk
+		// Slow path: allocate a reusable overflow chunk via VirtualAlloc (Win64) or mmap (Linux)
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(regSlowMmap)})
+		regMapSzOk := s.NewLabel()
+		regNoPrev := s.NewLabel()
+		regLinked := s.NewLabel()
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 32 + 4095})
+		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: -4096})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: RegionInitBytes})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCAE, Imm: i64(regMapSzOk)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: RegionInitBytes})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(regMapSzOk)})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R8})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
 		if win64 {
-			s.EmitM(MInst{Op: MOpJmp, Imm: i64(regTrap)})
+			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+			s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
+			s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 32})
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RCX})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RSI})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0x3000})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0x04})
+			s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpVirtualAlloc})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 		} else {
-			regMapSzOk := s.NewLabel()
-			regNoPrev := s.NewLabel()
-			regLinked := s.NewLabel()
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RDI})
-			s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 32 + 4095})
-			s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: -4096})
-			s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: RegionInitBytes})
-			s.EmitM(MInst{Op: MOpJcc, Aux: CCAE, Imm: i64(regMapSzOk)})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: RegionInitBytes})
-			s.EmitM(MInst{Op: MOpLabel, Imm: i64(regMapSzOk)})
-			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
-			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R8})
-			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 9})
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 3})
@@ -253,37 +265,37 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: -1})
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
 			s.EmitM(MInst{Op: MOpSyscall})
-			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RSI})
-			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R8})
-			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
-			s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
-			s.EmitM(MInst{Op: MOpJcc, Aux: CCLE, Imm: i64(regTrap)})
-			emitLoadRegionState(s, rbss, false)
-			// Link chunk header: handle both first fiber chunk (R8 == 0) and overflow chunk (R8 != 0)
-			s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0})
-			s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(regNoPrev)})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R8, Disp: 8})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: R8, Disp: 0})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 8})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RAX, Disp: 8})
-			s.EmitM(MInst{Op: MOpJmp, Imm: i64(regLinked)})
-			s.EmitM(MInst{Op: MOpLabel, Imm: i64(regNoPrev)})
-			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RCX})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 0})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 8})
-			s.EmitM(MInst{Op: MOpLabel, Imm: i64(regLinked)})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
-			s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RSI})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RDX, Disp: 16})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDX, SrcR: R10, Disp: 8})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RDX, Disp: 24})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
-			s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 32})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
-			s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDI})
-			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDX, Disp: 8})
-			s.EmitM(MInst{Op: MOpRet})
 		}
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RSI})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R8})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCLE, Imm: i64(regTrap)})
+		emitLoadRegionState(s, rbss, win64)
+		// Link chunk header: handle both first fiber chunk (R8 == 0) and overflow chunk (R8 != 0)
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(regNoPrev)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R8, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: R8, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RAX, Disp: 8})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(regLinked)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(regNoPrev)})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RCX, Disp: 8})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(regLinked)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RSI})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RDX, Disp: 16})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDX, SrcR: R10, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RAX, SrcR: RDX, Disp: 24})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDX, Disp: 8})
+		s.EmitM(MInst{Op: MOpRet})
 
 		// Zero-init reused region memory before returning
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(regFastZero)})
@@ -337,7 +349,7 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 
 	// -----------------------------------------------------------------------
 	// 1. Thread-safe _fc_rt_alloc_linear(rdi=size) -> rax=ptr (16B header: [-16]=rc=1, [-8]=size)
-	if !win64 && (rt.NeedAlloc || rt.NeedCont || rt.NeedMap) {
+	if rt.NeedAlloc || rt.NeedCont || rt.NeedContExt || rt.NeedMap {
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblAllocLinear)})
 		minOK := s.NewLabel()
 		flSkip := s.NewLabel()
@@ -416,13 +428,27 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R11})
 		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 9})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 3})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R10, Imm: 0x22})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: -1})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
-		s.EmitM(MInst{Op: MOpSyscall})
+		if win64 {
+			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+			s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
+			s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 32})
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RCX})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RSI})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0x3000})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0x04})
+			s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpVirtualAlloc})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+		} else {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 9})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 3})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R10, Imm: 0x22})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: -1})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
+			s.EmitM(MInst{Op: MOpSyscall})
+		}
 		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RSI})
 		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R11})
 		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
@@ -501,19 +527,33 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSI, SrcR: RDI, Disp: -8})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 65536})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCB, Imm: i64(dePush)})
-		// Large block: verify page alignment of (ptr - 16), then munmap(ptr-16, pageAlign(sz+16))
+		// Large block: verify page alignment of (ptr - 16), then VirtualFree (Win64) or munmap (Linux)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 16})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
 		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 4095})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 0})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(dePush)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 16 + 4095})
-		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: -4096})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 11}) // SYS_munmap
-		s.EmitM(MInst{Op: MOpSyscall})
-		s.EmitM(MInst{Op: MOpRet})
+		if win64 {
+			s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+			s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
+			s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 32})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDX})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0x8000})
+			s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpVirtualFree})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+			s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+			s.EmitM(MInst{Op: MOpRet})
+		} else {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
+			s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: 16 + 4095})
+			s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSI, Imm: -4096})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 11}) // SYS_munmap
+			s.EmitM(MInst{Op: MOpSyscall})
+			s.EmitM(MInst{Op: MOpRet})
+		}
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(dePush)})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: RDI})
 		emitSpinLock(s, bss+24)
@@ -747,4 +787,92 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 
 	// 8. Zero-Libc Linux Stdout Formatting Runtime
 	emitFmtRuntime(s, rt)
+
+	// 9. Win64 Kernel32 Syscall Adapter (_fc_rt_win_syscall)
+	// Translates core Linux-convention OpSyscall traps on Windows x64:
+	//   nr == 1 (write):       GetStdHandle(-11/-12) + WriteFile(h, buf, len, &written, NULL)
+	//   nr == 60/231 (exit):   ExitProcess(code)
+	//   nr == 35 (nanosleep):  Sleep(sec*1000 + nsec/1000000)
+	//   others:                return -38 (-ENOSYS)
+	if win64 && rt.NeedWinSyscall {
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblWinSyscall)})
+		tryExit := s.NewLabel()
+		trySleep := s.NewLabel()
+		doExit := s.NewLabel()
+		unsup := s.NewLabel()
+		winRet := s.NewLabel()
+		useStderr := s.NewLabel()
+		gotHandle := s.NewLabel()
+		writeFail := s.NewLabel()
+
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 64})
+
+		// SYS_write (1): rdi=fd, rsi=ptr, rdx=len
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(tryExit)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RSI, Disp: 48})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RDX, Disp: 56})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 2})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(useStderr)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: -11}) // STD_OUTPUT_HANDLE
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(gotHandle)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(useStderr)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: -12}) // STD_ERROR_HANDLE
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(gotHandle)})
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpGetStdHandle})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDX, SrcR: RSP, Disp: 48})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R8, SrcR: RSP, Disp: 56})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 32}) // lpOverlapped = NULL
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 40}) // written = 0
+		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: RSP, Disp: 40})  // &written
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpWriteFile})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(writeFail)})
+		s.EmitM(MInst{Op: MOpLoadW, Aux: 4, Pad: 0, DstR: RAX, SrcR: RSP, Disp: 40})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(writeFail)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -1})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
+
+		// SYS_exit (60) / SYS_exit_group (231): rdi=code
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(tryExit)})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(doExit)})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 231})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(trySleep)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(doExit)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpExitProcess})
+		s.EmitM(MInst{Op: MOpUd2})
+
+		// SYS_nanosleep (35): rdi=&timespec{sec, nsec}
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(trySleep)})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 35})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(unsup)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: 0})
+		s.EmitM(MInst{Op: MOpImul, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1000})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: 8})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 1000000})
+		s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: R8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpSleep})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
+
+		// Unsupported syscall -> -38 (-ENOSYS)
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(unsup)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -38})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(winRet)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+		s.EmitM(MInst{Op: MOpRet})
+	}
 }

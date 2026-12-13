@@ -382,18 +382,73 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 		t.Error("Win64 fixed-BSS region arena compilation failed")
 	}
 
-	// 2. Win64 must explicitly reject unsupported OpAllocLinear instead of silently dropping it!
-	m.Reset("win64_no_heap", ir.LayoutX64())
+	// 2. Win64 now supports full OpAllocLinear / OpDealloc / OpSyscall (VirtualAlloc/VirtualFree/WriteFile)
+	//    and patches all 4 PE32+ sections (.text, .rdata, .bss, .idata) + FixPEImp/FixAbsRo64/FixAbsBss64!
+	m.Reset("win64_full_pe", ir.LayoutX64())
 	fid2 := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid2)
 	b2 := m.AddBlock(fid2, ir.HintNone)
 	sz2 := m.EmitConstInt(b2, ir.TyI64, 64)
 	hp := m.NewVal(ir.TyRawPtr)
 	m.Emit(b2, ir.Inst{Op: ir.OpAllocLinear, Dst: hp, TypeID: ir.TyRawPtr, A: 1, B: sz2})
+	m.Emit(b2, ir.Inst{Op: ir.OpDealloc, A: hp})
+	sid := m.Strings.InternStr("hi\n")
+	sv := m.NewVal(ir.TyStr)
+	m.Emit(b2, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
+	pStr := m.NewVal(ir.TyRawPtr)
+	m.Emit(b2, ir.Inst{Op: ir.OpFatData, Dst: pStr, TypeID: ir.TyRawPtr, A: sv})
+	nr1 := m.EmitConstInt(b2, ir.TyI64, 1)
+	fd1 := m.EmitConstInt(b2, ir.TyI64, 1)
+	ln3 := m.EmitConstInt(b2, ir.TyI64, 3)
+	as := m.ArgCount; m.AddArg(fd1); m.AddArg(pStr); m.AddArg(ln3)
+	wr := m.NewVal(ir.TyI64)
+	m.Emit(b2, ir.Inst{Op: ir.OpSyscall, Dst: wr, TypeID: ir.TyI64, A: nr1, B: as, C: 3})
 	z2 := m.EmitConstInt(b2, ir.TyI64, 0)
 	m.EmitRet(b2, z2)
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Win64 full PE32+ runtime compilation/linking failed")
+	}
+	// Verify 4 sections in COFF header at 0x80+6
+	if xSt.OutBuf[0x86] != 4 || xSt.OutBuf[0x87] != 0 {
+		t.Error("PE32+ must emit 4 sections (.text, .rdata, .bss, .idata)")
+	}
+	// Verify FixPEImp, FixAbsRo64, FixAbsBss64 were actually emitted and patched non-zero
+	sawImp := false; sawRo := false; sawBss := false
+	for fi := u32(0); fi < xSt.FixupCount; fi++ {
+		fx := xSt.Fixups[fi]
+		off := usize(x64.PEHeaderSize) + usize(fx.CodeOff)
+		if fx.Kind == x64.FixPEImp {
+			sawImp = true
+			if xSt.OutBuf[off] == 0 && xSt.OutBuf[off+1] == 0 && xSt.OutBuf[off+2] == 0 && xSt.OutBuf[off+3] == 0 {
+				t.Error("unpatched FixPEImp in PE32+")
+			}
+		} else if fx.Kind == x64.FixAbsRo64 {
+			sawRo = true
+			if xSt.OutBuf[off+4] != 1 { // ImageBase high byte 0x00000001_4000xxxx
+				t.Error("unpatched FixAbsRo64 in PE32+")
+			}
+		} else if fx.Kind == x64.FixAbsBss64 {
+			sawBss = true
+			if xSt.OutBuf[off+4] != 1 {
+				t.Error("unpatched FixAbsBss64 in PE32+")
+			}
+		}
+	}
+	if !sawImp || !sawRo || !sawBss {
+		t.Error("expected FixPEImp, FixAbsRo64, and FixAbsBss64 fixups in Win64 PE32+ binary")
+	}
+
+	// 3. Win64 still explicitly rejects unsupported OpContStart instead of silently dropping it!
+	m.Reset("win64_no_cont", ir.LayoutX64())
+	fid3 := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid3)
+	b3 := m.AddBlock(fid3, ir.HintNone)
+	c3 := m.NewVal(ir.TyRawPtr)
+	m.Emit(b3, ir.Inst{Op: ir.OpContStart, Dst: c3, TypeID: ir.TyRawPtr, A: fid3})
+	z3 := m.EmitConstInt(b3, ir.TyI64, 0)
+	m.EmitRet(b3, z3)
 	if x64.CompileModule(&m, &xSt, &lc, true) {
-		t.Error("Win64 must explicitly reject unsupported OpAllocLinear")
+		t.Error("Win64 must explicitly reject unsupported OpContStart")
 	}
 }
 

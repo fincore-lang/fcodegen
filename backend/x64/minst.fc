@@ -107,6 +107,16 @@ const (
 	MOpCvtSS2SD   u8 = 58 // cvtss2sd xmm(DstR), xmm(SrcR)
 	MOpJmpReg     u8 = 59 // jmp *%reg (longjmp / computed jump)
 	MOpAtomic     u8 = 60 // [RCX], operand RDX, expected/result RAX, scratch R8
+	MOpCallImp    u8 = 61 // Win64 RIP-relative indirect call to PE IAT slot (Imm = PEImp*)
+
+	PEImpExitProcess  i64 = 0 // void ExitProcess(u32 code)
+	PEImpGetStdHandle i64 = 1 // HANDLE GetStdHandle(i32 nStdHandle)
+	PEImpWriteFile    i64 = 2 // BOOL WriteFile(HANDLE, ptr, u32, ptr, ptr)
+	PEImpVirtualAlloc i64 = 3 // ptr VirtualAlloc(ptr, usize, u32, u32)
+	PEImpVirtualFree  i64 = 4 // BOOL VirtualFree(ptr, usize, u32)
+	PEImpCreateThread i64 = 5 // HANDLE CreateThread(ptr, usize, ptr, ptr, u32, ptr)
+	PEImpSleep        i64 = 6 // void Sleep(u32 ms)
+	PEImpCount        usize = 7
 
 	MaxMInsts   usize = 1048576
 	MaxCodeBuf  usize = 6 * 1024 * 1024
@@ -572,6 +582,11 @@ func (s *State) EncodeMInsts() {
 		} else if op == MOpCallLbl {
 			s.emit1(0xE8)
 			s.addFixup(FixRel32Lbl, u32(in.Imm))
+		} else if op == MOpCallImp {
+			// call *disp32(%rip) -> FF 15 <rel32>, patched by LinkPE32Plus to IAT[Target]
+			s.emit1(0xFF)
+			s.emit1(0x15)
+			s.addFixup(FixPEImp, u32(in.Imm))
 		} else if op == MOpMovFunc {
 			s.emit1(rex(true, 0, in.DstR))
 			s.emit1(0xB8 + (in.DstR & 7))

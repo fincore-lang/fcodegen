@@ -146,10 +146,12 @@ func emitCallArgs(m const *ir.Module, s *State, lc *LowerCtx, argStart u32, argC
 		w := u32(valByteSize(m, av) / 8)
 		totalWords += w
 	}
+	var shadow i32 = 0
+	if win64 { shadow = 32 }
 	var stackBytes i32 = 0
 	if totalWords > regLim {
 		extra := i32(totalWords - regLim)
-		stackBytes = (extra*8 + 15) & ^i32(15)
+		stackBytes = (shadow + extra*8 + 15) & ^i32(15)
 		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
 	}
 	// Populate stack args first (words >= regLim), then register args (words < regLim)
@@ -161,7 +163,7 @@ func emitCallArgs(m const *ir.Module, s *State, lc *LowerCtx, argStart u32, argC
 		for wi := u32(0); wi < nw; wi++ {
 			if wIdx >= regLim {
 				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: baseOff + i32(wi*8)})
-				s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: i32((wIdx - regLim) * 8)})
+				s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: shadow + i32((wIdx-regLim)*8)})
 			}
 			wIdx++
 		}
@@ -277,10 +279,13 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 			if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit {
 				rt.NeedRegion = true
 			}
+			if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+				rt.NeedAlloc = true
+			}
+			if win64 && op == ir.OpSyscall && ins.Aux == 0 {
+				rt.NeedWinSyscall = true
+			}
 			if !win64 {
-				if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
-					rt.NeedAlloc = true
-				}
 				if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
 					if op == ir.OpContYield && ins.Aux == 2 {
 						// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
@@ -311,17 +316,20 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		rt.LblRegionAlloc = s.NewLabel()
 		rt.LblRegionExit = s.NewLabel()
 	}
+	if rt.NeedAlloc || rt.NeedCont || rt.NeedContExt || rt.NeedMap {
+		s.BssLen = (s.BssLen + 7) & ^u32(7)
+		rt.BssBase = s.BssLen
+		s.BssLen += 32
+		rt.LblAllocLinear = s.NewLabel()
+		rt.LblDealloc = s.NewLabel()
+		rt.LblRetain = s.NewLabel()
+		rt.LblRelease = s.NewLabel()
+		rt.LblIsUnique = s.NewLabel()
+	}
+	if rt.NeedWinSyscall {
+		rt.LblWinSyscall = s.NewLabel()
+	}
 	if !win64 {
-		if rt.NeedAlloc || rt.NeedCont || rt.NeedContExt || rt.NeedMap {
-			s.BssLen = (s.BssLen + 7) & ^u32(7)
-			rt.BssBase = s.BssLen
-			s.BssLen += 32
-			rt.LblAllocLinear = s.NewLabel()
-			rt.LblDealloc = s.NewLabel()
-			rt.LblRetain = s.NewLabel()
-			rt.LblRelease = s.NewLabel()
-			rt.LblIsUnique = s.NewLabel()
-		}
 		if rt.NeedCont {
 			rt.LblContStart = s.NewLabel()
 			rt.LblContYield = s.NewLabel()
@@ -359,7 +367,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 
 	// _start prologue: align stack, optional InitFunc, call EntryFunc, exit(rax or 0)
 	if win64 {
-		// Win64: sub $40, %rsp; [call initFn]; call entryFn; mov %rax, %rcx; call *__imp_ExitProcess(%rip)
+		// Win64: zero R15/R11, align stack + 32B shadow space, [call initFn], call entryFn, ExitProcess(rcx)
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R11})
 		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 40})
 		if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount {
 			s.EmitM(MInst{Op: MOpCall, Imm: i64(m.InitFunc)})
@@ -370,7 +380,8 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		} else {
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
 		}
-		// Emit placeholder for RIP-relative call to ExitProcess IAT (patched by pe.fc)
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpExitProcess})
+		s.EmitM(MInst{Op: MOpUd2})
 	} else {
 		// Linux SysV: zero R15 (curContPtr=0) and R11 (sret=0); capture argc/argv/envp into BssProcArgs
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
@@ -787,8 +798,26 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 						s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
 					}
 					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
-				} else if op == ir.OpSyscall && !win64 {
-					if ins.Aux == 1 {
+				} else if op == ir.OpSyscall {
+					if win64 {
+						if ins.Aux == 1 {
+							baseOff := lc.slotOf(ins.Dst)
+							s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff + 8})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff + 16})
+						} else {
+							sysRegs := [6]u8{RDI, RSI, RDX, R10, R8, R9}
+							for k := u32(0); k < ins.C && k < 6; k++ {
+								s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: sysRegs[k], Disp: lc.slotOf(m.Args[ins.B+k])})
+							}
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+							s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblWinSyscall)})
+							if ins.Dst != 0 {
+								s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+							}
+						}
+					} else if ins.Aux == 1 {
 						// OS process entry args (argc, argv, envp) saved in _start
 						s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RCX, Imm: i64(s.BssProcArgs)})
 						baseOff := lc.slotOf(ins.Dst)
@@ -1074,9 +1103,13 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
 					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 					s.EmitM(MInst{Op: MOpRet})
-				} else if (op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique || op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume) && win64 {
+				} else if (op == ir.OpContStart || op == ir.OpContResume || (op == ir.OpContYield && ins.Aux != 2)) && win64 {
 					return false
-				} else if op == ir.OpAllocLinear && !win64 {
+				} else if op == ir.OpContYield && ins.Aux == 2 && win64 {
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R15, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpAllocLinear {
 					if ins.B != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})
 					} else {
@@ -1088,16 +1121,16 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					if ins.Dst != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 					}
-				} else if op == ir.OpDealloc && !win64 {
+				} else if op == ir.OpDealloc {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblDealloc)})
-				} else if op == ir.OpRetain && !win64 {
+				} else if op == ir.OpRetain {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRetain)})
-				} else if op == ir.OpRelease && !win64 {
+				} else if op == ir.OpRelease {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRelease)})
-				} else if op == ir.OpIsUnique && !win64 {
+				} else if op == ir.OpIsUnique {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblIsUnique)})
 					if ins.Dst != 0 {
