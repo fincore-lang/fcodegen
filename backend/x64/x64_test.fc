@@ -531,3 +531,43 @@ func TestX64ThreadSafeRuntimeSretAndThreadSpawn(t *testing.T) {
 		t.Error("expected non-trivial emitted code for Stage 4.1 thread-safe runtime")
 	}
 }
+
+func TestX64StreamingPerFunctionCompile(t *testing.T) {
+	m.Reset("stream_x64", ir.LayoutX64())
+	ps := [2]u32{ir.TyI64, ir.TyI64}
+	addFid := m.AddFuncDecl("add", ps[:], ir.TyI64)
+	empty := [0]u32{}
+	mainFid := m.AddFuncDecl("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFid)
+
+	var ss x64.StreamState
+	x64.StreamBegin(&m, &xSt, &ss, false)
+
+	// Stream function 0: add(a, b) -> a + b
+	m.BeginStreamFunc(addFid)
+	bAdd := m.AddBlock(addFid, ir.HintNone)
+	sum := m.EmitBin(bAdd, ir.BinAdd, ir.TyI64, m.FuncParamVal(addFid, 0), m.FuncParamVal(addFid, 1))
+	m.EmitRet(bAdd, sum)
+	if !x64.StreamCompileFunc(&m, &xSt, &lc, &ss, addFid) {
+		t.Error("StreamCompileFunc failed on add")
+	}
+	m.EndStreamFunc(addFid)
+
+	// Stream function 1: main() -> add(20, 22)
+	m.BeginStreamFunc(mainFid)
+	bMain := m.AddBlock(mainFid, ir.HintNone)
+	ca := [2]u32{m.EmitConstInt(bMain, ir.TyI64, 20), m.EmitConstInt(bMain, ir.TyI64, 22)}
+	res := m.EmitCall(bMain, addFid, ca[:], ir.TyI64)
+	m.EmitRet(bMain, res)
+	if !x64.StreamCompileFunc(&m, &xSt, &lc, &ss, mainFid) {
+		t.Error("StreamCompileFunc failed on main")
+	}
+	m.EndStreamFunc(mainFid)
+
+	if !x64.StreamFinish(&m, &xSt, &ss) || !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("StreamFinish / LinkELF64WithSymbols failed")
+	}
+	if xSt.CodeLen < 40 || xSt.OutLen < 512 {
+		t.Error("expected non-empty streamed ELF64 binary")
+	}
+}

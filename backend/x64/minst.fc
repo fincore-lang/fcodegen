@@ -321,9 +321,9 @@ func (s *State) encAluRI(ext u8, dst u8, imm i64) {
 	}
 }
 
-// EncodeMInsts translates the entire MInst stream into binary x86-64 machine code
-// and resolves all intra-module branch/call relocations.
-func (s *State) EncodeMInsts() {
+// encodeMInstStream translates `s.MInsts[0..MInstCount-1]` into binary x86-64
+// machine code appended to `s.Code`.
+func (s *State) encodeMInstBody() {
 	for i := u32(0); i < s.MInstCount; i++ {
 		in := s.MInsts[i]
 		op := in.Op
@@ -605,6 +605,12 @@ func (s *State) EncodeMInsts() {
 			s.emit8(0)
 		}
 	}
+}
+
+// EncodeMInsts translates the entire MInst stream into binary x86-64 machine code
+// and resolves all intra-module branch/call relocations.
+func (s *State) EncodeMInsts() {
+	s.encodeMInstBody()
 
 	// Patch local label & function call rel32 fixups
 	for fi := u32(0); fi < s.FixupCount; fi++ {
@@ -624,4 +630,38 @@ func (s *State) EncodeMInsts() {
 		s.Code[p+2] = byte(rel >> 16)
 		s.Code[p+3] = byte(rel >> 24)
 	}
+}
+
+// EncodeMInstsStream encodes the current per-function MInst buffer into `s.Code`,
+// immediately resolves and compacts function-local label fixups (`Target >= rtLabelCount`),
+// and resets `MInstCount` and local labels so arbitrarily large programs stay O(1) in MInsts/Fixups.
+func (s *State) EncodeMInstsStream(rtLabelCount u32) {
+	baseFx := s.FixupCount
+	s.encodeMInstBody()
+
+	writeIdx := baseFx
+	for fi := baseFx; fi < s.FixupCount; fi++ {
+		fx := s.Fixups[fi]
+		if fx.Kind == FixRel32Lbl && fx.Target >= rtLabelCount && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
+			rel := i32(s.Labels[fx.Target]) - i32(fx.CodeOff+4)
+			p := usize(fx.CodeOff)
+			s.Code[p+0] = byte(rel)
+			s.Code[p+1] = byte(rel >> 8)
+			s.Code[p+2] = byte(rel >> 16)
+			s.Code[p+3] = byte(rel >> 24)
+			continue // resolved & dropped from global fixup table
+		}
+		if writeIdx != fi {
+			s.Fixups[writeIdx] = fx
+		}
+		writeIdx++
+	}
+	s.FixupCount = writeIdx
+
+	for li := rtLabelCount; li < s.LabelCount && usize(li) < MaxLabels; li++ {
+		s.LabelBound[li] = false
+		s.Labels[li] = 0
+	}
+	s.LabelCount = rtLabelCount
+	s.MInstCount = 0
 }
