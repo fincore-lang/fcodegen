@@ -464,6 +464,8 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 			put8(s.OutBuf[:], p, textVaddr+u64(s.Funcs[fx.Target].StartOff))
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
 			put8(s.OutBuf[:], p, textVaddr+u64(s.Labels[fx.Target]))
+		} else if fx.Kind == FixAbsCode64 {
+			put8(s.OutBuf[:], p, textVaddr+u64(fx.Target))
 		} else if fx.Kind == FixRel32Dyn && fx.Target < s.DynSymCount {
 			stubVaddr := pltStubBase + u64(fx.Target)*8
 			nextRip := textVaddr + u64(fx.CodeOff) + 4
@@ -578,6 +580,9 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 	putPhdr(s.OutBuf[:], 64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
 	putPhdr(s.OutBuf[:], 64+6*56, 0x6474E551, 6, 0, 0, 0, 0, 16)
 
+	s.LastTextVaddr = textVaddr
+	s.LastBssVaddr = bssVaddr
+	s.LastPltStubBase = pltStubBase
 	s.OutLen = total
 	return true
 }
@@ -611,6 +616,8 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fx.Target].StartOff))
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
 			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Labels[fx.Target]))
+		} else if fx.Kind == FixAbsCode64 {
+			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(fx.Target))
 		}
 	}
 	// Copy .rodata
@@ -669,6 +676,9 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 		put8(s.OutBuf[:], 176+48, 0x1000)
 	}
 
+	s.LastTextVaddr = ELFBaseVaddr + ELFCodeOff
+	s.LastBssVaddr = bssVaddr
+	s.LastPltStubBase = 0
 	s.OutLen = total
 	return true
 }

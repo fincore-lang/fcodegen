@@ -79,6 +79,19 @@ func StreamCompileFunc(m const *ir.Module, s *State, lc *LowerCtx, ss *StreamSta
 	s.MInstCount = 0
 	s.LabelCount = ss.RtLabelCount
 	s.Funcs[fi].StartOff = s.CodeLen
+	if s.HotReload && i32(fi) != m.EntryFunc && i32(fi) != m.InitFunc && m.Funcs[fi].CallConv == 0 {
+		s.BssLen = (s.BssLen + 7) & ^u32(7)
+		slotOff := s.BssLen
+		s.BssLen += 8
+		s.HotHasSlot[fi] = true
+		s.HotSlotBss[fi] = slotOff
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(slotOff)})
+		s.EmitM(MInst{Op: MOpJmpMemInd, SrcR: R10})
+		s.EncodeMInstsStream(ss.RtLabelCount)
+		s.HotBodyOff[fi] = s.CodeLen
+	} else {
+		s.HotBodyOff[fi] = s.CodeLen
+	}
 	if !lowerOneFunc(m, s, lc, &ss.RT, fi, ss.Win64) {
 		return false
 	}

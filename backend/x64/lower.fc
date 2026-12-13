@@ -459,6 +459,15 @@ func emitEntryWrapper(m const *ir.Module, s *State, win64 bool) {
 		s.EmitM(MInst{Op: MOpShl, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 3})
 		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 16})
+		if s.HotReload {
+			for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+				if s.HotHasSlot[fi] {
+					s.EmitM(MInst{Op: MOpMovCodeOff, DstK: MKReg, DstR: RAX, Imm: i64(s.HotBodyOff[fi])})
+					s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(s.HotSlotBss[fi])})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
+				}
+			}
+		}
 		if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount {
 			s.EmitM(MInst{Op: MOpCall, Imm: i64(m.InitFunc)})
 		}
@@ -486,6 +495,15 @@ func emitEntryWrapper(m const *ir.Module, s *State, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDX, Disp: 16})
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R11})
+		if s.HotReload {
+			for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+				if s.HotHasSlot[fi] {
+					s.EmitM(MInst{Op: MOpMovCodeOff, DstK: MKReg, DstR: RAX, Imm: i64(s.HotBodyOff[fi])})
+					s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(s.HotSlotBss[fi])})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
+				}
+			}
+		}
 		if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount {
 			s.EmitM(MInst{Op: MOpCall, Imm: i64(m.InitFunc)})
 		}

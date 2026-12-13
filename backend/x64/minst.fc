@@ -109,6 +109,8 @@ const (
 	MOpAtomic     u8 = 60 // [RCX], operand RDX, expected/result RAX, scratch R8
 	MOpCallImp    u8 = 61 // Win64 RIP-relative indirect call to PE IAT slot (Imm = PEImp*)
 	MOpCallDyn    u8 = 62 // Dynamic C FFI call: Aux=0 Linux PLT rel32, Aux=1 Win64 PE IAT rip-rel32 (Imm = DynSym idx)
+	MOpJmpMemInd  u8 = 63 // jmp *(%srcR) (hot-reload indirect jump through .bss slot)
+	MOpMovCodeOff u8 = 64 // movabs $(textVaddr + Imm), %dstR (FixAbsCode64)
 
 	PEImpExitProcess  i64 = 0 // void ExitProcess(u32 code)
 	PEImpGetStdHandle i64 = 1 // HANDLE GetStdHandle(i32 nStdHandle)
@@ -137,6 +139,7 @@ const (
 	FixAbsLbl64  u8 = 7 // 64-bit vaddr of local label ID
 	FixRel32Dyn  u8 = 8 // Linux ELF64 rel32 call to PLT stub DynSyms[Target]
 	FixDynIat    u8 = 9 // Win64 PE32+ RIP-relative call to dynamic DLL IAT slot DynSyms[Target]
+	FixAbsCode64 u8 = 10 // 64-bit vaddr of raw .text offset (textVaddr + Target)
 )
 
 type MInst struct {
@@ -218,6 +221,14 @@ type State struct {
 	DynMainLbl     u32
 	DynMainOff     u32
 
+	HotReload       bool
+	HotHasSlot      [MaxFuncs]bool
+	HotSlotBss      [MaxFuncs]u32
+	HotBodyOff      [MaxFuncs]u32
+	LastTextVaddr   u64
+	LastBssVaddr    u64
+	LastPltStubBase u64
+
 	OutBuf     [MaxOutBuf]byte
 	OutLen     usize
 
@@ -244,6 +255,15 @@ func (s *State) Reset() {
 	s.DynStrLen = 0
 	s.DynMainLbl = 0
 	s.DynMainOff = 0
+	s.HotReload = false
+	for i := usize(0); i < MaxFuncs; i++ {
+		s.HotHasSlot[i] = false
+		s.HotSlotBss[i] = 0
+		s.HotBodyOff[i] = 0
+	}
+	s.LastTextVaddr = 0
+	s.LastBssVaddr = 0
+	s.LastPltStubBase = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
 }
@@ -748,6 +768,25 @@ func (s *State) encodeMInstBody() {
 			s.emit1(0xB8 + (in.DstR & 7))
 			if usize(s.FixupCount) < MaxFixups {
 				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsFunc64, Target: u32(in.Imm)}
+				s.FixupCount++
+			}
+			s.emit8(0)
+		} else if op == MOpJmpMemInd {
+			if in.SrcR >= 8 { s.emit1(0x41) }
+			s.emit1(0xFF)
+			r := in.SrcR & 7
+			if r == 4 {
+				s.emit1(0x24); s.emit1(0x24)
+			} else if r == 5 {
+				s.emit1(0x65); s.emit1(0x00)
+			} else {
+				s.emit1(0x20 | r)
+			}
+		} else if op == MOpMovCodeOff {
+			s.emit1(rex(true, 0, in.DstR))
+			s.emit1(0xB8 + (in.DstR & 7))
+			if usize(s.FixupCount) < MaxFixups {
+				s.Fixups[s.FixupCount] = Fixup{CodeOff: s.CodeLen, Kind: FixAbsCode64, Target: u32(in.Imm)}
 				s.FixupCount++
 			}
 			s.emit8(0)
