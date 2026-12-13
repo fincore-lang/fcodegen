@@ -122,7 +122,7 @@ func emitSpinUnlock(s *State, lockAddr i64) {
 //   +32: initial static BSS chunk header (prev=+0, next=+8, end=+16, prevCur=+24) + payload
 // R15 carries the active continuation. Each stack saves its own R15 on suspension.
 func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
-	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedMap && !rt.NeedFmt && !rt.NeedWinSyscall {
+	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedThreadSpawn && !rt.NeedMap && !rt.NeedFmt && !rt.NeedWinSyscall {
 		return
 	}
 	bss := i64(rt.BssBase)
@@ -767,9 +767,85 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpRet})
 	}
 
-	// 6c. OS Thread Spawn via Linux clone(2) (OpContStart Aux == 2)
+	// 6c. OS Thread Spawn (OpContStart Aux == 2):
+	//     Linux:   clone(2) with CLONE_CHILD_CLEARTID
+	//     Windows: kernel32!CreateThread + Win64 ABI trampoline clearing *tidAddr on exit
 	// _fc_rt_thread_spawn(rdi=stackTop, rsi=fnPtr, rdx=arg) -> rax=tidAddr (>0 parent, 0 on error)
-	if rt.NeedThreadSpawn {
+	if rt.NeedThreadSpawn && win64 {
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblThreadSpawn)})
+		failLbl := s.NewLabel()
+		doneLbl := s.NewLabel()
+		trampLbl := s.NewLabel()
+
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 64})
+
+		// Align caller buffer top to 16B and store {fnPtr, arg, pad, pad, tid=1}
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R9, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: -16})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 48})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RSI, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RDX, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RAX, Disp: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: R9, Disp: 48})
+
+		// CreateThread(NULL, 0, trampLbl, blockPtr=r9, 0, NULL)
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDX})
+		s.EmitM(MInst{Op: MOpMovLbl, DstK: MKReg, DstR: R8, Imm: i64(trampLbl)})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 32})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 40})
+		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpCreateThread})
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(failLbl)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RSP, Disp: 48})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 32})
+		s.EmitM(MInst{Op: MOpJmp, Imm: i64(doneLbl)})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(failLbl)})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(doneLbl)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+		s.EmitM(MInst{Op: MOpRet})
+
+		// Win64 LPTHREAD_START_ROUTINE trampoline(rcx = blockPtr) -> eax = 0
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(trampLbl)})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBX})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R12})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R13})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R14})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R15})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R12, SrcR: RCX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: R12, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDI, SrcR: R12, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R10, SrcR: R10})
+		s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R12, SrcR: RAX, Disp: 32})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 8})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R15})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R14})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R13})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: R12})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RSI})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RDI})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpRet})
+	} else if rt.NeedThreadSpawn {
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblThreadSpawn)})
 		failLbl := s.NewLabel()
 		parentLbl := s.NewLabel()

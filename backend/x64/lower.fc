@@ -403,9 +403,7 @@ func scanBlockRuntimeNeeds(m const *ir.Module, rt *RuntimeLabels, bi u32, win64 
 			if op == ir.OpContYield && ins.Aux == 2 {
 				// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
 			} else if op == ir.OpContStart && ins.Aux == 2 {
-				if !win64 {
-					rt.NeedThreadSpawn = true
-				}
+				rt.NeedThreadSpawn = true
 			} else if ins.Aux == 1 {
 				rt.NeedContExt = true
 			} else {
@@ -575,10 +573,10 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		rt.LblContExtYield = s.NewLabel()
 		rt.LblContExtResume = s.NewLabel()
 	}
+	if rt.NeedThreadSpawn {
+		rt.LblThreadSpawn = s.NewLabel()
+	}
 	if !win64 {
-		if rt.NeedThreadSpawn {
-			rt.LblThreadSpawn = s.NewLabel()
-		}
 		if rt.NeedMap {
 			rt.LblMapNew = s.NewLabel()
 			rt.LblMapGet = s.NewLabel()
@@ -1431,8 +1429,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
 					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 					s.EmitM(MInst{Op: MOpRet})
-				} else if op == ir.OpContStart && ins.Aux == 2 && win64 {
-					return false
 				} else if op == ir.OpAllocLinear {
 					if ins.B != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})

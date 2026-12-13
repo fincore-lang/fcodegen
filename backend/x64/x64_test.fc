@@ -470,8 +470,8 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 		t.Error("expected inline 4 KiB stack guard-page probe (__chkstk) on Win64 frame >= 4096")
 	}
 
-	// 4. Win64 now supports delimited continuations (OpContStart/Yield/Resume Aux==0/1)
-	//    and still explicitly rejects unsupported Linux clone(2) thread spawn (OpContStart Aux==2)!
+	// 4. Win64 supports BOTH delimited continuations (OpContStart/Yield/Resume Aux==0/1)
+	//    AND native Win32 CreateThread OS thread spawn (OpContStart Aux==2)!
 	m.Reset("win64_cont_ok", ir.LayoutX64())
 	fid3 := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid3)
@@ -483,7 +483,7 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
 		t.Error("Win64 delimited continuation OpContStart(Aux=0) compilation/linking failed")
 	}
-	m.Reset("win64_no_clone", ir.LayoutX64())
+	m.Reset("win64_create_thread", ir.LayoutX64())
 	fid4 := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid4)
 	b4 := m.AddBlock(fid4, ir.HintNone)
@@ -492,8 +492,18 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 	m.Emit(b4, ir.Inst{Op: ir.OpContStart, Aux: 2, Dst: c4, TypeID: ir.TyI64, A: sp4, B: sp4})
 	z4 := m.EmitConstInt(b4, ir.TyI64, 0)
 	m.EmitRet(b4, z4)
-	if x64.CompileModule(&m, &xSt, &lc, true) {
-		t.Error("Win64 must explicitly reject unsupported Linux clone(2) OpContStart(Aux=2)")
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Win64 CreateThread OpContStart(Aux=2) compilation/linking failed")
+	}
+	sawCreateThread := false
+	for fi := u32(0); fi < xSt.FixupCount; fi++ {
+		if xSt.Fixups[fi].Kind == x64.FixPEImp && xSt.Fixups[fi].Target == u32(x64.PEImpCreateThread) {
+			sawCreateThread = true
+			break
+		}
+	}
+	if !sawCreateThread {
+		t.Error("expected PEImpCreateThread IAT fixup for Win64 OpContStart(Aux=2)")
 	}
 }
 
@@ -549,6 +559,12 @@ func TestX64ThreadSafeRuntimeSretAndThreadSpawn(t *testing.T) {
 	}
 	if xSt.CodeLen < 400 {
 		t.Error("expected non-trivial emitted code for Stage 4.1 thread-safe runtime")
+	}
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Stage 4.1 Win64 CreateThread x64 module failed to compile/link")
+	}
+	if xSt.OutLen < 1024 || xSt.OutBuf[0] != 'M' || xSt.OutBuf[1] != 'Z' {
+		t.Error("expected valid PE32+ binary for Win64 thread spawn")
 	}
 }
 
