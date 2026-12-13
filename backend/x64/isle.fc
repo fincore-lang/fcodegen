@@ -73,6 +73,20 @@ func ApplyISLE(s *State) u32 {
 			rewrites++
 			continue
 		}
+		// ISLE-8: Dead folded-immediate store elimination:
+		//   mov $imm, %r; mov %r, disp(%rbp) where disp(%rbp) is written once, read 0 times, not addr-taken => nop, nop
+		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKReg && in.SrcK == MKImm {
+			nxt := s.MInsts[i+1]
+			if nxt.Op == MOpMov && nxt.DstK == MKFrame && nxt.SrcK == MKReg && nxt.SrcR == in.DstR && nxt.Disp < 0 && ((-nxt.Disp)&7) == 0 {
+				idx := u32((-nxt.Disp) >> 3)
+				if idx < 2048 && slotTag[idx] == 1 { // written once (1), read 0 times (0), not addr-taken (0)
+					s.MInsts[i].Op = MOpNop
+					s.MInsts[i+1].Op = MOpNop
+					rewrites++
+					continue
+				}
+			}
+		}
 		// ISLE-4 & ISLE-7: mov %r1, disp(%rbp); mov disp(%rbp), %r2
 		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKFrame && in.SrcK == MKReg {
 			nxt := s.MInsts[i+1]
