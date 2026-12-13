@@ -264,18 +264,20 @@ func scanBlockRuntimeNeeds(m const *ir.Module, rt *RuntimeLabels, bi u32, win64 
 		if win64 && op == ir.OpSyscall && ins.Aux == 0 {
 			rt.NeedWinSyscall = true
 		}
-		if !win64 {
-			if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
-				if op == ir.OpContYield && ins.Aux == 2 {
-					// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
-				} else if op == ir.OpContStart && ins.Aux == 2 {
+		if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
+			if op == ir.OpContYield && ins.Aux == 2 {
+				// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
+			} else if op == ir.OpContStart && ins.Aux == 2 {
+				if !win64 {
 					rt.NeedThreadSpawn = true
-				} else if ins.Aux == 1 {
-					rt.NeedContExt = true
-				} else {
-					rt.NeedCont = true
 				}
+			} else if ins.Aux == 1 {
+				rt.NeedContExt = true
+			} else {
+				rt.NeedCont = true
 			}
+		}
+		if !win64 {
 			if op == ir.OpDialectOp && ins.Aux == ir.DialectGo {
 				if ins.A == ir.GoOpMapNew || ins.A == ir.GoOpMapGet || ins.A == ir.GoOpMapSet || ins.A == ir.GoOpMapDel {
 					rt.NeedMap = true
@@ -383,18 +385,18 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 	if rt.NeedWinSyscall {
 		rt.LblWinSyscall = s.NewLabel()
 	}
+	if rt.NeedCont {
+		rt.LblContStart = s.NewLabel()
+		rt.LblContYield = s.NewLabel()
+		rt.LblContResume = s.NewLabel()
+		rt.LblContTrampoline = s.NewLabel()
+	}
+	if rt.NeedContExt {
+		rt.LblContExtStart = s.NewLabel()
+		rt.LblContExtYield = s.NewLabel()
+		rt.LblContExtResume = s.NewLabel()
+	}
 	if !win64 {
-		if rt.NeedCont {
-			rt.LblContStart = s.NewLabel()
-			rt.LblContYield = s.NewLabel()
-			rt.LblContResume = s.NewLabel()
-			rt.LblContTrampoline = s.NewLabel()
-		}
-		if rt.NeedContExt {
-			rt.LblContExtStart = s.NewLabel()
-			rt.LblContExtYield = s.NewLabel()
-			rt.LblContExtResume = s.NewLabel()
-		}
 		if rt.NeedThreadSpawn {
 			rt.LblThreadSpawn = s.NewLabel()
 		}
@@ -1196,12 +1198,8 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
 					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 					s.EmitM(MInst{Op: MOpRet})
-				} else if (op == ir.OpContStart || op == ir.OpContResume || (op == ir.OpContYield && ins.Aux != 2)) && win64 {
+				} else if op == ir.OpContStart && ins.Aux == 2 && win64 {
 					return false
-				} else if op == ir.OpContYield && ins.Aux == 2 && win64 {
-					if ins.Dst != 0 {
-						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R15, Disp: lc.slotOf(ins.Dst)})
-					}
 				} else if op == ir.OpAllocLinear {
 					if ins.B != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})
@@ -1229,7 +1227,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					if ins.Dst != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 					}
-				} else if op == ir.OpContStart && !win64 {
+				} else if op == ir.OpContStart {
 					if ins.Aux == 1 {
 						// Caller-provided stack: A=contPtr, B=stackTop, C=closure{fnPtr, envPtr}
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
@@ -1259,7 +1257,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					if ins.Dst != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 					}
-				} else if op == ir.OpContYield && !win64 {
+				} else if op == ir.OpContYield {
 					if ins.Aux == 2 {
 						// Aux == 2: query active fiber continuation pointer (R15) in 1 cycle (0 outside fiber)
 						if ins.Dst != 0 {
@@ -1285,7 +1283,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 						}
 					}
-				} else if op == ir.OpContResume && !win64 {
+				} else if op == ir.OpContResume {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 					if ins.B != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.B)})

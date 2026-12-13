@@ -463,8 +463,9 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 		t.Error("expected inline 4 KiB stack guard-page probe (__chkstk) on Win64 frame >= 4096")
 	}
 
-	// 4. Win64 still explicitly rejects unsupported OpContStart instead of silently dropping it!
-	m.Reset("win64_no_cont", ir.LayoutX64())
+	// 4. Win64 now supports delimited continuations (OpContStart/Yield/Resume Aux==0/1)
+	//    and still explicitly rejects unsupported Linux clone(2) thread spawn (OpContStart Aux==2)!
+	m.Reset("win64_cont_ok", ir.LayoutX64())
 	fid3 := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid3)
 	b3 := m.AddBlock(fid3, ir.HintNone)
@@ -472,8 +473,20 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 	m.Emit(b3, ir.Inst{Op: ir.OpContStart, Dst: c3, TypeID: ir.TyRawPtr, A: fid3})
 	z3 := m.EmitConstInt(b3, ir.TyI64, 0)
 	m.EmitRet(b3, z3)
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Win64 delimited continuation OpContStart(Aux=0) compilation/linking failed")
+	}
+	m.Reset("win64_no_clone", ir.LayoutX64())
+	fid4 := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid4)
+	b4 := m.AddBlock(fid4, ir.HintNone)
+	c4 := m.NewVal(ir.TyI64)
+	sp4 := m.EmitConstInt(b4, ir.TyRawPtr, 0)
+	m.Emit(b4, ir.Inst{Op: ir.OpContStart, Aux: 2, Dst: c4, TypeID: ir.TyI64, A: sp4, B: sp4})
+	z4 := m.EmitConstInt(b4, ir.TyI64, 0)
+	m.EmitRet(b4, z4)
 	if x64.CompileModule(&m, &xSt, &lc, true) {
-		t.Error("Win64 must explicitly reject unsupported OpContStart")
+		t.Error("Win64 must explicitly reject unsupported Linux clone(2) OpContStart(Aux=2)")
 	}
 }
 
