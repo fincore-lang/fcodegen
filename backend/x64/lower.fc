@@ -667,6 +667,19 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRegionExit)})
 				} else if op == ir.OpConstInt {
 					cv := m.Consts[ins.A]
+					if ins.TypeID == ir.TyI8 {
+						cv = i64(i8(cv))
+					} else if ins.TypeID == ir.TyI16 {
+						cv = i64(i16(cv))
+					} else if ins.TypeID == ir.TyI32 {
+						cv = i64(i32(cv))
+					} else if ins.TypeID == ir.TyU8 {
+						cv = cv & 0xFF
+					} else if ins.TypeID == ir.TyU16 {
+						cv = cv & 0xFFFF
+					} else if ins.TypeID == ir.TyU32 {
+						cv = cv & 0xFFFFFFFF
+					}
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: cv})
 					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 				} else if op == ir.OpConstFloat {
@@ -838,7 +851,31 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
 					srcF32 := usize(ins.A) < ir.MaxVals && m.ValType[ins.A] == ir.TyF32
 					dstF32 := ins.TypeID == ir.TyF32
-					if ins.Aux == ir.CastTrunc || ins.Aux == ir.CastZExt || ins.Aux == ir.CastSExt {
+					if ins.Aux == ir.CastTrunc {
+						emitNarrow(s, m, ins.TypeID)
+					} else if ins.Aux == ir.CastZExt {
+						srcTy := ir.TyI64
+						if usize(ins.A) < ir.MaxVals { srcTy = m.ValType[ins.A] }
+						ssz := m.Types.SizeOf(srcTy)
+						if ssz == 1 {
+							emitNarrow(s, m, ir.TyU8)
+						} else if ssz == 2 {
+							emitNarrow(s, m, ir.TyU16)
+						} else if ssz == 4 {
+							emitNarrow(s, m, ir.TyU32)
+						}
+						emitNarrow(s, m, ins.TypeID)
+					} else if ins.Aux == ir.CastSExt {
+						srcTy := ir.TyI64
+						if usize(ins.A) < ir.MaxVals { srcTy = m.ValType[ins.A] }
+						ssz := m.Types.SizeOf(srcTy)
+						if ssz == 1 {
+							emitNarrow(s, m, ir.TyI8)
+						} else if ssz == 2 {
+							emitNarrow(s, m, ir.TyI16)
+						} else if ssz == 4 {
+							emitNarrow(s, m, ir.TyI32)
+						}
 						emitNarrow(s, m, ins.TypeID)
 					} else if ins.Aux == ir.CastSIToFP || ins.Aux == ir.CastUIToFP {
 						if dstF32 {
