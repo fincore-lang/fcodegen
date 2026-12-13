@@ -32,13 +32,151 @@ func putCStr(buf []byte, off usize, s string) {
 	put1(buf, off+len(s), 0)
 }
 
+func peHasPrefix(b const []byte, p string) bool {
+	if len(b) < len(p) {
+		return false
+	}
+	for i := usize(0); i < len(p); i++ {
+		if b[i] != p[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func pePutBytesZ(buf []byte, off usize, data const []byte) {
+	for i := usize(0); i < len(data); i++ {
+		put1(buf, off+i, data[i])
+	}
+	put1(buf, off+len(data), 0)
+}
+
+func peResolveDynDllAndFunc(raw const []byte, dllOut []byte) (usize, usize) {
+	// Returns (dllLen in dllOut, funcStart offset in raw).
+	for i := usize(0); i < len(raw); i++ {
+		if raw[i] == '$' && i > 0 && i+1 < len(raw) {
+			n := i
+			if n+4 > len(dllOut) { n = len(dllOut) - 4 }
+			for k := usize(0); k < n; k++ { dllOut[k] = raw[k] }
+			dllOut[n+0] = '.'; dllOut[n+1] = 'd'; dllOut[n+2] = 'l'; dllOut[n+3] = 'l'
+			return n + 4, i + 1
+		}
+	}
+	var dll string = "msvcrt.dll"
+	if peHasPrefix(raw, "vk") {
+		dll = "vulkan-1.dll"
+	} else if peHasPrefix(raw, "WSA") || dynBytesEq(raw, const []byte("socket")) ||
+		dynBytesEq(raw, const []byte("bind")) || dynBytesEq(raw, const []byte("listen")) ||
+		dynBytesEq(raw, const []byte("accept")) || dynBytesEq(raw, const []byte("connect")) ||
+		dynBytesEq(raw, const []byte("recv")) || dynBytesEq(raw, const []byte("send")) ||
+		dynBytesEq(raw, const []byte("closesocket")) || dynBytesEq(raw, const []byte("shutdown")) ||
+		dynBytesEq(raw, const []byte("setsockopt")) {
+		dll = "ws2_32.dll"
+	} else if peHasPrefix(raw, "Get") || peHasPrefix(raw, "Set") || peHasPrefix(raw, "Create") ||
+		peHasPrefix(raw, "LoadLibrary") || peHasPrefix(raw, "Virtual") || peHasPrefix(raw, "CloseHandle") ||
+		peHasPrefix(raw, "ReadFile") || peHasPrefix(raw, "WriteFile") || peHasPrefix(raw, "ExitProcess") ||
+		peHasPrefix(raw, "Sleep") {
+		dll = "kernel32.dll"
+	}
+	for i := usize(0); i < len(dll) && i < len(dllOut); i++ {
+		dllOut[i] = dll[i]
+	}
+	return len(dll), 0
+}
+
 // LinkPE32Plus emits a valid 4-section Windows x86-64 PE32+ executable into `s.OutBuf[:s.OutLen]`.
 // Sections:
 //   1. .text  (RVA 0x1000, RX): native x86-64 machine code
 //   2. .rdata (R, file-backed): read-only string & constant tables (`s.RoBuf`)
 //   3. .bss   (RW, zero-fill):  globals, allocator state, 256 KiB region arena (`s.BssLen`)
-//   4. .idata (RW, file-backed): kernel32.dll Import Directory, ILT, IAT (7 slots), Hint/Name
+//   4. .idata (RW, file-backed): multi-DLL Import Directory (kernel32.dll + dynamic FFI DLLs), ILT, IAT, Hint/Name
 func LinkPE32Plus(s *State) bool {
+	// Collect unique DLLs (DLL 0 is always kernel32.dll) and map every DynSym -> (dllIdx, funcName)
+	var dllNames [16][64]byte
+	var dllLens [16]usize
+	var dllCnt u32 = 1
+	k32 := "kernel32.dll"
+	for i := usize(0); i < len(k32); i++ { dllNames[0][i] = k32[i] }
+	dllLens[0] = len(k32)
+
+	var dynDllIdx [256]u32
+	var dynFuncOff [256]u32
+	var dynFuncLen [256]u16
+	var dllImpCnt [16]u32
+	dllImpCnt[0] = u32(PEImpCount)
+
+	for k := u32(0); k < s.DynSymCount && k < 256; k++ {
+		rawOff := usize(s.DynSyms[k])
+		rawLen := usize(s.DynSymLens[k])
+		raw := s.DynStrBuf[rawOff : rawOff+rawLen]
+		var tmpDll [64]byte
+		dl, fStart := peResolveDynDllAndFunc(raw, tmpDll[:])
+		var found u32 = 0
+		has := false
+		for d := u32(0); d < dllCnt; d++ {
+			if dynBytesEq(dllNames[d][:dllLens[d]], tmpDll[:dl]) {
+				found = d
+				has = true
+				break
+			}
+		}
+		if !has && dllCnt < 16 {
+			found = dllCnt
+			for i := usize(0); i < dl; i++ { dllNames[found][i] = tmpDll[i] }
+			dllLens[found] = dl
+			dllCnt++
+		}
+		dynDllIdx[k] = found
+		dynFuncOff[k] = u32(rawOff + fStart)
+		dynFuncLen[k] = u16(rawLen - fStart)
+		dllImpCnt[found]++
+	}
+
+	// Precompute dynamic .idata layout offsets (relative to idataRVA)
+	dirSz := (dllCnt + 1) * 20
+	cur := peAlign(dirSz, 8)
+	var totalThunks u32 = 0
+	for d := u32(0); d < dllCnt; d++ { totalThunks += dllImpCnt[d] + 1 }
+	iltBase := cur
+	cur += totalThunks * 8
+	iatBase := cur
+	cur += totalThunks * 8
+	var dllStrOff [16]u32
+	for d := u32(0); d < dllCnt; d++ {
+		dllStrOff[d] = cur
+		cur += u32(dllLens[d] + 1)
+	}
+	cur = peAlign(cur, 2)
+	hintBase := cur
+
+	impNames := [7]string{
+		"ExitProcess",
+		"GetStdHandle",
+		"WriteFile",
+		"VirtualAlloc",
+		"VirtualFree",
+		"CreateThread",
+		"Sleep",
+	}
+	var coreHintOff [7]u32
+	for k := usize(0); k < PEImpCount; k++ {
+		coreHintOff[k] = cur
+		el := u32(2 + len(impNames[k]) + 1)
+		if (el & 1) != 0 { el++ }
+		cur += el
+	}
+	var dynHintOff [256]u32
+	for k := u32(0); k < s.DynSymCount && k < 256; k++ {
+		dynHintOff[k] = cur
+		el := u32(2 + usize(dynFuncLen[k]) + 1)
+		if (el & 1) != 0 { el++ }
+		cur += el
+	}
+	idataUsed := cur
+	if idataUsed < 0x200 { idataUsed = 0x200 }
+	idataRawSz := peAlign(idataUsed, PEFileAlign)
+	idataVirtSz := peAlign(idataUsed, PESecAlign)
+
 	codeSz := s.CodeLen
 	if codeSz < 16 { codeSz = 16 }
 	textRawSz := peAlign(codeSz+16, PEFileAlign)
@@ -59,8 +197,7 @@ func LinkPE32Plus(s *State) bool {
 
 	idataRVA := bssRVA + bssVirtSz
 	idataRawOff := rdataRawOff + rdataRawSz
-	idataRawSz := u32(0x200)
-	sizeOfImage := idataRVA + PESecAlign
+	sizeOfImage := idataRVA + idataVirtSz
 
 	totalFile := usize(idataRawOff + idataRawSz)
 	if totalFile > MaxOutBuf {
@@ -68,6 +205,30 @@ func LinkPE32Plus(s *State) bool {
 	}
 	for i := usize(0); i < totalFile; i++ {
 		s.OutBuf[i] = 0
+	}
+
+	// Assign IAT slot RVAs per DLL (DLL 0 core imports are always at slots 0..6!)
+	var coreIatRVA [7]u32
+	var dynIatRVA [256]u32
+	var dllIltOff [16]u32
+	var dllIatOff [16]u32
+	var thunkSlot u32 = 0
+	for d := u32(0); d < dllCnt; d++ {
+		dllIltOff[d] = iltBase + thunkSlot*8
+		dllIatOff[d] = iatBase + thunkSlot*8
+		if d == 0 {
+			for k := usize(0); k < PEImpCount; k++ {
+				coreIatRVA[k] = idataRVA + iatBase + thunkSlot*8
+				thunkSlot++
+			}
+		}
+		for k := u32(0); k < s.DynSymCount && k < 256; k++ {
+			if dynDllIdx[k] == d {
+				dynIatRVA[k] = idataRVA + iatBase + thunkSlot*8
+				thunkSlot++
+			}
+		}
+		thunkSlot++ // null terminator thunk for this DLL
 	}
 
 	// 1. DOS Header ("MZ") + e_lfanew = 0x80
@@ -107,47 +268,43 @@ func LinkPE32Plus(s *State) bool {
 
 	// Data Directory[1]: Import Table -> idataRVA
 	put4(s.OutBuf[:], opt+112+8, idataRVA)
-	put4(s.OutBuf[:], opt+112+12, 40)
-	// Data Directory[12]: IAT -> idataRVA + PEIdIatOff
-	put4(s.OutBuf[:], opt+112+96, idataRVA+PEIdIatOff)
-	put4(s.OutBuf[:], opt+112+100, u32((PEImpCount+1)*8))
+	put4(s.OutBuf[:], opt+112+12, dirSz)
+	// Data Directory[12]: IAT -> idataRVA + iatBase
+	put4(s.OutBuf[:], opt+112+96, idataRVA+iatBase)
+	put4(s.OutBuf[:], opt+112+100, totalThunks*8)
 
 	// 4. Section Headers at opt + 240 (0x188..0x227)
 	sh := opt + 240
-	// Section 1: .text
 	putCStr(s.OutBuf[:], sh+0, ".text")
 	put4(s.OutBuf[:], sh+8, codeSz)
 	put4(s.OutBuf[:], sh+12, PETextRVA)
 	put4(s.OutBuf[:], sh+16, textRawSz)
 	put4(s.OutBuf[:], sh+20, textRawOff)
-	put4(s.OutBuf[:], sh+36, 0x60000020) // CODE | EXECUTE | READ
+	put4(s.OutBuf[:], sh+36, 0x60000020)
 
-	// Section 2: .rdata
 	sh2 := sh + 40
 	putCStr(s.OutBuf[:], sh2+0, ".rdata")
 	put4(s.OutBuf[:], sh2+8, roVirt)
 	put4(s.OutBuf[:], sh2+12, rdataRVA)
 	put4(s.OutBuf[:], sh2+16, rdataRawSz)
 	put4(s.OutBuf[:], sh2+20, rdataRawOff)
-	put4(s.OutBuf[:], sh2+36, 0x40000040) // INITIALIZED_DATA | READ
+	put4(s.OutBuf[:], sh2+36, 0x40000040)
 
-	// Section 3: .bss
 	sh3 := sh + 80
 	putCStr(s.OutBuf[:], sh3+0, ".bss")
 	put4(s.OutBuf[:], sh3+8, bssVirt)
 	put4(s.OutBuf[:], sh3+12, bssRVA)
 	put4(s.OutBuf[:], sh3+16, 0)
 	put4(s.OutBuf[:], sh3+20, 0)
-	put4(s.OutBuf[:], sh3+36, 0xC0000080) // UNINITIALIZED_DATA | READ | WRITE
+	put4(s.OutBuf[:], sh3+36, 0xC0000080)
 
-	// Section 4: .idata
 	sh4 := sh + 120
 	putCStr(s.OutBuf[:], sh4+0, ".idata")
-	put4(s.OutBuf[:], sh4+8, idataRawSz)
+	put4(s.OutBuf[:], sh4+8, idataUsed)
 	put4(s.OutBuf[:], sh4+12, idataRVA)
 	put4(s.OutBuf[:], sh4+16, idataRawSz)
 	put4(s.OutBuf[:], sh4+20, idataRawOff)
-	put4(s.OutBuf[:], sh4+36, 0xC0000040) // INITIALIZED_DATA | READ | WRITE
+	put4(s.OutBuf[:], sh4+36, 0xC0000040)
 
 	// 5. Copy .text and patch ALL PE32+ relocations & IAT calls
 	for i := usize(0); i < usize(s.CodeLen); i++ {
@@ -168,9 +325,12 @@ func LinkPE32Plus(s *State) bool {
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
 			put8(s.OutBuf[:], off, textVaddr+u64(s.Labels[fx.Target]))
 		} else if fx.Kind == FixPEImp && usize(fx.Target) < PEImpCount {
-			iatSlotRVA := idataRVA + PEIdIatOff + fx.Target*8
 			nextRipRVA := PETextRVA + fx.CodeOff + 4
-			rel := i32(iatSlotRVA) - i32(nextRipRVA)
+			rel := i32(coreIatRVA[fx.Target]) - i32(nextRipRVA)
+			put4(s.OutBuf[:], off, u32(rel))
+		} else if fx.Kind == FixDynIat && fx.Target < s.DynSymCount && fx.Target < 256 {
+			nextRipRVA := PETextRVA + fx.CodeOff + 4
+			rel := i32(dynIatRVA[fx.Target]) - i32(nextRipRVA)
 			put4(s.OutBuf[:], off, u32(rel))
 		}
 	}
@@ -180,34 +340,45 @@ func LinkPE32Plus(s *State) bool {
 		s.OutBuf[usize(rdataRawOff)+i] = s.RoBuf[i]
 	}
 
-	// 7. Populate .idata importing 7 kernel32.dll functions
+	// 7. Populate .idata Import Directory, DLL names, Hint/Names, ILT, and IAT
 	id := usize(idataRawOff)
-	// Import Directory Entry 0 (20 bytes): ILT, TimeDateStamp=0, Forwarder=0, Name, IAT
-	put4(s.OutBuf[:], id+0, idataRVA+PEIdIltOff)
-	put4(s.OutBuf[:], id+12, idataRVA+PEIdDllOff)
-	put4(s.OutBuf[:], id+16, idataRVA+PEIdIatOff)
-	// DLL name
-	putCStr(s.OutBuf[:], id+usize(PEIdDllOff), "kernel32.dll")
-
-	impNames := [7]string{
-		"ExitProcess",
-		"GetStdHandle",
-		"WriteFile",
-		"VirtualAlloc",
-		"VirtualFree",
-		"CreateThread",
-		"Sleep",
+	for d := u32(0); d < dllCnt; d++ {
+		de := id + usize(d)*20
+		put4(s.OutBuf[:], de+0, idataRVA+dllIltOff[d])
+		put4(s.OutBuf[:], de+12, idataRVA+dllStrOff[d])
+		put4(s.OutBuf[:], de+16, idataRVA+dllIatOff[d])
+		pePutBytesZ(s.OutBuf[:], id+usize(dllStrOff[d]), dllNames[d][:dllLens[d]])
 	}
-	hintPos := PEIdHintOff
 	for k := usize(0); k < PEImpCount; k++ {
-		hintRVA := idataRVA + hintPos
-		put8(s.OutBuf[:], id+usize(PEIdIltOff)+k*8, u64(hintRVA))
-		put8(s.OutBuf[:], id+usize(PEIdIatOff)+k*8, u64(hintRVA))
-		put2(s.OutBuf[:], id+usize(hintPos), 0)
-		putCStr(s.OutBuf[:], id+usize(hintPos)+2, impNames[k])
-		entryLen := u32(2 + len(impNames[k]) + 1)
-		if (entryLen & 1) != 0 { entryLen++ } // PE Hint/Name entries must be 2-byte aligned
-		hintPos += entryLen
+		put2(s.OutBuf[:], id+usize(coreHintOff[k]), 0)
+		putCStr(s.OutBuf[:], id+usize(coreHintOff[k])+2, impNames[k])
+	}
+	for k := u32(0); k < s.DynSymCount && k < 256; k++ {
+		put2(s.OutBuf[:], id+usize(dynHintOff[k]), 0)
+		fo := usize(dynFuncOff[k])
+		fl := usize(dynFuncLen[k])
+		pePutBytesZ(s.OutBuf[:], id+usize(dynHintOff[k])+2, s.DynStrBuf[fo:fo+fl])
+	}
+	_ = hintBase
+	var curSlot u32 = 0
+	for d := u32(0); d < dllCnt; d++ {
+		if d == 0 {
+			for k := usize(0); k < PEImpCount; k++ {
+				hRVA := u64(idataRVA + coreHintOff[k])
+				put8(s.OutBuf[:], id+usize(iltBase+curSlot*8), hRVA)
+				put8(s.OutBuf[:], id+usize(iatBase+curSlot*8), hRVA)
+				curSlot++
+			}
+		}
+		for k := u32(0); k < s.DynSymCount && k < 256; k++ {
+			if dynDllIdx[k] == d {
+				hRVA := u64(idataRVA + dynHintOff[k])
+				put8(s.OutBuf[:], id+usize(iltBase+curSlot*8), hRVA)
+				put8(s.OutBuf[:], id+usize(iatBase+curSlot*8), hRVA)
+				curSlot++
+			}
+		}
+		curSlot++ // null terminator thunk
 	}
 
 	s.OutLen = totalFile

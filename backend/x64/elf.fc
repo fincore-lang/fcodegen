@@ -92,6 +92,496 @@ func LinkELF64(s *State) bool {
 	return LinkELF64WithSymbols(s, nil)
 }
 
+// elfAppendSymtabAndDwarf appends `.shstrtab`, `.strtab`, `.symtab`, optional DWARF v4
+// `.debug_abbrev`/`.debug_info`/`.debug_line`, and section headers at `startPos`.
+func elfAppendSymtabAndDwarf(s *State, m const *ir.Module, startPos usize, textVaddr u64, textFileOff u64) (usize, u64, u16, u16) {
+	if m == nil || m.FuncCount == 0 {
+		return startPos, 0, 0, 0
+	}
+	pos := (startPos + 7) & ^usize(7)
+	for i := startPos; i < pos; i++ { s.OutBuf[i] = 0 }
+
+	// .shstrtab
+	shstrOff := pos
+	shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00"
+	for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
+	shstrLen := len(shstr)
+	pos += shstrLen
+
+	// .strtab (symbol names: _start + every fMIR function)
+	strtabOff := pos
+	put1(s.OutBuf[:], pos, 0); pos++
+	startNameIdx := u32(pos - strtabOff)
+	stName := "_start\x00"
+	for i := usize(0); i < len(stName); i++ { put1(s.OutBuf[:], pos+i, stName[i]) }
+	pos += len(stName)
+
+	var fnNameIdx [MaxFuncs]u32
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		fnNameIdx[fi] = u32(pos - strtabOff)
+		nm := m.Strings.Slice(m.Funcs[fi].NameStr)
+		for k := usize(0); k < len(nm); k++ { put1(s.OutBuf[:], pos+k, nm[k]) }
+		pos += len(nm)
+		put1(s.OutBuf[:], pos, 0); pos++
+	}
+	strtabLen := pos - strtabOff
+
+	// .symtab (24 bytes per Elf64_Sym: null + _start + funcs)
+	pos = (pos + 7) & ^usize(7)
+	symtabOff := pos
+	for k := usize(0); k < 24; k++ { put1(s.OutBuf[:], pos+k, 0) }
+	pos += 24
+	put4(s.OutBuf[:], pos+0, startNameIdx)
+	put1(s.OutBuf[:], pos+4, 0x12)
+	put1(s.OutBuf[:], pos+5, 0)
+	put2(s.OutBuf[:], pos+6, 1)
+	put8(s.OutBuf[:], pos+8, textVaddr+u64(s.EntryOff))
+	put8(s.OutBuf[:], pos+16, 16)
+	pos += 24
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		var fsz u64 = 0
+		if s.Funcs[fi].EndOff > s.Funcs[fi].StartOff {
+			fsz = u64(s.Funcs[fi].EndOff - s.Funcs[fi].StartOff)
+		}
+		put4(s.OutBuf[:], pos+0, fnNameIdx[fi])
+		put1(s.OutBuf[:], pos+4, 0x12)
+		put1(s.OutBuf[:], pos+5, 0)
+		put2(s.OutBuf[:], pos+6, 1)
+		put8(s.OutBuf[:], pos+8, textVaddr+u64(s.Funcs[fi].StartOff))
+		put8(s.OutBuf[:], pos+16, fsz)
+		pos += 24
+	}
+	symtabLen := pos - symtabOff
+
+	// Optional DWARF v4 .debug_abbrev, .debug_info, and .debug_line sections
+	var abbrevOff usize = 0
+	var abbrevLen usize = 0
+	var infoOff usize = 0
+	var infoLen usize = 0
+	var dbgOff usize = 0
+	var dbgLen usize = 0
+	if s.LineCount > 0 && pos+512 < MaxOutBuf {
+		abbrevOff = pos
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 0x11); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 0x25); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
+		put1(s.OutBuf[:], pos, 0x13); pos++; put1(s.OutBuf[:], pos, 0x05); pos++
+		put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
+		put1(s.OutBuf[:], pos, 0x1B); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
+		put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
+		put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
+		put1(s.OutBuf[:], pos, 0x10); pos++; put1(s.OutBuf[:], pos, 0x17); pos++
+		put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
+		put1(s.OutBuf[:], pos, 2); pos++
+		put1(s.OutBuf[:], pos, 0x2E); pos++
+		put1(s.OutBuf[:], pos, 0); pos++
+		put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
+		put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
+		put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
+		put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
+		put1(s.OutBuf[:], pos, 0); pos++
+		abbrevLen = pos - abbrevOff
+
+		infoOff = pos
+		put4(s.OutBuf[:], pos, 0); pos += 4
+		put2(s.OutBuf[:], pos, 4); pos += 2
+		put4(s.OutBuf[:], pos, 0); pos += 4
+		put1(s.OutBuf[:], pos, 8); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		pos = putStrZ(s.OutBuf[:], pos, "finc")
+		put2(s.OutBuf[:], pos, 0x000C); pos += 2
+		if s.DebugFileCount > 0 {
+			fo := usize(s.DebugFiles[0])
+			fl := usize(s.DebugFileLens[0])
+			pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
+		} else if mn := m.Strings.Slice(m.NameStr); len(mn) > 0 {
+			pos = putBytesZ(s.OutBuf[:], pos, mn)
+		} else {
+			pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+		}
+		if s.DebugCompLen > 0 {
+			co := usize(s.DebugCompOff)
+			cl := usize(s.DebugCompLen)
+			pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[co:co+cl])
+		} else {
+			pos = putStrZ(s.OutBuf[:], pos, ".")
+		}
+		put8(s.OutBuf[:], pos, textVaddr); pos += 8
+		put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
+		put4(s.OutBuf[:], pos, 0); pos += 4
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs && pos+512 < MaxOutBuf; fi++ {
+			if s.Funcs[fi].EndOff <= s.Funcs[fi].StartOff {
+				continue
+			}
+			put1(s.OutBuf[:], pos, 2); pos++
+			if s.Funcs[fi].NameLen > 0 {
+				no := usize(s.Funcs[fi].NameOff)
+				nl := usize(s.Funcs[fi].NameLen)
+				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[no:no+nl])
+			} else {
+				pos = putBytesZ(s.OutBuf[:], pos, m.Strings.Slice(m.Funcs[fi].NameStr))
+			}
+			put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].StartOff)); pos += 8
+			put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].EndOff)); pos += 8
+		}
+		put1(s.OutBuf[:], pos, 0); pos++
+		infoLen = pos - infoOff
+		put4(s.OutBuf[:], infoOff, u32(infoLen-4))
+
+		dbgOff = pos
+		put4(s.OutBuf[:], pos, 0); pos += 4
+		put2(s.OutBuf[:], pos, 4); pos += 2
+		hdrLenPos := pos
+		put4(s.OutBuf[:], pos, 0); pos += 4
+		hdrStart := pos
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 0xFB); pos++
+		put1(s.OutBuf[:], pos, 14); pos++
+		put1(s.OutBuf[:], pos, 13); pos++
+		stdOps := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
+		for k := usize(0); k < 12; k++ { put1(s.OutBuf[:], pos, stdOps[k]); pos++ }
+		put1(s.OutBuf[:], pos, 0); pos++
+		if s.DebugFileCount > 0 {
+			for fi := u32(0); fi < s.DebugFileCount && pos+512 < MaxOutBuf; fi++ {
+				fo := usize(s.DebugFiles[fi])
+				fl := usize(s.DebugFileLens[fi])
+				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
+				put1(s.OutBuf[:], pos, 0); pos++
+				put1(s.OutBuf[:], pos, 0); pos++
+				put1(s.OutBuf[:], pos, 0); pos++
+			}
+		} else {
+			mn := m.Strings.Slice(m.NameStr)
+			if len(mn) == 0 {
+				pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+			} else {
+				pos = putBytesZ(s.OutBuf[:], pos, mn)
+			}
+			put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 0); pos++
+		}
+		put1(s.OutBuf[:], pos, 0); pos++
+		put4(s.OutBuf[:], hdrLenPos, u32(pos-hdrStart))
+
+		var prevFile u32 = 1
+		var prevLine i64 = 1
+		var prevAddr u64 = 0
+		addrSet := false
+		for li := u32(0); li < s.LineCount && pos+48 < MaxOutBuf; li++ {
+			le := s.Lines[li]
+			addr := textVaddr + u64(le.CodeOff)
+			if addrSet && addr < prevAddr {
+				put1(s.OutBuf[:], pos, 0); pos++
+				put1(s.OutBuf[:], pos, 1); pos++
+				put1(s.OutBuf[:], pos, 1); pos++
+				prevFile = 1
+				prevLine = 1
+				addrSet = false
+			}
+			if le.FileID > 0 && le.FileID != prevFile {
+				put1(s.OutBuf[:], pos, 4); pos++
+				pos = putULEB128(s.OutBuf[:], pos, u64(le.FileID))
+				prevFile = le.FileID
+			}
+			put1(s.OutBuf[:], pos, 0); pos++
+			put1(s.OutBuf[:], pos, 9); pos++
+			put1(s.OutBuf[:], pos, 2); pos++
+			put8(s.OutBuf[:], pos, addr); pos += 8
+			prevAddr = addr
+			addrSet = true
+			delta := i64(le.Line) - prevLine
+			if delta != 0 {
+				put1(s.OutBuf[:], pos, 3); pos++
+				pos = putSLEB128(s.OutBuf[:], pos, delta)
+				prevLine = i64(le.Line)
+			}
+			put1(s.OutBuf[:], pos, 1); pos++
+		}
+		put1(s.OutBuf[:], pos, 0); pos++
+		put1(s.OutBuf[:], pos, 9); pos++
+		put1(s.OutBuf[:], pos, 2); pos++
+		put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
+		put1(s.OutBuf[:], pos, 0); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		put1(s.OutBuf[:], pos, 1); pos++
+		dbgLen = pos - dbgOff
+		put4(s.OutBuf[:], dbgOff, u32(dbgLen-4))
+	}
+
+	pos = (pos + 7) & ^usize(7)
+	shOff := u64(pos)
+	var shNum u16 = 5
+	if dbgLen > 0 { shNum = 8 }
+	var shStrNdx u16 = 4
+	total := startPos
+	if pos+usize(shNum)*64 <= MaxOutBuf {
+		for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
+		putShdr(s.OutBuf[:], pos+64, 1, 1, 6, textVaddr, textFileOff, u64(s.CodeLen), 0, 0, 16, 0)
+		putShdr(s.OutBuf[:], pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)
+		putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)
+		putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)
+		if dbgLen > 0 {
+			putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0)
+			putShdr(s.OutBuf[:], pos+384, 47, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)
+			putShdr(s.OutBuf[:], pos+448, 59, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0)
+		}
+		total = pos + usize(shNum)*64
+	}
+	return total, shOff, shNum, shStrNdx
+}
+
+func putPhdr(buf []byte, off usize, pType u32, pFlags u32, pOff u64, pVaddr u64, pFileSz u64, pMemSz u64, pAlign u64) {
+	put4(buf, off+0, pType)
+	put4(buf, off+4, pFlags)
+	put8(buf, off+8, pOff)
+	put8(buf, off+16, pVaddr)
+	put8(buf, off+24, pVaddr)
+	put8(buf, off+32, pFileSz)
+	put8(buf, off+40, pMemSz)
+	put8(buf, off+48, pAlign)
+}
+
+func elfAlign64(v u64, a u64) u64 {
+	if a <= 1 { return v }
+	return (v + (a - 1)) & ^(a - 1)
+}
+
+// LinkELF64Dynamic emits a zero-toolchain dynamically-linked Linux x86-64 ELF64 binary
+// with PT_PHDR, PT_INTERP (/lib64/ld-linux-x86-64.so.2), SysV .hash, .dynsym, .dynstr,
+// .rela.dyn (R_X86_64_GLOB_DAT, DF_BIND_NOW), .plt stubs, .dynamic, .got, .bss, plus
+// optional .symtab and DWARF v4 debug sections. Zero gcc/ld required!
+func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
+	s.AddDynNeeded(const []byte("libc.so.6"))
+	lsmIdx := s.FindOrAddDynSym(const []byte("__libc_start_main"))
+
+	// Build .dynstr table
+	var dynStr [16384]byte
+	dynStrLen := usize(1)
+	dynStr[0] = 0
+	var needOff [32]u32
+	for i := u32(0); i < s.DynNeededCount; i++ {
+		o := usize(s.DynNeeded[i])
+		l := usize(s.DynNeededLens[i])
+		if dynStrLen+l+1 > len(dynStr) { return false }
+		needOff[i] = u32(dynStrLen)
+		for k := usize(0); k < l; k++ { dynStr[dynStrLen+k] = s.DynStrBuf[o+k] }
+		dynStrLen += l
+		dynStr[dynStrLen] = 0
+		dynStrLen++
+	}
+	var symOff [256]u32
+	for i := u32(0); i < s.DynSymCount; i++ {
+		o := usize(s.DynSyms[i])
+		l := usize(s.DynSymLens[i])
+		if dynStrLen+l+1 > len(dynStr) { return false }
+		symOff[i] = u32(dynStrLen)
+		for k := usize(0); k < l; k++ { dynStr[dynStrLen+k] = s.DynStrBuf[o+k] }
+		dynStrLen += l
+		dynStr[dynStrLen] = 0
+		dynStrLen++
+	}
+
+	const phNum u16 = 7
+	const pageSz u64 = 0x1000
+	phOff := u64(64)
+	phTotalSz := u64(phNum) * 56
+
+	interpStr := "/lib64/ld-linux-x86-64.so.2"
+	interpOff := phOff + phTotalSz
+	interpLen := u64(len(interpStr) + 1)
+
+	nDynSyms := u64(1 + s.DynSymCount)
+	hashOff := elfAlign64(interpOff+interpLen, 4)
+	hashSz := (2 + 1 + nDynSyms) * 4
+
+	dynsymOff := elfAlign64(hashOff+hashSz, 8)
+	dynsymSz := nDynSyms * 24
+
+	dynstrOff := dynsymOff + dynsymSz
+	dynstrSz := u64(dynStrLen)
+
+	relaOff := elfAlign64(dynstrOff+dynstrSz, 8)
+	relaSz := u64(s.DynSymCount) * 24
+
+	textFileOff := elfAlign64(relaOff+relaSz, 64)
+	if textFileOff < pageSz { textFileOff = pageSz }
+	textVaddr := ELFBaseVaddr + textFileOff
+
+	pltFileOff := elfAlign64(textFileOff+u64(s.CodeLen), 16)
+	pltVaddr := ELFBaseVaddr + pltFileOff
+	pltStubBase := pltVaddr + 32 // 32B _fc_dyn_start + 8B per imported sym
+	pltSz := 32 + u64(s.DynSymCount)*8
+	rxEndOff := pltFileOff + pltSz
+
+	roFileOff := elfAlign64(rxEndOff, pageSz)
+	roVaddr := ELFBaseVaddr + roFileOff
+	roFileSz := u64(s.RoLen)
+	if roFileSz == 0 { roFileSz = 1 }
+	roEndOff := roFileOff + roFileSz
+
+	rwFileOff := elfAlign64(roEndOff, pageSz)
+	rwVaddr := ELFBaseVaddr + rwFileOff
+
+	dynFileOff := rwFileOff
+	dynVaddr := rwVaddr
+	dynEntCnt := u64(s.DynNeededCount) + 10
+	dynSz := dynEntCnt * 16
+
+	gotFileOff := elfAlign64(dynFileOff+dynSz, 8)
+	gotVaddr := ELFBaseVaddr + gotFileOff
+	gotSz := u64(s.DynSymCount) * 8
+
+	rwFileSz := (gotFileOff - rwFileOff) + gotSz
+	bssRelOff := elfAlign64(rwFileSz, 16)
+	bssVaddr := rwVaddr + bssRelOff
+	rwMemSz := bssRelOff + u64(s.BssLen)
+	if rwMemSz == 0 { rwMemSz = 16 }
+
+	totalFileSz := usize(rwFileOff + rwFileSz)
+	if totalFileSz+4096 > MaxOutBuf {
+		return false
+	}
+	for i := usize(0); i < totalFileSz; i++ {
+		s.OutBuf[i] = 0
+	}
+
+	// Copy .text and patch all fixups (including FixRel32Dyn -> PLT stub)
+	for i := usize(0); i < usize(s.CodeLen); i++ {
+		s.OutBuf[usize(textFileOff)+i] = s.Code[i]
+	}
+	for fi := u32(0); fi < s.FixupCount; fi++ {
+		fx := s.Fixups[fi]
+		p := usize(textFileOff) + usize(fx.CodeOff)
+		if fx.Kind == FixAbsRo64 {
+			put8(s.OutBuf[:], p, roVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsBss64 {
+			put8(s.OutBuf[:], p, bssVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
+			put8(s.OutBuf[:], p, textVaddr+u64(s.Funcs[fx.Target].StartOff))
+		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
+			put8(s.OutBuf[:], p, textVaddr+u64(s.Labels[fx.Target]))
+		} else if fx.Kind == FixRel32Dyn && fx.Target < s.DynSymCount {
+			stubVaddr := pltStubBase + u64(fx.Target)*8
+			nextRip := textVaddr + u64(fx.CodeOff) + 4
+			put4(s.OutBuf[:], p, u32(i32(i64(stubVaddr)-i64(nextRip))))
+		}
+	}
+
+	// Write .interp
+	for i := usize(0); i < len(interpStr); i++ { put1(s.OutBuf[:], usize(interpOff)+i, interpStr[i]) }
+	put1(s.OutBuf[:], usize(interpOff)+len(interpStr), 0)
+
+	// Write SysV .hash
+	put4(s.OutBuf[:], usize(hashOff)+0, 1)
+	put4(s.OutBuf[:], usize(hashOff)+4, u32(nDynSyms))
+
+	// Write .dynsym
+	for k := u32(0); k < s.DynSymCount; k++ {
+		so := usize(dynsymOff) + usize(k+1)*24
+		put4(s.OutBuf[:], so+0, symOff[k])
+		put1(s.OutBuf[:], so+4, 0x12) // STB_GLOBAL | STT_FUNC
+		put1(s.OutBuf[:], so+5, 0)
+		put2(s.OutBuf[:], so+6, 0) // SHN_UNDEF
+		put8(s.OutBuf[:], so+8, 0)
+		put8(s.OutBuf[:], so+16, 0)
+	}
+
+	// Write .dynstr
+	for i := usize(0); i < dynStrLen; i++ { put1(s.OutBuf[:], usize(dynstrOff)+i, dynStr[i]) }
+
+	// Write .rela.dyn (R_X86_64_GLOB_DAT = 6)
+	for k := u32(0); k < s.DynSymCount; k++ {
+		ro := usize(relaOff) + usize(k)*24
+		put8(s.OutBuf[:], ro+0, gotVaddr+u64(k)*8)
+		put8(s.OutBuf[:], ro+8, (u64(k+1)<<32)|u64(6))
+		put8(s.OutBuf[:], ro+16, 0)
+	}
+
+	// Emit 32-byte _fc_dyn_start at pltFileOff calling __libc_start_main(mainVaddr, argc, argv, 0, 0, rtld_fini, stack_end)
+	mainVaddr := textVaddr + u64(s.DynMainOff)
+	po := usize(pltFileOff)
+	put1(s.OutBuf[:], po+0, 0x31); put1(s.OutBuf[:], po+1, 0xED)                                // xorl %ebp, %ebp
+	put1(s.OutBuf[:], po+2, 0x49); put1(s.OutBuf[:], po+3, 0x89); put1(s.OutBuf[:], po+4, 0xD1) // movq %rdx, %r9
+	put1(s.OutBuf[:], po+5, 0x5E)                                                               // popq %rsi (argc)
+	put1(s.OutBuf[:], po+6, 0x48); put1(s.OutBuf[:], po+7, 0x89); put1(s.OutBuf[:], po+8, 0xE2) // movq %rsp, %rdx (argv)
+	put1(s.OutBuf[:], po+9, 0x48); put1(s.OutBuf[:], po+10, 0x83); put1(s.OutBuf[:], po+11, 0xE4); put1(s.OutBuf[:], po+12, 0xF0) // andq $-16, %rsp
+	put1(s.OutBuf[:], po+13, 0x50)                                                              // pushq %rax
+	put1(s.OutBuf[:], po+14, 0x54)                                                              // pushq %rsp
+	put1(s.OutBuf[:], po+15, 0x45); put1(s.OutBuf[:], po+16, 0x31); put1(s.OutBuf[:], po+17, 0xC0) // xorl %r8d, %r8d
+	put1(s.OutBuf[:], po+18, 0x31); put1(s.OutBuf[:], po+19, 0xC9)                                 // xorl %ecx, %ecx
+	put1(s.OutBuf[:], po+20, 0xBF); put4(s.OutBuf[:], po+21, u32(mainVaddr))                       // movl $mainVaddr, %edi
+	put1(s.OutBuf[:], po+25, 0xFF); put1(s.OutBuf[:], po+26, 0x15)                                 // call *got[lsmIdx](%rip)
+	lsmDisp := i64(gotVaddr+u64(lsmIdx)*8) - i64(pltVaddr+31)
+	put4(s.OutBuf[:], po+27, u32(i32(lsmDisp)))
+	put1(s.OutBuf[:], po+31, 0xF4) // hlt
+
+	// Emit 8-byte PLT stubs (`jmp *got[k](%rip); nop; nop`)
+	for k := u32(0); k < s.DynSymCount; k++ {
+		so := usize(pltFileOff) + 32 + usize(k)*8
+		stubVaddr := pltStubBase + u64(k)*8
+		slotVaddr := gotVaddr + u64(k)*8
+		disp := i64(slotVaddr) - i64(stubVaddr+6)
+		put1(s.OutBuf[:], so+0, 0xFF); put1(s.OutBuf[:], so+1, 0x25)
+		put4(s.OutBuf[:], so+2, u32(i32(disp)))
+		put1(s.OutBuf[:], so+6, 0x90); put1(s.OutBuf[:], so+7, 0x90)
+	}
+
+	// Copy .rodata
+	for i := usize(0); i < usize(s.RoLen); i++ { put1(s.OutBuf[:], usize(roFileOff)+i, s.RoBuf[i]) }
+
+	// Write .dynamic entries
+	dp := usize(dynFileOff)
+	for i := u32(0); i < s.DynNeededCount; i++ {
+		put8(s.OutBuf[:], dp, 1); put8(s.OutBuf[:], dp+8, u64(needOff[i])); dp += 16 // DT_NEEDED
+	}
+	put8(s.OutBuf[:], dp, 4); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+hashOff); dp += 16   // DT_HASH
+	put8(s.OutBuf[:], dp, 5); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+dynstrOff); dp += 16 // DT_STRTAB
+	put8(s.OutBuf[:], dp, 6); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+dynsymOff); dp += 16 // DT_SYMTAB
+	put8(s.OutBuf[:], dp, 7); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+relaOff); dp += 16   // DT_RELA
+	put8(s.OutBuf[:], dp, 8); put8(s.OutBuf[:], dp+8, relaSz); dp += 16                 // DT_RELASZ
+	put8(s.OutBuf[:], dp, 9); put8(s.OutBuf[:], dp+8, 24); dp += 16                     // DT_RELAENT
+	put8(s.OutBuf[:], dp, 10); put8(s.OutBuf[:], dp+8, dynstrSz); dp += 16              // DT_STRSZ
+	put8(s.OutBuf[:], dp, 11); put8(s.OutBuf[:], dp+8, 24); dp += 16                    // DT_SYMENT
+	put8(s.OutBuf[:], dp, 30); put8(s.OutBuf[:], dp+8, 8); dp += 16                     // DT_FLAGS = DF_BIND_NOW
+	put8(s.OutBuf[:], dp, 0); put8(s.OutBuf[:], dp+8, 0)                                // DT_NULL
+
+	// Append .symtab + optional DWARF v4 debug sections
+	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, totalFileSz, textVaddr, textFileOff)
+
+	// ELF64 Header (entry = _fc_dyn_start at pltVaddr)
+	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
+	put1(s.OutBuf[:], 4, 2); put1(s.OutBuf[:], 5, 1); put1(s.OutBuf[:], 6, 1)
+	put2(s.OutBuf[:], 16, 2)        // ET_EXEC
+	put2(s.OutBuf[:], 18, 62)       // EM_X86_64
+	put4(s.OutBuf[:], 20, 1)        // EV_CURRENT
+	put8(s.OutBuf[:], 24, pltVaddr) // e_entry = _fc_dyn_start
+	put8(s.OutBuf[:], 32, phOff)
+	put8(s.OutBuf[:], 40, shOff)
+	put4(s.OutBuf[:], 48, 0)
+	put2(s.OutBuf[:], 52, 64)
+	put2(s.OutBuf[:], 54, 56)
+	put2(s.OutBuf[:], 56, phNum)
+	put2(s.OutBuf[:], 58, 64)
+	put2(s.OutBuf[:], 60, shNum)
+	put2(s.OutBuf[:], 62, shStrNdx)
+
+	// 7 Program Headers
+	putPhdr(s.OutBuf[:], 64+0*56, 6, 4, phOff, ELFBaseVaddr+phOff, phTotalSz, phTotalSz, 8)
+	putPhdr(s.OutBuf[:], 64+1*56, 3, 4, interpOff, ELFBaseVaddr+interpOff, interpLen, interpLen, 1)
+	putPhdr(s.OutBuf[:], 64+2*56, 1, 5, 0, ELFBaseVaddr, rxEndOff, rxEndOff, pageSz)
+	putPhdr(s.OutBuf[:], 64+3*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, pageSz)
+	putPhdr(s.OutBuf[:], 64+4*56, 1, 6, rwFileOff, rwVaddr, rwFileSz, rwMemSz, pageSz)
+	putPhdr(s.OutBuf[:], 64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
+	putPhdr(s.OutBuf[:], 64+6*56, 0x6474E551, 6, 0, 0, 0, 0, 16)
+
+	s.OutLen = total
+	return true
+}
+
 // LinkELF64WithSymbols emits an executable ELF64 binary with `.rodata`, `.bss`,
 // and optional `.symtab`/`.strtab` function symbols (when `m != nil`).
 func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
@@ -128,256 +618,7 @@ func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
 		s.OutBuf[roFileOff+i] = s.RoBuf[i]
 	}
 
-	var shOff u64 = 0
-	var shNum u16 = 0
-	var shStrNdx u16 = 0
-	total := codeAndRoEnd
-
-	if m != nil && m.FuncCount > 0 {
-		// Align to 8 bytes for section tables
-		pos := (codeAndRoEnd + 7) & ^usize(7)
-		for i := codeAndRoEnd; i < pos; i++ { s.OutBuf[i] = 0 }
-
-		// .shstrtab
-		shstrOff := pos
-		shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00"
-		for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
-		shstrLen := len(shstr)
-		pos += shstrLen
-
-		// .strtab (symbol names: _start + every fMIR function)
-		strtabOff := pos
-		put1(s.OutBuf[:], pos, 0); pos++
-		startNameIdx := u32(pos - strtabOff)
-		stName := "_start\x00"
-		for i := usize(0); i < len(stName); i++ { put1(s.OutBuf[:], pos+i, stName[i]) }
-		pos += len(stName)
-
-		var fnNameIdx [MaxFuncs]u32
-		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
-			fnNameIdx[fi] = u32(pos - strtabOff)
-			nm := m.Strings.Slice(m.Funcs[fi].NameStr)
-			for k := usize(0); k < len(nm); k++ { put1(s.OutBuf[:], pos+k, nm[k]) }
-			pos += len(nm)
-			put1(s.OutBuf[:], pos, 0); pos++
-		}
-		strtabLen := pos - strtabOff
-
-		// .symtab (24 bytes per Elf64_Sym: null + _start + funcs)
-		pos = (pos + 7) & ^usize(7)
-		symtabOff := pos
-		// Sym 0: STN_UNDEF
-		for k := usize(0); k < 24; k++ { put1(s.OutBuf[:], pos+k, 0) }
-		pos += 24
-		// Sym 1: _start (STB_GLOBAL=1, STT_FUNC=2 => info=0x12)
-		put4(s.OutBuf[:], pos+0, startNameIdx)
-		put1(s.OutBuf[:], pos+4, 0x12)
-		put1(s.OutBuf[:], pos+5, 0)
-		put2(s.OutBuf[:], pos+6, 1) // .text section index
-		put8(s.OutBuf[:], pos+8, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff))
-		put8(s.OutBuf[:], pos+16, 16)
-		pos += 24
-		// Syms 2..: functions
-		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
-			var fsz u64 = 0
-			if s.Funcs[fi].EndOff > s.Funcs[fi].StartOff {
-				fsz = u64(s.Funcs[fi].EndOff - s.Funcs[fi].StartOff)
-			}
-			put4(s.OutBuf[:], pos+0, fnNameIdx[fi])
-			put1(s.OutBuf[:], pos+4, 0x12)
-			put1(s.OutBuf[:], pos+5, 0)
-			put2(s.OutBuf[:], pos+6, 1)
-			put8(s.OutBuf[:], pos+8, ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fi].StartOff))
-			put8(s.OutBuf[:], pos+16, fsz)
-			pos += 24
-		}
-		symtabLen := pos - symtabOff
-
-		// Optional DWARF v4 .debug_abbrev, .debug_info, and .debug_line sections
-		var abbrevOff usize = 0
-		var abbrevLen usize = 0
-		var infoOff usize = 0
-		var infoLen usize = 0
-		var dbgOff usize = 0
-		var dbgLen usize = 0
-		if s.LineCount > 0 && pos+512 < MaxOutBuf {
-			// .debug_abbrev (DWARF v4: Abbrev 1 = DW_TAG_compile_unit, Abbrev 2 = DW_TAG_subprogram)
-			abbrevOff = pos
-			put1(s.OutBuf[:], pos, 1); pos++    // abbrev code 1
-			put1(s.OutBuf[:], pos, 0x11); pos++ // DW_TAG_compile_unit
-			put1(s.OutBuf[:], pos, 1); pos++    // DW_CHILDREN_yes
-			put1(s.OutBuf[:], pos, 0x25); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_producer (DW_FORM_string)
-			put1(s.OutBuf[:], pos, 0x13); pos++; put1(s.OutBuf[:], pos, 0x05); pos++ // DW_AT_language (DW_FORM_data2)
-			put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_name (DW_FORM_string)
-			put1(s.OutBuf[:], pos, 0x1B); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_comp_dir (DW_FORM_string)
-			put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_low_pc (DW_FORM_addr)
-			put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_high_pc (DW_FORM_addr)
-			put1(s.OutBuf[:], pos, 0x10); pos++; put1(s.OutBuf[:], pos, 0x17); pos++ // DW_AT_stmt_list (DW_FORM_sec_offset)
-			put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 2); pos++    // abbrev code 2
-			put1(s.OutBuf[:], pos, 0x2E); pos++ // DW_TAG_subprogram
-			put1(s.OutBuf[:], pos, 0); pos++    // DW_CHILDREN_no
-			put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++ // DW_AT_name (DW_FORM_string)
-			put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_low_pc (DW_FORM_addr)
-			put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++ // DW_AT_high_pc (DW_FORM_addr)
-			put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 0); pos++ // end of abbrev table
-			abbrevLen = pos - abbrevOff
-
-			// .debug_info (DWARF v4 CU + DW_TAG_subprogram per function)
-			infoOff = pos
-			put4(s.OutBuf[:], pos, 0); pos += 4 // unit_length placeholder
-			put2(s.OutBuf[:], pos, 4); pos += 2 // version = 4
-			put4(s.OutBuf[:], pos, 0); pos += 4 // debug_abbrev_offset = 0
-			put1(s.OutBuf[:], pos, 8); pos++    // address_size = 8
-			put1(s.OutBuf[:], pos, 1); pos++    // Abbrev 1: DW_TAG_compile_unit
-			pos = putStrZ(s.OutBuf[:], pos, "finc")
-			put2(s.OutBuf[:], pos, 0x000C); pos += 2 // DW_LANG_C99
-			if s.DebugFileCount > 0 {
-				fo := usize(s.DebugFiles[0])
-				fl := usize(s.DebugFileLens[0])
-				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
-			} else if mn := m.Strings.Slice(m.NameStr); len(mn) > 0 {
-				pos = putBytesZ(s.OutBuf[:], pos, mn)
-			} else {
-				pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
-			}
-			if s.DebugCompLen > 0 {
-				co := usize(s.DebugCompOff)
-				cl := usize(s.DebugCompLen)
-				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[co:co+cl])
-			} else {
-				pos = putStrZ(s.OutBuf[:], pos, ".")
-			}
-			textVaddr := ELFBaseVaddr + ELFCodeOff
-			put8(s.OutBuf[:], pos, textVaddr); pos += 8
-			put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
-			put4(s.OutBuf[:], pos, 0); pos += 4 // DW_AT_stmt_list
-			for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs && pos+512 < MaxOutBuf; fi++ {
-				if s.Funcs[fi].EndOff <= s.Funcs[fi].StartOff {
-					continue
-				}
-				put1(s.OutBuf[:], pos, 2); pos++ // Abbrev 2: DW_TAG_subprogram
-				if s.Funcs[fi].NameLen > 0 {
-					no := usize(s.Funcs[fi].NameOff)
-					nl := usize(s.Funcs[fi].NameLen)
-					pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[no:no+nl])
-				} else {
-					pos = putBytesZ(s.OutBuf[:], pos, m.Strings.Slice(m.Funcs[fi].NameStr))
-				}
-				put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].StartOff)); pos += 8
-				put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].EndOff)); pos += 8
-			}
-			put1(s.OutBuf[:], pos, 0); pos++ // end of CU children
-			infoLen = pos - infoOff
-			put4(s.OutBuf[:], infoOff, u32(infoLen-4))
-
-			// .debug_line (DWARF v4 multi-file line number program)
-			dbgOff = pos
-			put4(s.OutBuf[:], pos, 0); pos += 4 // unit_length placeholder
-			put2(s.OutBuf[:], pos, 4); pos += 2 // DWARF v4
-			hdrLenPos := pos
-			put4(s.OutBuf[:], pos, 0); pos += 4 // header_length placeholder
-			hdrStart := pos
-			put1(s.OutBuf[:], pos, 1); pos++ // min_inst_length
-			put1(s.OutBuf[:], pos, 1); pos++ // max_ops_per_inst (DWARF v4)
-			put1(s.OutBuf[:], pos, 1); pos++ // default_is_stmt
-			put1(s.OutBuf[:], pos, 0xFB); pos++ // line_base = -5
-			put1(s.OutBuf[:], pos, 14); pos++   // line_range = 14
-			put1(s.OutBuf[:], pos, 13); pos++   // opcode_base = 13
-			stdOps := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
-			for k := usize(0); k < 12; k++ { put1(s.OutBuf[:], pos, stdOps[k]); pos++ }
-			put1(s.OutBuf[:], pos, 0); pos++ // include_directories (empty)
-			if s.DebugFileCount > 0 {
-				for fi := u32(0); fi < s.DebugFileCount && pos+512 < MaxOutBuf; fi++ {
-					fo := usize(s.DebugFiles[fi])
-					fl := usize(s.DebugFileLens[fi])
-					pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
-					put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
-					put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
-					put1(s.OutBuf[:], pos, 0); pos++ // size = 0
-				}
-			} else {
-				mn := m.Strings.Slice(m.NameStr)
-				if len(mn) == 0 {
-					pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
-				} else {
-					pos = putBytesZ(s.OutBuf[:], pos, mn)
-				}
-				put1(s.OutBuf[:], pos, 0); pos++ // dir_idx = 0
-				put1(s.OutBuf[:], pos, 0); pos++ // mtime = 0
-				put1(s.OutBuf[:], pos, 0); pos++ // size = 0
-			}
-			put1(s.OutBuf[:], pos, 0); pos++ // end of file_names
-			put4(s.OutBuf[:], hdrLenPos, u32(pos-hdrStart))
-
-			var prevFile u32 = 1
-			var prevLine i64 = 1
-			var prevAddr u64 = 0
-			addrSet := false
-			for li := u32(0); li < s.LineCount && pos+48 < MaxOutBuf; li++ {
-				le := s.Lines[li]
-				addr := textVaddr + u64(le.CodeOff)
-				if addrSet && addr < prevAddr {
-					put1(s.OutBuf[:], pos, 0); pos++
-					put1(s.OutBuf[:], pos, 1); pos++
-					put1(s.OutBuf[:], pos, 1); pos++ // DW_LNE_end_sequence
-					prevFile = 1
-					prevLine = 1
-					addrSet = false
-				}
-				if le.FileID > 0 && le.FileID != prevFile {
-					put1(s.OutBuf[:], pos, 4); pos++ // DW_LNS_set_file
-					pos = putULEB128(s.OutBuf[:], pos, u64(le.FileID))
-					prevFile = le.FileID
-				}
-				// DW_LNE_set_address (extended opcode 2, len 9)
-				put1(s.OutBuf[:], pos, 0); pos++
-				put1(s.OutBuf[:], pos, 9); pos++
-				put1(s.OutBuf[:], pos, 2); pos++
-				put8(s.OutBuf[:], pos, addr); pos += 8
-				prevAddr = addr
-				addrSet = true
-				delta := i64(le.Line) - prevLine
-				if delta != 0 {
-					put1(s.OutBuf[:], pos, 3); pos++ // DW_LNS_advance_line
-					pos = putSLEB128(s.OutBuf[:], pos, delta)
-					prevLine = i64(le.Line)
-				}
-				put1(s.OutBuf[:], pos, 1); pos++ // DW_LNS_copy
-			}
-			// End sequence at end of .text
-			put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 9); pos++
-			put1(s.OutBuf[:], pos, 2); pos++
-			put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
-			put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 1); pos++
-			put1(s.OutBuf[:], pos, 1); pos++ // DW_LNE_end_sequence
-			dbgLen = pos - dbgOff
-			put4(s.OutBuf[:], dbgOff, u32(dbgLen-4))
-		}
-
-		// Section Headers (5 without debug, 8 with DWARF: null, .text, .strtab, .symtab, .shstrtab [, .debug_abbrev, .debug_info, .debug_line])
-		pos = (pos + 7) & ^usize(7)
-		shOff = u64(pos)
-		shNum = 5
-		if dbgLen > 0 { shNum = 8 }
-		shStrNdx = 4
-		if pos+usize(shNum)*64 <= MaxOutBuf {
-			for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
-			putShdr(s.OutBuf[:], pos+64, 1, 1, 6, ELFBaseVaddr+ELFCodeOff, ELFCodeOff, u64(s.CodeLen), 0, 0, 16, 0) // .text
-			putShdr(s.OutBuf[:], pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)                     // .strtab
-			putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)                   // .symtab
-			putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)                      // .shstrtab
-			if dbgLen > 0 {
-				putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0) // .debug_abbrev
-				putShdr(s.OutBuf[:], pos+384, 47, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)     // .debug_info
-				putShdr(s.OutBuf[:], pos+448, 59, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0)       // .debug_line
-			}
-			total = pos + usize(shNum)*64
-		}
-	}
+	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, codeAndRoEnd, ELFBaseVaddr+ELFCodeOff, ELFCodeOff)
 
 	// ELF64 Header (64 bytes)
 	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')

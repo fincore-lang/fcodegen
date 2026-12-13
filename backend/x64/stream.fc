@@ -61,6 +61,7 @@ func StreamBegin(m const *ir.Module, s *State, ss *StreamState, win64 bool) {
 	ss.RT.LblPrintInt = s.NewLabel()
 	ss.RT.LblPrintStr = s.NewLabel()
 	ss.RT.LblPrintNL = s.NewLabel()
+	s.DynMainLbl = s.NewLabel()
 	ss.RtLabelCount = s.LabelCount
 }
 
@@ -115,6 +116,9 @@ func StreamFinish(m const *ir.Module, s *State, ss *StreamState) bool {
 	EmitZeroGCRuntime(s, &ss.RT, ss.Win64)
 	_ = ApplyISLE(s)
 	s.EncodeMInstsStream(ss.RtLabelCount)
+	if s.DynMainLbl != 0 && usize(s.DynMainLbl) < MaxLabels && s.LabelBound[s.DynMainLbl] {
+		s.DynMainOff = s.Labels[s.DynMainLbl]
+	}
 
 	// Patch all cross-function calls and runtime label calls
 	for fi := u32(0); fi < s.FixupCount; fi++ {

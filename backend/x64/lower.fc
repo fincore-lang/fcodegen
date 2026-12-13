@@ -199,6 +199,129 @@ func emitCallArgs(m const *ir.Module, s *State, lc *LowerCtx, argStart u32, argC
 	return stackBytes
 }
 
+func emitExternCCall(m const *ir.Module, s *State, lc *LowerCtx, ins ir.Inst, win64 bool) {
+	callee := m.Funcs[ins.A]
+	dynIdx := s.FindOrAddDynSym(m.Strings.Slice(callee.NameStr))
+
+	if win64 {
+		// Microsoft x64 ABI: positional slots 0..3 -> RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3;
+		// args >= 4 at 32+(k-4)*8(%rsp); always >= 32B shadow space aligned to 16B.
+		winRegs := [4]u8{RCX, RDX, R8, R9}
+		var extra i32 = 0
+		if ins.C > 4 {
+			extra = i32(ins.C-4) * 8
+		}
+		stackBytes := (32 + extra + 15) & ^i32(15)
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+		for k := u32(4); k < ins.C; k++ {
+			av := m.Args[ins.B+k]
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(av)})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 32 + i32((k-4)*8)})
+		}
+		lim := ins.C
+		if lim > 4 { lim = 4 }
+		for k := u32(0); k < lim; k++ {
+			av := m.Args[ins.B+k]
+			aty := m.ValType[av]
+			if aty == ir.TyF32 || aty == ir.TyF64 {
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(av)})
+				s.EmitM(MInst{Op: MOpMovToXmm, DstR: u8(k), SrcR: RAX})
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: winRegs[k], SrcR: RAX})
+			} else {
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: winRegs[k], Disp: lc.slotOf(av)})
+			}
+		}
+		s.EmitM(MInst{Op: MOpCallDyn, Aux: 1, Imm: i64(dynIdx)})
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+		if ins.Dst != 0 {
+			rty := m.ValType[ins.Dst]
+			if rty == ir.TyF32 || rty == ir.TyF64 {
+				s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
+			}
+			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+		}
+		return
+	}
+
+	// Linux System V AMD64 C ABI:
+	// Int/ptr args -> RDI, RSI, RDX, RCX, R8, R9; Float args -> XMM0..XMM7; overflow -> 16B-aligned stack.
+	sysvRegs := [6]u8{RDI, RSI, RDX, RCX, R8, R9}
+	var stackArgIdx [32]u32
+	var nStack u32 = 0
+	var intCnt u32 = 0
+	var fltCnt u32 = 0
+	for k := u32(0); k < ins.C; k++ {
+		av := m.Args[ins.B+k]
+		aty := m.ValType[av]
+		if aty == ir.TyF32 || aty == ir.TyF64 {
+			if fltCnt >= 8 && nStack < 32 {
+				stackArgIdx[nStack] = k
+				nStack++
+			}
+			fltCnt++
+		} else {
+			if intCnt >= 6 && nStack < 32 {
+				stackArgIdx[nStack] = k
+				nStack++
+			}
+			intCnt++
+		}
+	}
+	var stackBytes i32 = 0
+	if nStack > 0 {
+		stackBytes = (i32(nStack)*8 + 15) & ^i32(15)
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+		for si := u32(0); si < nStack; si++ {
+			av := m.Args[ins.B+stackArgIdx[si]]
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(av)})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: i32(si * 8)})
+		}
+	}
+	var fi u32 = 0
+	for k := u32(0); k < ins.C; k++ {
+		av := m.Args[ins.B+k]
+		aty := m.ValType[av]
+		if aty == ir.TyF32 || aty == ir.TyF64 {
+			if fi < 8 {
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(av)})
+				s.EmitM(MInst{Op: MOpMovToXmm, DstR: u8(fi), SrcR: RAX})
+			}
+			fi++
+		}
+	}
+	var ii u32 = 0
+	for k := u32(0); k < ins.C; k++ {
+		av := m.Args[ins.B+k]
+		aty := m.ValType[av]
+		if aty != ir.TyF32 && aty != ir.TyF64 {
+			if ii < 6 {
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: sysvRegs[ii], Disp: lc.slotOf(av)})
+			}
+			ii++
+		}
+	}
+	var xmmUsed i64 = i64(fi)
+	if xmmUsed > 8 { xmmUsed = 8 }
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: xmmUsed})
+	s.EmitM(MInst{Op: MOpCallDyn, Aux: 0, Imm: i64(dynIdx)})
+	if stackBytes > 0 {
+		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+	}
+	if ins.Dst != 0 {
+		rty := m.ValType[ins.Dst]
+		if rty == ir.TyF32 || rty == ir.TyF64 {
+			s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
+			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+		} else {
+			vsz := valByteSize(m, ins.Dst)
+			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+			if vsz >= 16 {
+				s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RDX, Disp: lc.slotOf(ins.Dst) + 8})
+			}
+		}
+	}
+}
+
 func emitNarrow(s *State, m const *ir.Module, ty u32) {
 	if ty == ir.TyU8 {
 		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0xFF})
@@ -347,6 +470,32 @@ func emitEntryWrapper(m const *ir.Module, s *State, win64 bool) {
 		}
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 231})
 		s.EmitM(MInst{Op: MOpSyscall})
+
+		// C-ABI main(argc=%rdi, argv=%rsi, envp=%rdx) -> %eax for LinkELF64Dynamic (__libc_start_main)
+		dynMainLbl := s.DynMainLbl
+		if dynMainLbl == 0 {
+			dynMainLbl = s.NewLabel()
+			s.DynMainLbl = dynMainLbl
+		}
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(dynMainLbl)})
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(s.BssProcArgs)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDI, Disp: 0})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RSI, Disp: 8})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDX, Disp: 16})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R11})
+		if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount {
+			s.EmitM(MInst{Op: MOpCall, Imm: i64(m.InitFunc)})
+		}
+		s.EmitM(MInst{Op: MOpCall, Imm: i64(entryFn)})
+		if entryIsVoid {
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+		}
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+		s.EmitM(MInst{Op: MOpRet})
 	}
 }
 
@@ -448,6 +597,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 
 	// Encode MInsts to machine code, recording exact function offsets from fnStartMInst labels
 	s.EncodeMInsts()
+	if s.DynMainLbl != 0 && usize(s.DynMainLbl) < MaxLabels && s.LabelBound[s.DynMainLbl] {
+		s.DynMainOff = s.Labels[s.DynMainLbl]
+	}
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
 		lbl := fnStartMInst[fi]
 		if usize(lbl) < MaxLabels && s.LabelBound[lbl] {
@@ -1166,15 +1318,19 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						s.EmitM(MInst{Op: MOpLabel, Imm: i64(okLbl)})
 					}
 				} else if op == ir.OpCall {
-					stackBytes := emitCallArgs(m, s, lc, ins.B, ins.C, win64)
-					emitPrepareCallSret(m, s, lc, ins.Dst, ins.Aux)
-					s.EmitM(MInst{Op: MOpCall, Imm: i64(ins.A)})
-					if stackBytes > 0 {
-						s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+					if ins.A < m.FuncCount && m.Funcs[ins.A].CallConv == 1 {
+						emitExternCCall(m, s, lc, ins, win64)
+					} else {
+						stackBytes := emitCallArgs(m, s, lc, ins.B, ins.C, win64)
+						emitPrepareCallSret(m, s, lc, ins.Dst, ins.Aux)
+						s.EmitM(MInst{Op: MOpCall, Imm: i64(ins.A)})
+						if stackBytes > 0 {
+							s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
+						}
+						var extB i32 = 0
+						if usize(ins.Dst) < ir.MaxVals { extB = lc.ValExtraSz[ins.Dst] }
+						emitStoreCallResults(m, s, lc, ins.Dst, ins.Aux, extB)
 					}
-					var extB i32 = 0
-					if usize(ins.Dst) < ir.MaxVals { extB = lc.ValExtraSz[ins.Dst] }
-					emitStoreCallResults(m, s, lc, ins.Dst, ins.Aux, extB)
 				} else if op == ir.OpSwitch {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
 					for ci := u32(0); ci < u32(ins.Aux); ci++ {

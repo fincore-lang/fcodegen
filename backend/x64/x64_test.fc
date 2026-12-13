@@ -591,3 +591,41 @@ func TestX64StreamingPerFunctionCompile(t *testing.T) {
 		t.Error("expected non-empty streamed ELF64 binary")
 	}
 }
+
+func TestX64DynamicCFFIELF64AndWin64PE(t *testing.T) {
+	m.Reset("dyn_ffi", ir.LayoutX64())
+	p1 := [1]u32{ir.TyF64}
+	sinFid := m.AddFuncDecl("sin", p1[:], ir.TyF64)
+	m.Funcs[sinFid].CallConv = 1 // extern "C"
+	empty := [0]u32{}
+	mainFid := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFid)
+	bm := m.AddBlock(mainFid, ir.HintNone)
+	arg0 := m.EmitConstFloat(bm, ir.TyF64, 0.0)
+	ca := [1]u32{arg0}
+	sv := m.EmitCall(bm, sinFid, ca[:], ir.TyF64)
+	iv := m.NewVal(ir.TyI64)
+	m.Emit(bm, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, Dst: iv, TypeID: ir.TyI64, A: sv})
+	m.EmitRet(bm, iv)
+
+	// 1. Linux ELF64 dynamic linker (PT_INTERP + PT_DYNAMIC + PLT + GOT)
+	if !x64.CompileModule(&m, &xSt, &lc, false) {
+		t.Error("CompileModule failed for dynamic C FFI (Linux)")
+	}
+	xSt.AddDynNeeded(const []byte("libm.so.6"))
+	if !x64.LinkELF64Dynamic(&xSt, &m) {
+		t.Error("LinkELF64Dynamic failed")
+	}
+	phNum := u16(xSt.OutBuf[56]) | (u16(xSt.OutBuf[57]) << 8)
+	if phNum != 7 || xSt.DynSymCount < 2 {
+		t.Error("expected 7 ELF64 program headers and >=2 dynamic imports (__libc_start_main + sin)")
+	}
+
+	// 2. Windows PE32+ multi-DLL dynamic imports (kernel32.dll + msvcrt.dll)
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Win64 PE32+ multi-DLL dynamic link failed")
+	}
+	if xSt.OutBuf[0] != 'M' || xSt.OutBuf[1] != 'Z' || xSt.OutLen < 1024 {
+		t.Error("invalid Win64 PE32+ dynamic output")
+	}
+}

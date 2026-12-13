@@ -108,6 +108,7 @@ const (
 	MOpJmpReg     u8 = 59 // jmp *%reg (longjmp / computed jump)
 	MOpAtomic     u8 = 60 // [RCX], operand RDX, expected/result RAX, scratch R8
 	MOpCallImp    u8 = 61 // Win64 RIP-relative indirect call to PE IAT slot (Imm = PEImp*)
+	MOpCallDyn    u8 = 62 // Dynamic C FFI call: Aux=0 Linux PLT rel32, Aux=1 Win64 PE IAT rip-rel32 (Imm = DynSym idx)
 
 	PEImpExitProcess  i64 = 0 // void ExitProcess(u32 code)
 	PEImpGetStdHandle i64 = 1 // HANDLE GetStdHandle(i32 nStdHandle)
@@ -134,6 +135,8 @@ const (
 	FixAbsBss64  u8 = 5 // 64-bit vaddr of bss offset
 	FixAbsFunc64 u8 = 6 // 64-bit vaddr of fMIR FuncID
 	FixAbsLbl64  u8 = 7 // 64-bit vaddr of local label ID
+	FixRel32Dyn  u8 = 8 // Linux ELF64 rel32 call to PLT stub DynSyms[Target]
+	FixDynIat    u8 = 9 // Win64 PE32+ RIP-relative call to dynamic DLL IAT slot DynSyms[Target]
 )
 
 type MInst struct {
@@ -204,6 +207,17 @@ type State struct {
 	DebugStrBuf    [65536]byte
 	DebugStrLen    u32
 
+	DynNeeded      [32]u32
+	DynNeededLens  [32]u16
+	DynNeededCount u32
+	DynSyms        [256]u32
+	DynSymLens     [256]u16
+	DynSymCount    u32
+	DynStrBuf      [16384]byte
+	DynStrLen      u32
+	DynMainLbl     u32
+	DynMainOff     u32
+
 	OutBuf     [MaxOutBuf]byte
 	OutLen     usize
 
@@ -225,6 +239,11 @@ func (s *State) Reset() {
 	s.DebugCompOff = 0
 	s.DebugCompLen = 0
 	s.DebugStrLen = 0
+	s.DynNeededCount = 0
+	s.DynSymCount = 0
+	s.DynStrLen = 0
+	s.DynMainLbl = 0
+	s.DynMainOff = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
 }
@@ -270,6 +289,73 @@ func (s *State) SetFuncDebugName(fi u32, name const []byte) {
 	off, ln := s.appendDebugStr(name)
 	s.Funcs[fi].NameOff = off
 	s.Funcs[fi].NameLen = ln
+}
+
+func dynBytesEq(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *State) appendDynStr(data const []byte) (u32, u16) {
+	off := s.DynStrLen
+	n := len(data)
+	if n > 65535 || usize(off)+n > len(s.DynStrBuf) {
+		return 0, 0
+	}
+	for i := usize(0); i < n; i++ {
+		s.DynStrBuf[usize(off)+i] = data[i]
+	}
+	s.DynStrLen += u32(n)
+	return off, u16(n)
+}
+
+func (s *State) AddDynNeeded(lib const []byte) {
+	if len(lib) == 0 {
+		return
+	}
+	for i := u32(0); i < s.DynNeededCount; i++ {
+		o := usize(s.DynNeeded[i])
+		l := usize(s.DynNeededLens[i])
+		if dynBytesEq(s.DynStrBuf[o:o+l], lib) {
+			return
+		}
+	}
+	if usize(s.DynNeededCount) >= len(s.DynNeeded) {
+		return
+	}
+	off, ln := s.appendDynStr(lib)
+	if ln == 0 {
+		return
+	}
+	s.DynNeeded[s.DynNeededCount] = off
+	s.DynNeededLens[s.DynNeededCount] = ln
+	s.DynNeededCount++
+}
+
+func (s *State) FindOrAddDynSym(name const []byte) u32 {
+	for i := u32(0); i < s.DynSymCount; i++ {
+		o := usize(s.DynSyms[i])
+		l := usize(s.DynSymLens[i])
+		if dynBytesEq(s.DynStrBuf[o:o+l], name) {
+			return i
+		}
+	}
+	if usize(s.DynSymCount) >= len(s.DynSyms) {
+		return 0
+	}
+	off, ln := s.appendDynStr(name)
+	idx := s.DynSymCount
+	s.DynSyms[idx] = off
+	s.DynSymLens[idx] = ln
+	s.DynSymCount++
+	return idx
 }
 
 func (s *State) AddRodata(data const []byte) u32 {
@@ -646,6 +732,17 @@ func (s *State) encodeMInstBody() {
 			s.emit1(0xFF)
 			s.emit1(0x15)
 			s.addFixup(FixPEImp, u32(in.Imm))
+		} else if op == MOpCallDyn {
+			if in.Aux == 1 {
+				// Win64 PE32+: call *disp32(%rip) -> FF 15 <rel32>, patched to dynamic DLL IAT slot
+				s.emit1(0xFF)
+				s.emit1(0x15)
+				s.addFixup(FixDynIat, u32(in.Imm))
+			} else {
+				// Linux ELF64: call rel32 -> E8 <rel32>, patched to PLT stub
+				s.emit1(0xE8)
+				s.addFixup(FixRel32Dyn, u32(in.Imm))
+			}
 		} else if op == MOpMovFunc {
 			s.emit1(rex(true, 0, in.DstR))
 			s.emit1(0xB8 + (in.DstR & 7))
