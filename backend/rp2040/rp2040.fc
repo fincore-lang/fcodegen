@@ -4,6 +4,7 @@
 package rp2040 pure
 
 import (
+	"github.com/fincore-lang/fcodegen/backend/frame"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -251,29 +252,18 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			}
 		}
 		if minV > maxV { minV = 1 }
+		if maxV >= minV && maxV-minV >= 512 { return false }
 		s.ValBase = minV
 		var slot u32 = 0
 		for v := minV; v <= maxV && usize(v-minV) < 512; v++ {
 			s.ValOff[usize(v-minV)] = slot
 			slot++
 		}
-		var allocaSlot [64]u8
-		var allocaVal [64]u32
-		var allocaCnt usize = 0
-		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpAlloca && allocaCnt < 64 {
-					allocaSlot[allocaCnt] = u8(slot)
-					allocaVal[allocaCnt] = ins.Dst
-					allocaCnt++
-					slot++
-				}
-			}
-		}
-		frameWords := u8(slot)
-		if frameWords > 120 { frameWords = 120 }
+		allocaOff := slot * 4
+		if allocaOff > 480 { return false }
+		extra := frame.Bytes(m, fn, 4, 480 - allocaOff)
+		if extra < 0 { return false }
+		frameWords := u8(slot + u32(extra) / 4)
 
 		var blkLbl [256]u32
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
@@ -299,11 +289,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.thLdrSP(0, s.slotOf(ins.A))
 					s.thStrSP(0, s.slotOf(ins.Dst))
 				} else if op == ir.OpAlloca {
-					var as u8 = 0
-					for ai := usize(0); ai < allocaCnt; ai++ {
-						if allocaVal[ai] == ins.Dst { as = allocaSlot[ai]; break }
-					}
-					s.thAddSPImm(0, as)
+					s.thAddSPImm(0, u8(allocaOff / 4))
+					allocaOff += frame.Size(m, ins.TypeID, 4)
 					s.thStrSP(0, s.slotOf(ins.Dst))
 				} else if op == ir.OpLoad {
 					s.thLdrSP(1, s.slotOf(ins.A))

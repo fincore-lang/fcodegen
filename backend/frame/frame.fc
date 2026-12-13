@@ -1,0 +1,31 @@
+// Fixed stack objects are laid out in block and instruction order.
+package frame pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// Size rounds up to the target slot width. Reject overflow before narrowing.
+func Size(m const *ir.Module, ty u32, word u32) u32 {
+	n := m.Types.SizeOf(ty)
+	if n < word { return word }
+	if n > 0xFFFFFFFF - (word - 1) { return 0 }
+	return (n + word - 1) & ^(word - 1)
+}
+
+// Bytes returns the required storage, or -1 if the frame cannot be encoded.
+func Bytes(m const *ir.Module, fn ir.Func, word u32, limit u32) i32 {
+	var total u32 = 0
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpAlloca {
+				sz := Size(m, ins.TypeID, word)
+				if sz == 0 || sz > limit - total { return -1 }
+				total += sz
+			}
+		}
+	}
+	return i32(total)
+}

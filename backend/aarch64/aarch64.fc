@@ -4,6 +4,7 @@
 package aarch64 pure
 
 import (
+	"github.com/fincore-lang/fcodegen/backend/frame"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -226,29 +227,18 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			}
 		}
 		if minV > maxV { minV = 1 }
+		if maxV >= minV && maxV-minV >= 1024 { return false }
 		s.ValBase = minV
 		var curOff u32 = 16
 		for v := minV; v <= maxV && usize(v-minV) < 1024; v++ {
 			s.ValOff[usize(v-minV)] = curOff
 			curOff += 8
 		}
-		var allocaOff [128]u32
-		var allocaVal [128]u32
-		var allocaCnt usize = 0
-		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpAlloca && allocaCnt < 128 {
-					allocaOff[allocaCnt] = curOff
-					allocaVal[allocaCnt] = ins.Dst
-					allocaCnt++
-					curOff += 8
-				}
-			}
-		}
-		frameSz := (curOff + 15) & ^u32(15)
-		if frameSz > 4080 { frameSz = 4080 }
+		allocaOff := curOff
+		if allocaOff > 4080 { return false }
+		extra := frame.Bytes(m, fn, 8, 4080 - allocaOff)
+		if extra < 0 { return false }
+		frameSz := (curOff + u32(extra) + 15) & ^u32(15)
 
 		var blkLbl [256]u32
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
@@ -276,11 +266,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.ldrUoff(9, 31, s.offOf(ins.A))
 					s.strUoff(9, 31, s.offOf(ins.Dst))
 				} else if op == ir.OpAlloca {
-					var ao u32 = 16
-					for ai := usize(0); ai < allocaCnt; ai++ {
-						if allocaVal[ai] == ins.Dst { ao = allocaOff[ai]; break }
-					}
-					s.addImm(9, 31, u16(ao))
+					s.addImm(9, 31, u16(allocaOff))
+					allocaOff += frame.Size(m, ins.TypeID, 8)
 					s.strUoff(9, 31, s.offOf(ins.Dst))
 				} else if op == ir.OpFieldAddr {
 					s.ldrUoff(9, 31, s.offOf(ins.A))

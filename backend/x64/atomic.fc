@@ -1,0 +1,49 @@
+package x64 pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const NativeAtomics bool = true
+
+// Both RMW and cmpxchg return the previous memory value.
+func (s *State) encodeAtomic(in MInst) {
+	wide := in.Pad == 8
+	if in.Aux == 0 {
+		s.emit1(0xF0)
+		if wide { s.emit1(0x48) }
+		s.emit1(0x0F); s.emit1(0xB1); s.emit1(0x11)
+	} else if in.Aux == ir.AtXchg || in.Aux == ir.AtAdd || in.Aux == ir.AtSub {
+		if in.Aux == ir.AtSub {
+			if wide { s.emit1(0x48) }
+			s.emit1(0xF7); s.emit1(0xDA)
+		}
+		if in.Aux == ir.AtXchg {
+			if wide { s.emit1(0x48) }
+			s.emit1(0x87); s.emit1(0x11)
+		} else {
+			s.emit1(0xF0)
+			if wide { s.emit1(0x48) }
+			s.emit1(0x0F); s.emit1(0xC1); s.emit1(0x11)
+		}
+		if wide { s.emit1(0x48) }
+		s.emit1(0x89); s.emit1(0xD0)
+	} else {
+		// Retry with the updated accumulator after a failed locked cmpxchg.
+		if wide { s.emit1(0x48) }
+		s.emit1(0x8B); s.emit1(0x01)
+		retry := s.CodeLen
+		var rex u8 = 0x41
+		if wide { rex = 0x49 }
+		s.emit1(rex); s.emit1(0x89); s.emit1(0xC0)
+		var alu u8 = 0x21
+		if in.Aux == ir.AtOr { alu = 0x09 }
+		if in.Aux == ir.AtXor { alu = 0x31 }
+		s.emit1(rex); s.emit1(alu); s.emit1(0xD0)
+		s.emit1(0xF0); s.emit1(rex + 3); s.emit1(0x0F); s.emit1(0xB1); s.emit1(0x01)
+		s.emit1(0x75); s.emit1(u8(i32(retry) - i32(s.CodeLen) - 1))
+	}
+	if in.Imm == i64(ir.TyI32) {
+		s.emit1(0x48); s.emit1(0x63); s.emit1(0xC0)
+	}
+}

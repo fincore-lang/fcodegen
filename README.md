@@ -10,3 +10,9 @@
 - **`backend/rp2040/`** — ARMv6-M Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + Microsoft UF2 + built-in **ThumbVM**.
 - **`backend/avr/`** — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in **AVRVM**.
 - **`backend/wgsl/`** — Proof-Gated **WebGPU WGSL** compute shader backend (strictly requires `fverify` `IsGPUSafe`).
+
+## Backend regression checks
+
+When fixing a backend defect, inspect every target that lowers the same fMIR operation. Check target-specific limits before narrowing offsets or emitting instructions. Add regression tests for affected targets and run `make test`. For targets with a VM, compare execution with the fMIR evaluator when possible.
+
+The native and WebAssembly backends use `backend/frame` to size fixed stack objects. The reservation and emission passes must visit allocations in the same order. WGSL emits named variables instead of numeric stack offsets.

@@ -3,6 +3,7 @@
 package x64 pure
 
 import (
+	"github.com/fincore-lang/fcodegen/backend/frame"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -331,6 +332,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		// Emit placeholder for RIP-relative call to ExitProcess IAT (patched by pe.fc)
 	} else {
 		// Linux SysV: capture argc=[rsp], argv=rsp+8, envp=rsp+8+(argc+1)*8 into BssProcArgs
+		if rt.NeedCont || rt.NeedContExt {
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
+		}
 		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(s.BssProcArgs)})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RSP, Disp: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
@@ -439,24 +443,11 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 			}
 		}
 		// Reserve extra stack storage for OpAlloca
-		var allocaOff [512]i32
-		var allocaVal [512]u32
-		var allocaCnt usize = 0
-		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpAlloca && allocaCnt < 512 {
-					sz := i32(m.Types.SizeOf(ins.TypeID))
-					if sz < 8 { sz = 8 }
-					sz = (sz + 7) & ^i32(7)
-					curOff -= sz
-					allocaOff[allocaCnt] = curOff
-					allocaVal[allocaCnt] = ins.Dst
-					allocaCnt++
-				}
-			}
-		}
+		allocaOff := curOff
+		if curOff > 0 || curOff < -2147483584 { return false }
+		extra := frame.Bytes(m, fn, 8, u32(2147483584 + curOff))
+		if extra < 0 { return false }
+		curOff -= extra
 		frameSz := (-curOff + 15) & ^i32(15)
 		if win64 { frameSz += 32 } // shadow space
 		lc.FrameSz = frameSz
@@ -659,11 +650,8 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 					}
 				} else if op == ir.OpAlloca {
-					var aoff i32 = -8
-					for ai := usize(0); ai < allocaCnt; ai++ {
-						if allocaVal[ai] == ins.Dst { aoff = allocaOff[ai]; break }
-					}
-					s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: aoff})
+					allocaOff -= i32(frame.Size(m, ins.TypeID, 8))
+					s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: allocaOff})
 					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 				} else if op == ir.OpFieldAddr {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
@@ -747,8 +735,26 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 						}
 					}
-				} else if op == ir.OpLoad {
+				} else if op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg {
+					width := m.Types.SizeOf(ins.TypeID)
+					if width != 4 && width != 8 { return false }
+					kind := ins.Aux
+					operand := ins.B
+					if op == ir.OpAtomicStore { kind = ir.AtXchg }
+					if op == ir.OpCmpXchg {
+						kind = 0
+						operand = ins.C
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.B)})
+					} else if kind < ir.AtXchg || kind > ir.AtXor { return false }
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDX, Disp: lc.slotOf(operand)})
+					s.EmitM(MInst{Op: MOpAtomic, Aux: kind, Pad: u16(width), Imm: i64(ins.TypeID)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 					fullSz := m.Types.SizeOf(ins.TypeID)
+					if op == ir.OpAtomicLoad && fullSz != 4 && fullSz != 8 { return false }
 					if fullSz > 8 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.A)})
 						if ins.B != 0 {

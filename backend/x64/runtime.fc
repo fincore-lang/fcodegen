@@ -58,7 +58,7 @@ func emitPopCallee6(s *State) {
 //   +0:  slabCur
 //   +8:  slabEnd
 //   +16: freeHead
-//   +24: curCont
+// R15 carries the active continuation. Each stack saves its own R15 on suspension.
 func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 	if !rt.NeedAlloc && !rt.NeedCont && !rt.NeedContExt && !rt.NeedMap && !rt.NeedFmt {
 		return
@@ -187,7 +187,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 	//   +8:  child_rsp
 	//   +16: state (0=running, 1=suspended, 2=done)
 	//   +24: val
-	//   +32: prev_cur_cont
 	if rt.NeedCont {
 		// _fc_rt_cont_start(rdi=fnPtr, rsi=argVal) -> rax=contPtr
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContStart)})
@@ -212,7 +211,7 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RCX, Disp: -32}) // R12 = contPtr
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RDI, Disp: -40}) // R13 = fnPtr
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RSI, Disp: -48}) // R14 = argVal
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: R8, Disp: -56})  // R15
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RCX, Disp: -56}) // R15 = contPtr
 
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R9, SrcR: RCX})
 		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 56})
@@ -230,9 +229,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 2})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R12, SrcR: R9, Disp: 16}) // state = done
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R12, SrcR: RAX, Disp: 24})
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R12, Disp: 32})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: R9, Disp: 24}) // curCont = prev
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: R12, Disp: 0}) // rsp = parent_rsp
 		emitPopCallee6(s)
 		s.EmitM(MInst{Op: MOpRet})
@@ -240,14 +236,11 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		// _fc_rt_cont_yield(rdi=yieldVal) -> rax=resumeVal
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContYield)})
 		emitPushCallee6(s)
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R11, SrcR: R10, Disp: 24}) // r11 = curCont
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R15}) // r11 = curCont
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: RSP, Disp: 8})  // child_rsp = rsp
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 1})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: R9, Disp: 16})  // state = suspended
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R11, SrcR: RDI, Disp: 24}) // val = yieldVal
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R11, Disp: 32})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: R9, Disp: 24})  // curCont = prev
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: R11, Disp: 0})  // rsp = parent_rsp
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDI})           // return yieldVal
 		emitPopCallee6(s)
@@ -257,10 +250,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContResume)})
 		emitPushCallee6(s)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RSP, Disp: 0}) // parent_rsp = rsp
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R10, Disp: 24}) // prev = curCont
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: R9, Disp: 32})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RDI, Disp: 24}) // curCont = contPtr
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: R9, Disp: 16})  // state = running
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: RDI, Disp: 8})  // rsp = child_rsp
@@ -275,14 +264,11 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContExtStart)})
 		emitPushCallee6(s)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBX, SrcR: RDI})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RSP, Disp: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 16})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 24})
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R8, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R8, Disp: 24})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: R9, Disp: 112})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RBX, Disp: 24})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RSI})
 		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -16})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RAX})
@@ -297,9 +283,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 16})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 24})
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R8, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: RBX, Disp: 112})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: R9, Disp: 24})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: RBX, Disp: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
 		emitPopCallee6(s)
@@ -308,8 +291,7 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		// _fc_rt_cont_ext_yield(rdi=op, rsi=arg0, rdx=arg1) -> rax=resumeVal
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblContExtYield)})
 		zeroLbl := s.NewLabel()
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R8, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R8, Disp: 24})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: R15})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 0})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(zeroLbl)})
 		emitPushCallee6(s)
@@ -319,8 +301,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RDI, Disp: 24})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RSI, Disp: 32})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RDX, Disp: 40})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: RCX, Disp: 112})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: R9, Disp: 24})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: RCX, Disp: 0})
 		emitPopCallee6(s)
@@ -339,10 +319,6 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RSP, Disp: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: RAX, Disp: 16})
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R8, Imm: bss})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: R8, Disp: 24})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RDI, SrcR: R9, Disp: 112})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R8, SrcR: RDI, Disp: 24})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RSI})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RSP, SrcR: RDI, Disp: 8})
 		emitPopCallee6(s)

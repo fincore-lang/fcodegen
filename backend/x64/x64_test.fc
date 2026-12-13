@@ -99,6 +99,24 @@ func TestAlive2ISLEPeepholeVerification(t *testing.T) {
 	}
 }
 
+func TestAtomicEncodings(t *testing.T) {
+	xSt.Reset()
+	xSt.EmitM(x64.MInst{Op: x64.MOpAtomic, Aux: ir.AtAdd, Pad: 8})
+	xSt.EmitM(x64.MInst{Op: x64.MOpAtomic, Aux: 0, Pad: 4})
+	xSt.EmitM(x64.MInst{Op: x64.MOpAtomic, Aux: ir.AtOr, Pad: 8})
+	xSt.EncodeMInsts()
+	expected := [28]byte{
+		0xf0, 0x48, 0x0f, 0xc1, 0x11, 0x48, 0x89, 0xd0,
+		0xf0, 0x0f, 0xb1, 0x11,
+		0x48, 0x8b, 0x01, 0x49, 0x89, 0xc0, 0x49, 0x09, 0xd0,
+		0xf0, 0x4c, 0x0f, 0xb1, 0x01, 0x75, 0xf3,
+	}
+	t.Assert(usize(xSt.CodeLen) == len(expected), "atomic instruction lengths")
+	for i := usize(0); i < len(expected); i++ {
+		t.Assert(xSt.Code[i] == expected[i], "locked RMW and cmpxchg retry encoding")
+	}
+}
+
 func TestCompileFMIRToELF64AndWindowsPE32Plus(t *testing.T) {
 	buildSumModule()
 	verify.RunAll(&m, &andSt, &vrSt)
@@ -312,4 +330,29 @@ func TestX64ZeroGCMapAndStdoutRuntime(t *testing.T) {
 	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
 		t.Error("ELF64 with Zero-GC Map + Stdout runtime failed")
 	}
+}
+
+func TestStackObjectLayout(t *testing.T) {
+	m.Reset("frame", ir.LayoutX64())
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyVoid)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	for i := u32(0); i < 520; i++ {
+		ptr := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: ptr, TypeID: ir.TyU8})
+	}
+	m.Emit(b, ir.Inst{Op: ir.OpReturn})
+	if !x64.CompileModule(&m, &xSt, &lc, false) { t.Error("large frame rejected") }
+	var count u32 = 0
+	var prev i32 = 0
+	for i := u32(0); i < xSt.MInstCount; i++ {
+		ins := xSt.MInsts[i]
+		if ins.Op == x64.MOpLea && ins.SrcK == x64.MKFrame {
+			if ins.Disp >= prev { t.Error("stack objects overlap") }
+			prev = ins.Disp
+			count++
+		}
+	}
+	if count != 520 { t.Error("missing stack objects") }
 }

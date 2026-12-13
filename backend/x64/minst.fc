@@ -106,6 +106,7 @@ const (
 	MOpCvtSD2SS   u8 = 57 // cvtsd2ss xmm(DstR), xmm(SrcR)
 	MOpCvtSS2SD   u8 = 58 // cvtss2sd xmm(DstR), xmm(SrcR)
 	MOpJmpReg     u8 = 59 // jmp *%reg (longjmp / computed jump)
+	MOpAtomic     u8 = 60 // [RCX], operand RDX, expected/result RAX, scratch R8
 
 	MaxMInsts   usize = 1048576
 	MaxCodeBuf  usize = 6 * 1024 * 1024
@@ -437,6 +438,8 @@ func (s *State) EncodeMInsts() {
 			s.addFixup(FixRel32Func, u32(in.Imm))
 		} else if op == MOpRet {
 			s.emit1(0xC3)
+		} else if op == MOpAtomic {
+			s.encodeAtomic(in)
 		} else if op == MOpSyscall {
 			s.emit1(0x0F); s.emit1(0x05)
 		} else if op == MOpUd2 {

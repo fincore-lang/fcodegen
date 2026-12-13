@@ -80,3 +80,29 @@ func TestCompileFMIRToAArch64ELF64AndExecuteInARM64VM(t *testing.T) {
 		t.Error("AArch64VM execution did not match EvalVM (expected 55)")
 	}
 }
+
+func TestStackObjectLayout(t *testing.T) {
+	m.Reset("frame", ir.LayoutX64())
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	var a u32 = 0
+	var z u32 = 0
+	for i := u32(0); i < 130; i++ {
+		ptr := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: ptr, TypeID: ir.TyI64})
+		a = z
+		z = ptr
+	}
+	one := m.EmitConstInt(b, ir.TyI64, 1)
+	two := m.EmitConstInt(b, ir.TyI64, 2)
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: a, B: one})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: z, B: two})
+	got := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, TypeID: ir.TyI64, Dst: got, A: a})
+	m.EmitRet(b, got)
+	if !aarch64.CompileModule(&m, &st) { t.Error("valid frame rejected") }
+	result, ok := avm.ExecStart(&st, 10000)
+	if !ok || result != 1 { t.Error("last two stack objects overlap") }
+}

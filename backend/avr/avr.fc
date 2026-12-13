@@ -4,6 +4,7 @@
 package avr pure
 
 import (
+	"github.com/fincore-lang/fcodegen/backend/frame"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -207,27 +208,17 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			}
 		}
 		if minV > maxV { minV = 1 }
+		if maxV >= minV && maxV-minV >= 256 { return false }
 		s.ValBase = minV
 		var curAddr u16 = SramFrame
 		for v := minV; v <= maxV && usize(v-minV) < 256; v++ {
 			s.ValOff[usize(v-minV)] = curAddr
 			curAddr += 2
 		}
-		var allocaAddr [32]u16
-		var allocaVal [32]u32
-		var allocaCnt usize = 0
-		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpAlloca && allocaCnt < 32 {
-					allocaAddr[allocaCnt] = curAddr
-					allocaVal[allocaCnt] = ins.Dst
-					allocaCnt++
-					curAddr += 2
-				}
-			}
-		}
+		allocaOff := u32(curAddr)
+		if allocaOff > 2560 { return false }
+		extra := frame.Bytes(m, fn, 2, 2560 - allocaOff)
+		if extra < 0 { return false }
 
 		var blkLbl [128]u32
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 128; rel++ {
@@ -253,11 +244,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.load16(24, s.addrOf(ins.A))
 					s.store16(s.addrOf(ins.Dst), 24)
 				} else if op == ir.OpAlloca {
-					var aa u16 = SramFrame
-					for ai := usize(0); ai < allocaCnt; ai++ {
-						if allocaVal[ai] == ins.Dst { aa = allocaAddr[ai]; break }
-					}
-					s.ldi(24, u8(aa&0xFF)); s.ldi(25, u8(aa>>8))
+					s.ldi(24, u8(allocaOff&0xFF)); s.ldi(25, u8(allocaOff>>8))
+					allocaOff += frame.Size(m, ins.TypeID, 2)
 					s.store16(s.addrOf(ins.Dst), 24)
 				} else if op == ir.OpLoad {
 					s.load16(30, s.addrOf(ins.A)) // Z = ptr
