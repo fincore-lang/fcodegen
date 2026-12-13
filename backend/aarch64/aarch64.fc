@@ -320,6 +320,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.ldrUoff(30, 31, 8)
 					s.addImm(31, 31, u16(frameSz))
 					s.ret()
+				} else if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+					return false
 				}
 			}
 		}

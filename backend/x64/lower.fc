@@ -246,14 +246,17 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 	s.BssProcArgs = s.BssLen
 	s.BssLen += 24
 
-	// Pre-scan module for on-demand Zero-GC Perceus RC / Continuation / Map / Fmt runtime hooks
+	// Pre-scan module for on-demand Zero-GC Perceus RC / Region / Continuation / Map / Fmt runtime hooks
 	rt := RuntimeLabels{}
-	if !win64 {
-		for bi := u32(1); bi < m.BlockCount; bi++ {
-			blk := m.Blocks[bi]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				op := ins.Op
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			op := ins.Op
+			if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit {
+				rt.NeedRegion = true
+			}
+			if !win64 {
 				if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					rt.NeedAlloc = true
 				}
@@ -274,6 +277,16 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 				}
 			}
 		}
+	}
+	if rt.NeedRegion {
+		s.BssLen = (s.BssLen + 15) & ^u32(15)
+		rt.RegionBss = s.BssLen
+		s.BssLen += u32(32 + RegionInitBytes)
+		rt.LblRegionEnter = s.NewLabel()
+		rt.LblRegionAlloc = s.NewLabel()
+		rt.LblRegionExit = s.NewLabel()
+	}
+	if !win64 {
 		if rt.NeedAlloc || rt.NeedCont || rt.NeedContExt || rt.NeedMap {
 			s.BssLen = (s.BssLen + 7) & ^u32(7)
 			rt.BssBase = s.BssLen
@@ -504,15 +517,29 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 				} else if op == ir.OpLoc {
 					s.EmitM(MInst{Op: MOpLoc, Disp: i32(ins.A), Imm: i64(ins.B)})
 				} else if op == ir.OpRegionEnter {
-					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RSP, Disp: lc.slotOf(ins.Dst)})
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRegionEnter)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
 				} else if op == ir.OpRegionAlloc {
-					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.B)})
-					s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 15})
-					s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -16})
-					s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RAX})
-					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RSP, Disp: lc.slotOf(ins.Dst)})
+					if ins.B != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})
+					} else {
+						sz := m.Types.SizeOf(ins.TypeID)
+						if sz < 16 { sz = 16 }
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: i64(sz)})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRegionAlloc)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
 				} else if op == ir.OpRegionExit {
-					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSP, Disp: lc.slotOf(ins.A)})
+					if ins.A != 0 && ins.A < m.ValCount {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+					} else {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+					}
+					s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRegionExit)})
 				} else if op == ir.OpConstInt {
 					cv := m.Consts[ins.A]
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: cv})
@@ -992,6 +1019,8 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
 					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
 					s.EmitM(MInst{Op: MOpRet})
+				} else if (op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique || op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume) && win64 {
+					return false
 				} else if op == ir.OpAllocLinear && !win64 {
 					if ins.B != 0 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.B)})
@@ -1110,8 +1139,8 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		}
 	}
 
-	// Emit on-demand Zero-GC Perceus RC + Delimited Continuation runtime
-	EmitZeroGCRuntime(s, &rt)
+	// Emit on-demand Zero-GC Perceus RC + Region + Delimited Continuation runtime
+	EmitZeroGCRuntime(s, &rt, win64)
 
 	// Apply ISLE peephole optimizations before encoding!
 	_ = ApplyISLE(s)

@@ -324,6 +324,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 				} else if op == ir.OpReturn {
 					if ins.Aux >= 1 && ins.A != 0 { s.load16(24, s.addrOf(ins.A)) }
 					s.ret()
+				} else if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+					return false
 				}
 			}
 		}
