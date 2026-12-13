@@ -438,7 +438,32 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 		t.Error("expected FixPEImp, FixAbsRo64, and FixAbsBss64 fixups in Win64 PE32+ binary")
 	}
 
-	// 3. Win64 still explicitly rejects unsupported OpContStart instead of silently dropping it!
+	// 3. Win64 >4 KiB stack frame must emit inline 4 KiB guard-page probe (__chkstk)
+	m.Reset("win64_big_frame", ir.LayoutX64())
+	bigArr := m.Types.InternArray(ir.TyI64, 16384) // 128 KiB local array
+	fidBig := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fidBig)
+	bBig := m.AddBlock(fidBig, ir.HintNone)
+	aBig := m.NewVal(ir.TyRawPtr)
+	m.Emit(bBig, ir.Inst{Op: ir.OpAlloca, Dst: aBig, TypeID: bigArr})
+	zBig := m.EmitConstInt(bBig, ir.TyI64, 0)
+	m.EmitRet(bBig, zBig)
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("Win64 >64KiB stack frame compilation failed")
+	}
+	sawProbe4096 := false
+	for mi := u32(0); mi < xSt.MInstCount; mi++ {
+		ins := xSt.MInsts[mi]
+		if ins.Op == x64.MOpSub && ins.DstK == x64.MKReg && ins.DstR == x64.RSP && ins.SrcK == x64.MKImm && ins.Imm == 4096 {
+			sawProbe4096 = true
+			break
+		}
+	}
+	if !sawProbe4096 {
+		t.Error("expected inline 4 KiB stack guard-page probe (__chkstk) on Win64 frame >= 4096")
+	}
+
+	// 4. Win64 still explicitly rejects unsupported OpContStart instead of silently dropping it!
 	m.Reset("win64_no_cont", ir.LayoutX64())
 	fid3 := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid3)

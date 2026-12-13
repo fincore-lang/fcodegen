@@ -529,7 +529,27 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
 		if frameSz > 0 {
-			s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(frameSz)})
+			if win64 && frameSz >= 4096 {
+				// Microsoft Win64 ABI stack guard-page probing (inline __chkstk):
+				// Windows commits stack on demand one 4 KiB guard page at a time; jumping
+				// >4 KiB in a single `sub $frameSz, %rsp` skips the guard page -> 0xC0000005.
+				// Uses only RAX (dead on entry), preserving RCX/RDX/R8/R9/R10/R11!
+				probeLoop := s.NewLabel()
+				probeDone := s.NewLabel()
+				s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: i64(frameSz)})
+				s.EmitM(MInst{Op: MOpLabel, Imm: i64(probeLoop)})
+				s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 4096})
+				s.EmitM(MInst{Op: MOpJcc, Aux: CCBE, Imm: i64(probeDone)})
+				s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 4096})
+				s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 0})
+				s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 4096})
+				s.EmitM(MInst{Op: MOpJmp, Imm: i64(probeLoop)})
+				s.EmitM(MInst{Op: MOpLabel, Imm: i64(probeDone)})
+				s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RAX})
+				s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 0})
+			} else {
+				s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(frameSz)})
+			}
 		}
 		if hasClosureEnv {
 			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R10, Disp: lc.EnvOff})

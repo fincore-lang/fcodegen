@@ -99,7 +99,7 @@ func LinkPE32Plus(s *State) bool {
 	put4(s.OutBuf[:], opt+60, PEHeaderSize)                // SizeOfHeaders
 	put2(s.OutBuf[:], opt+68, 3)                           // IMAGE_SUBSYSTEM_WINDOWS_CUI
 	put2(s.OutBuf[:], opt+70, 0x8100)                      // NX_COMPAT | TERMINAL_SERVER_AWARE (no DYNAMIC_BASE)
-	put8(s.OutBuf[:], opt+72, 0x400000)                    // SizeOfStackReserve (4 MiB)
+	put8(s.OutBuf[:], opt+72, 0x800000)                    // SizeOfStackReserve (8 MiB)
 	put8(s.OutBuf[:], opt+80, 0x10000)                     // SizeOfStackCommit (64 KiB)
 	put8(s.OutBuf[:], opt+88, 0x100000)                    // SizeOfHeapReserve (1 MiB)
 	put8(s.OutBuf[:], opt+96, 0x1000)                      // SizeOfHeapCommit (4 KiB)
