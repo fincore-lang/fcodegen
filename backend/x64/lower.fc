@@ -121,7 +121,19 @@ func f32ToBits(x f64) u32 {
 	if exp32 >= 255 {
 		return sign | 0x7F800000
 	}
+	rem := mant64 & ((u64(1) << 29) - 1)
+	half := u64(1) << 28
 	mant32 := u32(mant64 >> 29)
+	if rem > half || (rem == half && (mant32&1) != 0) {
+		mant32++
+		if mant32 >= (u32(1) << 23) {
+			mant32 = 0
+			exp32++
+			if exp32 >= 255 {
+				return sign | 0x7F800000
+			}
+		}
+	}
 	return sign | (u32(exp32) << 23) | mant32
 }
 
@@ -945,7 +957,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 				} else if op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg {
 					width := m.Types.SizeOf(ins.TypeID)
-					if width != 4 && width != 8 { return false }
+					if width != 1 && width != 2 && width != 4 && width != 8 { return false }
 					kind := ins.Aux
 					operand := ins.B
 					if op == ir.OpAtomicStore { kind = ir.AtXchg }
@@ -962,7 +974,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 				} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 					fullSz := m.Types.SizeOf(ins.TypeID)
-					if op == ir.OpAtomicLoad && fullSz != 4 && fullSz != 8 { return false }
+					if op == ir.OpAtomicLoad && fullSz != 1 && fullSz != 2 && fullSz != 4 && fullSz != 8 { return false }
 					if fullSz > 8 {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.A)})
 						if ins.B != 0 {
