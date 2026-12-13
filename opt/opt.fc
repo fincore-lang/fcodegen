@@ -206,7 +206,7 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 				if (op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg || op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy || op == ir.OpAllocLinear || op == ir.OpRegionAlloc || op == ir.OpContStart || (op == ir.OpContYield && ins.Aux == 1) || op == ir.OpContResume || op == ir.OpLongJmp || (op == ir.OpZeroInit && ins.Aux == 1)) && ins.B > 0 && ins.B < m.ValCount {
 					st.UseCnt[ins.B]++
 				}
-				if (op == ir.OpCmpXchg || op == ir.OpSelect || op == ir.OpFatMake || (op == ir.OpMemCopy && ins.Aux == 0) || (op == ir.OpContStart && ins.Aux == 1) || (op == ir.OpContYield && ins.Aux == 1)) && ins.C > 0 && ins.C < m.ValCount {
+				if (op == ir.OpCmpXchg || op == ir.OpSelect || op == ir.OpFatMake || (op == ir.OpMemCopy && ins.Aux == 0) || (op == ir.OpContStart && ins.Aux >= 1) || (op == ir.OpContYield && ins.Aux == 1)) && ins.C > 0 && ins.C < m.ValCount {
 					st.UseCnt[ins.C]++
 				}
 			}

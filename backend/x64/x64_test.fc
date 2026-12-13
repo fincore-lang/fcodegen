@@ -396,3 +396,58 @@ func TestX64RegionArenaAndWin64Rejection(t *testing.T) {
 		t.Error("Win64 must explicitly reject unsupported OpAllocLinear")
 	}
 }
+
+func TestX64ThreadSafeRuntimeSretAndThreadSpawn(t *testing.T) {
+	// Verify Stage 4.1 x64 runtime features compile and link cleanly:
+	// 1. Thread-safe >32B aggregate return via hidden R11 sret pointer (no global BssRetBuf race)
+	// 2. OpContYield(Aux=2) active continuation query (R15)
+	// 3. OpContStart(Aux=2) Linux clone(2) OS thread spawn
+	// 4. Per-fiber physical region state + atomic RC + spinlock allocator
+	m.Reset("mn_thread_safe", ir.LayoutX64())
+	bigTy := m.Types.InternArray(ir.TyI64, 5)
+	pArg := [1]u32{ir.TyI64}
+	bigFn := m.AddFunc("makeBig", pArg[:], bigTy)
+	bb := m.AddBlock(bigFn, ir.HintNone)
+	slot := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: bigTy})
+	m.Emit(bb, ir.Inst{Op: ir.OpStore, A: slot, B: m.ParamVals[m.Funcs[bigFn].ParamStart]})
+	loaded := m.NewVal(bigTy)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: loaded, TypeID: bigTy, A: slot})
+	m.EmitRet(bb, loaded)
+
+	tFn := m.AddFunc("threadEntry", pArg[:], ir.TyVoid)
+	tb := m.AddBlock(tFn, ir.HintNone)
+	curC := m.NewVal(ir.TyI64)
+	m.Emit(tb, ir.Inst{Op: ir.OpContYield, Aux: 2, Dst: curC, TypeID: ir.TyI64})
+	m.Emit(tb, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+	v42 := m.EmitConstInt(mb, ir.TyI64, 42)
+	callArgs := [1]u32{v42}
+	bigRes := m.EmitCall(mb, bigFn, callArgs[:], bigTy)
+	_ = bigRes
+	stkSz := m.EmitConstInt(mb, ir.TyI64, 4096)
+	stk := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpAllocLinear, Dst: stk, TypeID: ir.TyRawPtr, A: 1, B: stkSz})
+	fnPtr := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpFuncAddr, Dst: fnPtr, TypeID: ir.TyRawPtr, A: tFn})
+	tid := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpContStart, Aux: 2, Dst: tid, TypeID: ir.TyI64, A: stk, B: fnPtr, C: v42})
+	tok := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI64, A: 1})
+	rp := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpRegionAlloc, Dst: rp, TypeID: ir.TyRawPtr, A: tok, B: stkSz, C: 1})
+	m.Emit(mb, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	m.Emit(mb, ir.Inst{Op: ir.OpRelease, A: stk, B: 1})
+	m.EmitRet(mb, tid)
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64WithSymbols(&xSt, &m) {
+		t.Error("Stage 4.1 thread-safe x64 module failed to compile/link")
+	}
+	if xSt.CodeLen < 400 {
+		t.Error("expected non-trivial emitted code for Stage 4.1 thread-safe runtime")
+	}
+}

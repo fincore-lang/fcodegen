@@ -13,6 +13,7 @@ type LowerCtx struct {
 	BlkLbl     [2048]u32
 	FrameSz    i32
 	EnvOff     i32
+	SretOff    i32
 	Win64      bool
 }
 
@@ -202,6 +203,29 @@ func emitNarrow(s *State, m const *ir.Module, ty u32) {
 	}
 }
 
+func callRetBytes(m const *ir.Module, lc const *LowerCtx, dst u32, retCount u8) i32 {
+	if dst == 0 {
+		return 0
+	}
+	vsz := valByteSize(m, dst)
+	if usize(dst) < ir.MaxVals && lc.ValExtraSz[dst] > vsz {
+		vsz = lc.ValExtraSz[dst]
+	}
+	if i32(retCount)*8 > vsz {
+		vsz = i32(retCount) * 8
+	}
+	return vsz
+}
+
+func emitPrepareCallSret(m const *ir.Module, s *State, lc *LowerCtx, dst u32, retCount u8) {
+	vsz := callRetBytes(m, lc, dst, retCount)
+	if dst != 0 && vsz > 32 {
+		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: R11, Disp: lc.slotOf(dst)})
+	} else {
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R11})
+	}
+}
+
 func emitStoreCallResults(m const *ir.Module, s *State, lc *LowerCtx, dst u32, retCount u8, totalBytes i32) {
 	if dst == 0 {
 		return
@@ -209,14 +233,11 @@ func emitStoreCallResults(m const *ir.Module, s *State, lc *LowerCtx, dst u32, r
 	vsz := valByteSize(m, dst)
 	if totalBytes > vsz { vsz = totalBytes }
 	if i32(retCount)*8 > vsz { vsz = i32(retCount) * 8 }
-	baseOff := lc.slotOf(dst)
 	if vsz > 32 {
-		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RSI, Imm: i64(s.BssRetBuf)})
-		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: baseOff})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: i64(vsz)})
-		s.EmitM(MInst{Op: MOpRepMovsb})
+		// Callee already wrote >32B return value directly into caller's sret stack slot via R11 (100% thread-safe!).
 		return
 	}
+	baseOff := lc.slotOf(dst)
 	retRegs := [4]u8{RAX, RDX, RCX, R8}
 	nw := u32(vsz / 8)
 	if nw > 4 { nw = 4 }
@@ -261,7 +282,11 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					rt.NeedAlloc = true
 				}
 				if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
-					if ins.Aux == 1 {
+					if op == ir.OpContYield && ins.Aux == 2 {
+						// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
+					} else if op == ir.OpContStart && ins.Aux == 2 {
+						rt.NeedThreadSpawn = true
+					} else if ins.Aux == 1 {
 						rt.NeedContExt = true
 					} else {
 						rt.NeedCont = true
@@ -308,6 +333,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 			rt.LblContExtYield = s.NewLabel()
 			rt.LblContExtResume = s.NewLabel()
 		}
+		if rt.NeedThreadSpawn {
+			rt.LblThreadSpawn = s.NewLabel()
+		}
 		if rt.NeedMap {
 			rt.LblMapNew = s.NewLabel()
 			rt.LblMapGet = s.NewLabel()
@@ -344,10 +372,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		}
 		// Emit placeholder for RIP-relative call to ExitProcess IAT (patched by pe.fc)
 	} else {
-		// Linux SysV: capture argc=[rsp], argv=rsp+8, envp=rsp+8+(argc+1)*8 into BssProcArgs
-		if rt.NeedCont || rt.NeedContExt {
-			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
-		}
+		// Linux SysV: zero R15 (curContPtr=0) and R11 (sret=0); capture argc/argv/envp into BssProcArgs
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})
+		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R11, SrcR: R11})
 		s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R10, Imm: i64(s.BssProcArgs)})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RSP, Disp: 0})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R10, SrcR: RAX, Disp: 0})
@@ -367,7 +394,7 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		} else {
 			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
 		}
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 231}) // SYS_exit_group (cleanly terminates all M:N threads)
 		s.EmitM(MInst{Op: MOpSyscall})
 	}
 
@@ -407,12 +434,24 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 				}
 			}
 		}
+		hasSret := false
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				if ins.Op == ir.OpClosureEnv {
 					hasClosureEnv = true
+				}
+				if ins.Op == ir.OpReturn {
+					if ins.Aux == 1 && ins.A != 0 && valByteSize(m, ins.A) > 32 {
+						hasSret = true
+					} else if ins.Aux >= 2 {
+						var totB i32 = 0
+						for ri := u32(0); ri < ins.B; ri++ {
+							totB += valByteSize(m, m.Args[ins.A+ri])
+						}
+						if totB > 32 { hasSret = true }
+					}
 				}
 				if (ins.Op == ir.OpCall || ins.Op == ir.OpCallIndirect) && ins.Dst > 0 && usize(ins.Dst) < ir.MaxVals && ins.Aux > 1 {
 					need := i32(ins.Aux) * 8
@@ -433,6 +472,11 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		if hasClosureEnv {
 			curOff -= 8
 			lc.EnvOff = curOff
+		}
+		lc.SretOff = 0
+		if hasSret {
+			curOff -= 8
+			lc.SretOff = curOff
 		}
 		for pi := u32(0); pi < fn.ParamCount; pi++ {
 			pv := m.ParamVals[fn.ParamStart+pi]
@@ -478,6 +522,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		}
 		if hasClosureEnv {
 			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R10, Disp: lc.EnvOff})
+		}
+		if hasSret {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R11, Disp: lc.SretOff})
 		}
 		// Spill incoming register & stack params (supporting multi-word slices/strings/structs)
 		var regLim u32 = 6
@@ -641,6 +688,7 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					} else {
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: R10, Imm: 0})
 					}
+					emitPrepareCallSret(m, s, lc, ins.Dst, ins.Aux)
 					s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: RAX})
 					if stackBytes > 0 {
 						s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
@@ -936,6 +984,7 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 					}
 				} else if op == ir.OpCall {
 					stackBytes := emitCallArgs(m, s, lc, ins.B, ins.C, win64)
+					emitPrepareCallSret(m, s, lc, ins.Dst, ins.Aux)
 					s.EmitM(MInst{Op: MOpCall, Imm: i64(ins.A)})
 					if stackBytes > 0 {
 						s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(stackBytes)})
@@ -977,10 +1026,14 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 						vsz := valByteSize(m, ins.A)
 						baseOff := lc.slotOf(ins.A)
 						if vsz > 32 {
+							skipSret := s.NewLabel()
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.SretOff})
+							s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+							s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(skipSret)})
 							s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: baseOff})
-							s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RDI, Imm: i64(s.BssRetBuf)})
 							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: i64(vsz)})
 							s.EmitM(MInst{Op: MOpRepMovsb})
+							s.EmitM(MInst{Op: MOpLabel, Imm: i64(skipSret)})
 						} else {
 							nw := u32(vsz / 8)
 							for wi := u32(0); wi < nw && wi < 4; wi++ {
@@ -993,16 +1046,18 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 							totB += valByteSize(m, m.Args[ins.A+ri])
 						}
 						if totB > 32 {
-							var boff i32 = 0
+							skipSretM := s.NewLabel()
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.SretOff})
+							s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
+							s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(skipSretM)})
 							for ri := u32(0); ri < ins.B; ri++ {
 								rv := m.Args[ins.A+ri]
 								rsz := valByteSize(m, rv)
 								s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(rv)})
-								s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RDI, Imm: i64(s.BssRetBuf + u32(boff))})
 								s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: i64(rsz)})
 								s.EmitM(MInst{Op: MOpRepMovsb})
-								boff += rsz
 							}
+							s.EmitM(MInst{Op: MOpLabel, Imm: i64(skipSretM)})
 						} else {
 							var wIdx u32 = 0
 							for ri := u32(0); ri < ins.B; ri++ {
@@ -1056,6 +1111,16 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDX, Disp: lc.slotOf(ins.C)})
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.C) + 8})
 						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContExtStart)})
+					} else if ins.Aux == 2 {
+						// Spawn OS thread via Linux clone(2): A=stackTop, B=fnPtr, C=arg -> Dst=tid
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.B)})
+						if ins.C != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDX, Disp: lc.slotOf(ins.C)})
+						} else {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
+						}
+						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblThreadSpawn)})
 					} else {
 						s.EmitM(MInst{Op: MOpMovFunc, DstK: MKReg, DstR: RDI, Imm: i64(ins.A)})
 						if ins.B != 0 {
@@ -1069,12 +1134,20 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 					}
 				} else if op == ir.OpContYield && !win64 {
-					if ins.Aux == 1 {
+					if ins.Aux == 2 {
+						// Aux == 2: query active fiber continuation pointer (R15) in 1 cycle (0 outside fiber)
+						if ins.Dst != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: R15, Disp: lc.slotOf(ins.Dst)})
+						}
+					} else if ins.Aux == 1 {
 						// Caller-provided-stack yield: A=op, B=arg0, C=arg1
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RSI, Disp: lc.slotOf(ins.B)})
 						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDX, Disp: lc.slotOf(ins.C)})
 						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContExtYield)})
+						if ins.Dst != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						}
 					} else {
 						if ins.A != 0 {
 							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
@@ -1082,9 +1155,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0})
 						}
 						s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblContYield)})
-					}
-					if ins.Dst != 0 {
-						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						if ins.Dst != 0 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						}
 					}
 				} else if op == ir.OpContResume && !win64 {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RDI, Disp: lc.slotOf(ins.A)})
