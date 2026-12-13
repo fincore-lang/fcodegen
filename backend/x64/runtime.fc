@@ -768,23 +768,25 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 	}
 
 	// 6c. OS Thread Spawn via Linux clone(2) (OpContStart Aux == 2)
-	// _fc_rt_thread_spawn(rdi=stackTop, rsi=fnPtr, rdx=arg) -> rax=tid (>0 parent, 0 on error)
+	// _fc_rt_thread_spawn(rdi=stackTop, rsi=fnPtr, rdx=arg) -> rax=tidAddr (>0 parent, 0 on error)
 	if rt.NeedThreadSpawn {
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblThreadSpawn)})
 		failLbl := s.NewLabel()
 		parentLbl := s.NewLabel()
-		// Align child_stack to 16B and reserve 32B for {fnPtr, arg}
+		// Align child_stack to 16B and reserve 48B for {fnPtr, arg, pad, pad, tid=1}
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R9, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: -16})
-		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 32})
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: R9, Imm: 48})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RSI, Disp: 0}) // fnPtr
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RDX, Disp: 8}) // arg
-		// SYS_clone(56, CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD=0x10f00, child_rsp, 0, 0, 0)
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: R9, SrcR: RAX, Disp: 32}) // tid sentinel = 1
+		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKMem, DstR: R10, SrcR: R9, Disp: 32}) // r10 = &tid
+		// SYS_clone(56, CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID=0x310f00, child_rsp, &tid, &tid, 0)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 56})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0x00010f00})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 0x00310f00})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: R9})
-		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDX})
-		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R10, SrcR: R10})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: R10})
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: R8})
 		s.EmitM(MInst{Op: MOpSyscall})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
@@ -792,17 +794,19 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCG, Imm: i64(parentLbl)})
 		// Child OS thread (rax == 0, rsp == r9, 16-byte aligned)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RSP, Disp: 0}) // fnPtr
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDI, SrcR: RSP, Disp: 8}) // arg
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDI, SrcR: RSP, Disp: 8}) // arg (1-arg fn)
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSI, SrcR: RDI})          // arg (2-arg (sys, ctx) fn)
 		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 16})            // 16B aligned before call
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: R15})          // curContPtr = 0
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: R10, SrcR: R10})          // closure env = 0
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RBP})          // clean frame base
 		s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: RAX})
-		// SYS_exit(60, 0) — exit ONLY this thread
+		// SYS_exit(60, 0) — exit ONLY this thread (kernel clears *tidAddr and wakes futex!)
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RDI})
 		s.EmitM(MInst{Op: MOpSyscall})
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(parentLbl)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: R10}) // return &tid for futex join!
 		s.EmitM(MInst{Op: MOpRet})
 		s.EmitM(MInst{Op: MOpLabel, Imm: i64(failLbl)})
 		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
