@@ -628,4 +628,20 @@ func TestX64DynamicCFFIELF64AndWin64PE(t *testing.T) {
 	if xSt.OutBuf[0] != 'M' || xSt.OutBuf[1] != 'Z' || xSt.OutLen < 1024 {
 		t.Error("invalid Win64 PE32+ dynamic output")
 	}
+
+	// 3. Self-contained streaming GAS emitter (`--emit-asm` / rolling seed)
+	var ge x64.GasEmitter
+	ge.Init(&xSt)
+	var chunk [1024]byte
+	var totalAsm usize = 0
+	for step := u32(0); step < 64; step++ {
+		n, more := ge.NextChunk(&xSt, &m, chunk[:])
+		totalAsm += n
+		if !more {
+			break
+		}
+	}
+	if totalAsm < 80 {
+		t.Error("expected non-empty self-contained GAS assembly stream")
+	}
 }
