@@ -83,6 +83,9 @@ func StreamCompileFunc(m const *ir.Module, s *State, lc *LowerCtx, ss *StreamSta
 	}
 	_ = ApplyISLE(s)
 	s.EncodeMInstsStream(ss.RtLabelCount)
+	if s.CodeOver {
+		return false
+	}
 	s.Funcs[fi].EndOff = s.CodeLen
 	if fi >= s.FuncCount {
 		s.FuncCount = fi + 1
@@ -126,10 +129,12 @@ func StreamFinish(m const *ir.Module, s *State, ss *StreamState) bool {
 		}
 		rel := i32(targetOff) - i32(fx.CodeOff+4)
 		p := usize(fx.CodeOff)
-		s.Code[p+0] = byte(rel)
-		s.Code[p+1] = byte(rel >> 8)
-		s.Code[p+2] = byte(rel >> 16)
-		s.Code[p+3] = byte(rel >> 24)
+		if p+4 <= MaxCodeBuf {
+			s.Code[p+0] = byte(rel)
+			s.Code[p+1] = byte(rel >> 8)
+			s.Code[p+2] = byte(rel >> 16)
+			s.Code[p+3] = byte(rel >> 24)
+		}
 	}
-	return true
+	return !s.CodeOver
 }

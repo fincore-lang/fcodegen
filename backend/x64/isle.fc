@@ -7,10 +7,45 @@ package x64 pure
 //   ISLE-1: Redundant self-move:         mov %r, %r                     => nop
 //   ISLE-2: Zero-identity ALU:           add/sub/or/xor $0, %r          => nop
 //   ISLE-3: Zero-compare to test:        cmp $0, %r                     => test %r, %r
-//   ISLE-4: Store-reload forwarding:     mov %r, disp(%rbp); mov disp(%rbp), %r => mov %r, disp(%rbp)
-//   ISLE-5: Setcc+Movzx+Test+Jne fusion: setcc %al; movzx; test; jne L  => jcc L
+//   ISLE-4: Store-reload forwarding:     mov %r1, disp(%rbp); mov disp(%rbp), %r2
+//                                        => drop reload (r1==r2) or reg-reg mov %r1, %r2
+//   ISLE-7: Single-use SSA slot elision: if disp(%rbp) is written once, read once (here),
+//                                        and never address-taken, drop the dead store too!
+//   ISLE-5: Setcc+Movzx+Test+Jne fusion: setcc %al; movzx; [nop*]; test; jne L => jcc L
 //   ISLE-6: Immediate mul by 1:          imul $1, %r                    => nop
 func ApplyISLE(s *State) u32 {
+	// Pre-scan frame slot usage (`-8, -16, ...` up to 16 KiB frame) for sound ISLE-7 dead-store elision.
+	// Bit 0: written once, Bit 1: written >1, Bit 2: read once, Bit 3: read >1, Bit 4: address-taken (LEA).
+	var slotTag [2048]u8
+	for i := u32(0); i < s.MInstCount; i++ {
+		in := s.MInsts[i]
+		if in.Op == MOpNop { continue }
+		if in.Op == MOpLea && in.SrcK == MKFrame && in.Disp < 0 {
+			idx := u32((-in.Disp) >> 3)
+			if idx < 2048 {
+				// Mark nearby slots upward (higher addresses within aggregate) as addr-taken
+				lo := u32(0)
+				if idx > 64 { lo = idx - 64 }
+				for k := lo; k <= idx; k++ {
+					slotTag[k] |= 16
+				}
+			}
+			continue
+		}
+		if in.DstK == MKFrame && in.Disp < 0 && ((-in.Disp)&7) == 0 {
+			idx := u32((-in.Disp) >> 3)
+			if idx < 2048 {
+				if (slotTag[idx] & 1) != 0 { slotTag[idx] |= 2 } else { slotTag[idx] |= 1 }
+			}
+		}
+		if in.SrcK == MKFrame && in.Disp < 0 && ((-in.Disp)&7) == 0 {
+			idx := u32((-in.Disp) >> 3)
+			if idx < 2048 {
+				if (slotTag[idx] & 4) != 0 { slotTag[idx] |= 8 } else { slotTag[idx] |= 4 }
+			}
+		}
+	}
+
 	var rewrites u32 = 0
 	for i := u32(0); i < s.MInstCount; i++ {
 		in := s.MInsts[i]
@@ -38,27 +73,59 @@ func ApplyISLE(s *State) u32 {
 			rewrites++
 			continue
 		}
-		// ISLE-4: mov %r, disp(%rbp); mov disp(%rbp), %r => drop redundant reload
+		// ISLE-4 & ISLE-7: mov %r1, disp(%rbp); mov disp(%rbp), %r2
 		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKFrame && in.SrcK == MKReg {
 			nxt := s.MInsts[i+1]
-			if nxt.Op == MOpMov && nxt.DstK == MKReg && nxt.SrcK == MKFrame && nxt.Disp == in.Disp && nxt.DstR == in.SrcR {
-				s.MInsts[i+1].Op = MOpNop
-				rewrites++
-				continue
+			if nxt.Op == MOpMov && nxt.DstK == MKReg && nxt.SrcK == MKFrame && nxt.Disp == in.Disp {
+				singleUse := false
+				if in.Disp < 0 && ((-in.Disp)&7) == 0 {
+					idx := u32((-in.Disp) >> 3)
+					if idx < 2048 && slotTag[idx] == 5 { // written once (1) + read once (4), not addr-taken (16)
+						singleUse = true
+					}
+				}
+				if nxt.DstR == in.SrcR {
+					s.MInsts[i+1].Op = MOpNop
+					if singleUse {
+						s.MInsts[i].Op = MOpNop
+					}
+					rewrites++
+					continue
+				} else {
+					s.MInsts[i+1] = MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: nxt.DstR, SrcR: in.SrcR}
+					if singleUse {
+						s.MInsts[i].Op = MOpNop
+					}
+					rewrites++
+					continue
+				}
 			}
 		}
-		// ISLE-5: setcc %al; movzx8 %rax, %al; test %rax, %rax; jcc(NE) L => jcc(cc) L
-		if i+3 < s.MInstCount && in.Op == MOpSetcc {
-			i1 := s.MInsts[i+1]
-			i2 := s.MInsts[i+2]
-			i3 := s.MInsts[i+3]
+	}
+
+	// Pass 2: ISLE-5: setcc %al; movzx8 %rax, %al; [nop*]; test %rax, %rax; jcc(NE) L => jcc(cc) L
+	for i := u32(0); i < s.MInstCount; i++ {
+		in := s.MInsts[i]
+		if in.Op != MOpSetcc {
+			continue
+		}
+		// Find next 3 non-nop instructions
+		p1 := i + 1
+		for p1 < s.MInstCount && s.MInsts[p1].Op == MOpNop { p1++ }
+		p2 := p1 + 1
+		for p2 < s.MInstCount && s.MInsts[p2].Op == MOpNop { p2++ }
+		p3 := p2 + 1
+		for p3 < s.MInstCount && s.MInsts[p3].Op == MOpNop { p3++ }
+		if p3 < s.MInstCount {
+			i1 := s.MInsts[p1]
+			i2 := s.MInsts[p2]
+			i3 := s.MInsts[p3]
 			if i1.Op == MOpMovzx8 && i1.DstR == in.DstR && i2.Op == MOpTest && i2.DstR == in.DstR && i3.Op == MOpJcc && i3.Aux == CCNE {
 				s.MInsts[i].Op = MOpNop
-				s.MInsts[i+1].Op = MOpNop
-				s.MInsts[i+2].Op = MOpNop
-				s.MInsts[i+3].Aux = in.Aux
+				s.MInsts[p1].Op = MOpNop
+				s.MInsts[p2].Op = MOpNop
+				s.MInsts[p3].Aux = in.Aux
 				rewrites++
-				continue
 			}
 		}
 	}
