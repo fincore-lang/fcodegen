@@ -100,7 +100,7 @@ func main() error with Stdio, FS, Env {
 	if argc >= 2 { cmd = Env.Arg(1) }
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = Stdio.WriteStdout(const []byte("fcodegen v0.7.25 (8 Zero-Toolchain Targets + Zero-GC Perceus RC, Continuations, Hash Map & Stdout Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
+		_ = Stdio.WriteStdout(const []byte("fcodegen v0.7.26 (8 Zero-Toolchain Targets + Zero-GC Perceus RC, Continuations, Hash Map & Stdout Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
 		return nil
 	}
 	region modReg {
