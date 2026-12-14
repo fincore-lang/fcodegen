@@ -120,7 +120,24 @@ const (
 	PEImpVirtualFree  i64 = 4 // BOOL VirtualFree(ptr, usize, u32)
 	PEImpCreateThread i64 = 5 // HANDLE CreateThread(ptr, usize, ptr, ptr, u32, ptr)
 	PEImpSleep        i64 = 6 // void Sleep(u32 ms)
-	PEImpCount        usize = 7
+	PEImpReadFile                       i64 = 7
+	PEImpGetLastError                   i64 = 8
+	PEImpCreateFileA                    i64 = 9
+	PEImpCloseHandle                    i64 = 10
+	PEImpGetFileAttributesExA           i64 = 11
+	PEImpCreateDirectoryA               i64 = 12
+	PEImpRemoveDirectoryA               i64 = 13
+	PEImpDeleteFileA                    i64 = 14
+	PEImpSetCurrentDirectoryA           i64 = 15
+	PEImpMoveFileExA                    i64 = 16
+	PEImpGetCurrentDirectoryA           i64 = 17
+	PEImpGetSystemTimePreciseAsFileTime i64 = 18
+	PEImpQueryPerformanceCounter        i64 = 19
+	PEImpQueryPerformanceFrequency      i64 = 20
+	PEImpGetCurrentProcessId            i64 = 21
+	PEImpGetCommandLineA                i64 = 22
+	PEImpGetEnvironmentStringsA         i64 = 23
+	PEImpCount                          usize = 24
 
 	MaxMInsts   usize = 1048576
 	MaxCodeBuf  usize = 16 * 1024 * 1024

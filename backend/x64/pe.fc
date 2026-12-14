@@ -121,7 +121,18 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 	var dynFuncOff [256]u32
 	var dynFuncLen [256]u16
 	var dllImpCnt [16]u32
-	dllImpCnt[0] = u32(PEImpCount)
+	// Import only the kernel32 core functions the code calls (ExitProcess always).
+	var coreUsed [24]bool
+	coreUsed[0] = true // ExitProcess
+	for fi := u32(0); fi < s.FixupCount; fi++ {
+		fx := s.Fixups[fi]
+		if fx.Kind == FixPEImp && usize(fx.Target) < PEImpCount {
+			coreUsed[fx.Target] = true
+		}
+	}
+	for k := usize(0); k < PEImpCount; k++ {
+		if coreUsed[k] { dllImpCnt[0]++ }
+	}
 
 	for k := u32(0); k < s.DynSymCount && k < 256; k++ {
 		rawOff := usize(s.DynSyms[k])
@@ -167,7 +178,7 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 	cur = peAlign(cur, 2)
 	hintBase := cur
 
-	impNames := [7]string{
+	impNames := [24]string{
 		"ExitProcess",
 		"GetStdHandle",
 		"WriteFile",
@@ -175,9 +186,27 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 		"VirtualFree",
 		"CreateThread",
 		"Sleep",
+		"ReadFile",
+		"GetLastError",
+		"CreateFileA",
+		"CloseHandle",
+		"GetFileAttributesExA",
+		"CreateDirectoryA",
+		"RemoveDirectoryA",
+		"DeleteFileA",
+		"SetCurrentDirectoryA",
+		"MoveFileExA",
+		"GetCurrentDirectoryA",
+		"GetSystemTimePreciseAsFileTime",
+		"QueryPerformanceCounter",
+		"QueryPerformanceFrequency",
+		"GetCurrentProcessId",
+		"GetCommandLineA",
+		"GetEnvironmentStringsA",
 	}
-	var coreHintOff [7]u32
+	var coreHintOff [24]u32
 	for k := usize(0); k < PEImpCount; k++ {
+		if !coreUsed[k] { continue }
 		coreHintOff[k] = cur
 		el := u32(2 + len(impNames[k]) + 1)
 		if (el & 1) != 0 { el++ }
@@ -232,8 +261,8 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 		out[i] = 0
 	}
 
-	// Assign IAT slot RVAs per DLL (DLL 0 core imports are always at slots 0..6!)
-	var coreIatRVA [7]u32
+	// Assign IAT slot RVAs per DLL (DLL 0 starts with the used core imports)
+	var coreIatRVA [24]u32
 	var dynIatRVA [256]u32
 	var dllIltOff [16]u32
 	var dllIatOff [16]u32
@@ -243,6 +272,7 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 		dllIatOff[d] = iatBase + thunkSlot*8
 		if d == 0 {
 			for k := usize(0); k < PEImpCount; k++ {
+				if !coreUsed[k] { continue }
 				coreIatRVA[k] = idataRVA + iatBase + thunkSlot*8
 				thunkSlot++
 			}
@@ -386,6 +416,7 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 		pePutBytesZ(out, id+usize(dllStrOff[d]), dllNames[d][:dllLens[d]])
 	}
 	for k := usize(0); k < PEImpCount; k++ {
+		if !coreUsed[k] { continue }
 		put2(out, id+usize(coreHintOff[k]), 0)
 		putCStr(out, id+usize(coreHintOff[k])+2, impNames[k])
 	}
@@ -400,6 +431,7 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 	for d := u32(0); d < dllCnt; d++ {
 		if d == 0 {
 			for k := usize(0); k < PEImpCount; k++ {
+				if !coreUsed[k] { continue }
 				hRVA := u64(idataRVA + coreHintOff[k])
 				put8(out, id+usize(iltBase+curSlot*8), hRVA)
 				put8(out, id+usize(iatBase+curSlot*8), hRVA)

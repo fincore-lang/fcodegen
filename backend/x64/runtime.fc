@@ -22,6 +22,9 @@ type RuntimeLabels struct {
 	NeedMap           bool
 	NeedFmt           bool
 	NeedWinSyscall    bool
+	NeedWinArgs       bool
+	WinArgsBss        u32
+	LblWinArgs        u32
 	LblRegionEnter    u32
 	LblRegionAlloc    u32
 	LblRegionExit     u32
@@ -122,7 +125,7 @@ func emitSpinUnlock(s *State, lockAddr i64) {
 //   +32: initial static BSS chunk header (prev=+0, next=+8, end=+16, prevCur=+24) + payload
 // R15 carries the active continuation. Each stack saves its own R15 on suspension.
 func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
-	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedThreadSpawn && !rt.NeedMap && !rt.NeedFmt && !rt.NeedWinSyscall {
+	if !rt.NeedAlloc && !rt.NeedRegion && !rt.NeedCont && !rt.NeedContExt && !rt.NeedThreadSpawn && !rt.NeedMap && !rt.NeedFmt && !rt.NeedWinSyscall && !rt.NeedWinArgs {
 		return
 	}
 	bss := i64(rt.BssBase)
@@ -895,91 +898,11 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 	// 8. Zero-Libc Linux Stdout Formatting Runtime
 	emitFmtRuntime(s, rt)
 
-	// 9. Win64 Kernel32 Syscall Adapter (_fc_rt_win_syscall)
-	// Translates core Linux-convention OpSyscall traps on Windows x64:
-	//   nr == 1 (write):       GetStdHandle(-11/-12) + WriteFile(h, buf, len, &written, NULL)
-	//   nr == 60/231 (exit):   ExitProcess(code)
-	//   nr == 35 (nanosleep):  Sleep(sec*1000 + nsec/1000000)
-	//   others:                return -38 (-ENOSYS)
+	// 9. Win64 kernel32 syscall adapter and process arguments (rt_win.fc)
 	if win64 && rt.NeedWinSyscall {
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(rt.LblWinSyscall)})
-		tryExit := s.NewLabel()
-		trySleep := s.NewLabel()
-		doExit := s.NewLabel()
-		unsup := s.NewLabel()
-		winRet := s.NewLabel()
-		useStderr := s.NewLabel()
-		gotHandle := s.NewLabel()
-		writeFail := s.NewLabel()
-
-		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
-		s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: -16})
-		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 64})
-
-		// SYS_write (1): rdi=fd, rsi=ptr, rdx=len
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(tryExit)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RSI, Disp: 48})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RDX, Disp: 56})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RDI, Imm: 2})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(useStderr)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: -11}) // STD_OUTPUT_HANDLE
-		s.EmitM(MInst{Op: MOpJmp, Imm: i64(gotHandle)})
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(useStderr)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: -12}) // STD_ERROR_HANDLE
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(gotHandle)})
-		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpGetStdHandle})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RDX, SrcR: RSP, Disp: 48})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R8, SrcR: RSP, Disp: 56})
-		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 32}) // lpOverlapped = NULL
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RSP, SrcR: RAX, Disp: 40}) // written = 0
-		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKMem, DstR: R9, SrcR: RSP, Disp: 40})  // &written
-		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpWriteFile})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(writeFail)})
-		s.EmitM(MInst{Op: MOpLoadW, Aux: 4, Pad: 0, DstR: RAX, SrcR: RSP, Disp: 40})
-		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(writeFail)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -1})
-		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
-
-		// SYS_exit (60) / SYS_exit_group (231): rdi=code
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(tryExit)})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCE, Imm: i64(doExit)})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 231})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(trySleep)})
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(doExit)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RDI})
-		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpExitProcess})
-		s.EmitM(MInst{Op: MOpUd2})
-
-		// SYS_nanosleep (35): rdi=&timespec{sec, nsec}
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(trySleep)})
-		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 35})
-		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(unsup)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: 0})
-		s.EmitM(MInst{Op: MOpImul, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 1000})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RDI, Disp: 8})
-		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDX, SrcR: RDX})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 1000000})
-		s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
-		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: R8})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpCallImp, Imm: PEImpSleep})
-		s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
-		s.EmitM(MInst{Op: MOpJmp, Imm: i64(winRet)})
-
-		// Unsupported syscall -> -38 (-ENOSYS)
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(unsup)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: -38})
-		s.EmitM(MInst{Op: MOpLabel, Imm: i64(winRet)})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
-		s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
-		s.EmitM(MInst{Op: MOpRet})
+		emitWinSyscallAdapter(s, rt)
+	}
+	if win64 && rt.NeedWinArgs {
+		emitWinProcArgs(s, rt)
 	}
 }

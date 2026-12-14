@@ -46,6 +46,7 @@ func StreamBegin(m const *ir.Module, s *State, ss *StreamState, win64 bool) {
 	ss.RT.LblRelease = s.NewLabel()
 	ss.RT.LblIsUnique = s.NewLabel()
 	ss.RT.LblWinSyscall = s.NewLabel()
+	ss.RT.LblWinArgs = s.NewLabel()
 	ss.RT.LblContStart = s.NewLabel()
 	ss.RT.LblContYield = s.NewLabel()
 	ss.RT.LblContResume = s.NewLabel()
@@ -115,6 +116,11 @@ func StreamFinish(m const *ir.Module, s *State, ss *StreamState) bool {
 		s.BssLen = (s.BssLen + 15) & ^u32(15)
 		ss.RT.RegionBss = s.BssLen
 		s.BssLen += u32(32 + RegionInitBytes)
+	}
+	if ss.RT.NeedWinArgs {
+		s.BssLen = (s.BssLen + 15) & ^u32(15)
+		ss.RT.WinArgsBss = s.BssLen
+		s.BssLen += WinArgsBytes
 	}
 	if ss.RT.NeedAlloc || ss.RT.NeedCont || ss.RT.NeedContExt || ss.RT.NeedMap {
 		s.BssLen = (s.BssLen + 7) & ^u32(7)

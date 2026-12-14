@@ -1,0 +1,713 @@
+package x64 pure
+
+// Win64 runtime: the Linux-convention syscall adapter and the process
+// argument builder. fMIR runtimes trap with Linux x86-64 syscall numbers;
+// on windows-amd64 every OpSyscall calls `_fc_rt_win_syscall`, which maps
+// each supported number onto kernel32 and returns a Linux-style result
+// (value >= 0, or -errno).
+
+// Layout of the process-argument block at `rt.WinArgsBss`.
+const (
+	WinArgsMaxArgv u32 = 256
+	WinArgsMaxEnv  u32 = 1024
+	winArgsArgvOff u32 = 8
+	winArgsEnvOff  u32 = winArgsArgvOff + (WinArgsMaxArgv+1)*8
+	winArgsStrOff  u32 = winArgsEnvOff + (WinArgsMaxEnv+1)*8
+	WinArgsBytes   u32 = winArgsStrOff + 33024
+)
+
+func wMovRI(s *State, r u8, imm i64) {
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: r, Imm: imm})
+}
+
+func wMovRR(s *State, d u8, r u8) {
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: d, SrcR: r})
+}
+
+// wLd: d = [b+disp] (64-bit).
+func wLd(s *State, d u8, b u8, disp i32) {
+	s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: d, SrcR: b, Disp: disp})
+}
+
+// wSt: [b+disp] = r (64-bit).
+func wSt(s *State, b u8, disp i32, r u8) {
+	s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: b, SrcR: r, Disp: disp})
+}
+
+// wLdW: d = zero-extended w-byte load from [b+disp].
+func wLdW(s *State, w u8, d u8, b u8, disp i32) {
+	s.EmitM(MInst{Op: MOpLoadW, Aux: w, Pad: 0, DstR: d, SrcR: b, Disp: disp})
+}
+
+// wStW: w-byte store of r to [b+disp].
+func wStW(s *State, w u8, b u8, disp i32, r u8) {
+	s.EmitM(MInst{Op: MOpStoreW, Aux: w, DstR: b, SrcR: r, Disp: disp})
+}
+
+func wLea(s *State, d u8, b u8, disp i32) {
+	s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKMem, DstR: d, SrcR: b, Disp: disp})
+}
+
+func wAluRI(s *State, op u8, r u8, imm i64) {
+	s.EmitM(MInst{Op: op, DstK: MKReg, SrcK: MKImm, DstR: r, Imm: imm})
+}
+
+func wAluRR(s *State, op u8, d u8, r u8) {
+	s.EmitM(MInst{Op: op, DstK: MKReg, SrcK: MKReg, DstR: d, SrcR: r})
+}
+
+func wCallImp(s *State, k i64) {
+	s.EmitM(MInst{Op: MOpCallImp, Imm: k})
+}
+
+func wJcc(s *State, cc u8, l u32) {
+	s.EmitM(MInst{Op: MOpJcc, Aux: cc, Imm: i64(l)})
+}
+
+func wJmp(s *State, l u32) {
+	s.EmitM(MInst{Op: MOpJmp, Imm: i64(l)})
+}
+
+func wLbl(s *State, l u32) {
+	s.EmitM(MInst{Op: MOpLabel, Imm: i64(l)})
+}
+
+// wCaseRI: if r == imm goto l.
+func wCaseRI(s *State, r u8, imm i64, l u32) {
+	wAluRI(s, MOpCmp, r, imm)
+	wJcc(s, CCE, l)
+}
+
+// wZext32: r = r & 0xffffffff (DWORD / BOOL results leave the upper half undefined).
+func wZext32(s *State, r u8) {
+	wAluRI(s, MOpShl, r, 32)
+	wAluRI(s, MOpShr, r, 32)
+}
+
+// wFdToHandle: RCX = Win32 HANDLE for the Linux fd in fdReg.
+// fd 0/1/2 map to GetStdHandle(-10/-11/-12); any other fd is a HANDLE that
+// an earlier open returned.
+func wFdToHandle(s *State, fdReg u8) {
+	done := s.NewLabel()
+	wMovRR(s, RCX, fdReg)
+	wAluRI(s, MOpCmp, fdReg, 2)
+	wJcc(s, CCA, done)
+	wMovRI(s, RCX, -10)
+	wAluRR(s, MOpSub, RCX, fdReg)
+	wCallImp(s, PEImpGetStdHandle)
+	wMovRR(s, RCX, RAX)
+	wLbl(s, done)
+}
+
+// Win64 adapter frame (after `and rsp, -16; sub rsp, 160`):
+//   [rsp+0..31]  shadow space    [rsp+32/40/48] stack args 5..7
+//   [rsp+64..79] scalar scratch  [rsp+80..159]  struct scratch
+// Callee-saved RBX/R12/RDI/RSI keep a2, a3, a0 and a1 across kernel32 calls.
+const winFrame i64 = 160
+
+func emitWinSyscallAdapter(s *State, rt const *RuntimeLabels) {
+	lRead := s.NewLabel()
+	lWrite := s.NewLabel()
+	lOpenAt := s.NewLabel()
+	lOpen := s.NewLabel()
+	lClose := s.NewLabel()
+	lStat := s.NewLabel()
+	lPread := s.NewLabel()
+	lExit := s.NewLabel()
+	lSleep := s.NewLabel()
+	lMkdir := s.NewLabel()
+	lRmdir := s.NewLabel()
+	lUnlink := s.NewLabel()
+	lRename := s.NewLabel()
+	lGetcwd := s.NewLabel()
+	lChdir := s.NewLabel()
+	lClock := s.NewLabel()
+	lMmap := s.NewLabel()
+	lGetpid := s.NewLabel()
+	lUnsup := s.NewLabel()
+	lRet0 := s.NewLabel()
+	lErr := s.NewLabel()
+	lIO := s.NewLabel()
+	lRet := s.NewLabel()
+	lBoolOk := s.NewLabel()
+
+	wLbl(s, rt.LblWinSyscall)
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+	wMovRR(s, RBP, RSP)
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBX})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R12})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
+	wAluRI(s, MOpAnd, RSP, -16)
+	wAluRI(s, MOpSub, RSP, winFrame)
+	wMovRR(s, RBX, RDX)
+	wMovRR(s, R12, R10)
+
+	wCaseRI(s, RAX, 0, lRead)
+	wCaseRI(s, RAX, 1, lWrite)
+	wCaseRI(s, RAX, 2, lOpen)
+	wCaseRI(s, RAX, 257, lOpenAt)
+	wCaseRI(s, RAX, 3, lClose)
+	wCaseRI(s, RAX, 4, lStat)
+	wCaseRI(s, RAX, 6, lStat)
+	wCaseRI(s, RAX, 17, lPread)
+	wCaseRI(s, RAX, 60, lExit)
+	wCaseRI(s, RAX, 231, lExit)
+	wCaseRI(s, RAX, 35, lSleep)
+	wCaseRI(s, RAX, 83, lMkdir)
+	wCaseRI(s, RAX, 84, lRmdir)
+	wCaseRI(s, RAX, 87, lUnlink)
+	wCaseRI(s, RAX, 82, lRename)
+	wCaseRI(s, RAX, 79, lGetcwd)
+	wCaseRI(s, RAX, 80, lChdir)
+	wCaseRI(s, RAX, 90, lRet0) // chmod: Windows has no exec bit
+	wCaseRI(s, RAX, 228, lClock)
+	wCaseRI(s, RAX, 9, lMmap)
+	wCaseRI(s, RAX, 39, lGetpid)
+	wJmp(s, lUnsup)
+
+	// read(fd, buf, len): ReadFile; a broken pipe (109) is end of file.
+	wLbl(s, lRead)
+	wFdToHandle(s, RDI)
+	wMovRR(s, RDX, RSI)
+	wMovRR(s, R8, RBX)
+	wMovRI(s, RAX, 0)
+	wSt(s, RSP, 32, RAX)
+	wSt(s, RSP, 64, RAX)
+	wLea(s, R9, RSP, 64)
+	wCallImp(s, PEImpReadFile)
+	readFail := s.NewLabel()
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, readFail)
+	wLdW(s, 4, RAX, RSP, 64)
+	wJmp(s, lRet)
+	wLbl(s, readFail)
+	wCallImp(s, PEImpGetLastError)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 109, lRet0)
+	wCaseRI(s, RAX, 38, lRet0)
+	wJmp(s, lIO)
+
+	// write(fd, buf, len): WriteFile.
+	wLbl(s, lWrite)
+	wFdToHandle(s, RDI)
+	wMovRR(s, RDX, RSI)
+	wMovRR(s, R8, RBX)
+	wMovRI(s, RAX, 0)
+	wSt(s, RSP, 32, RAX)
+	wSt(s, RSP, 64, RAX)
+	wLea(s, R9, RSP, 64)
+	wCallImp(s, PEImpWriteFile)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, lIO)
+	wLdW(s, 4, RAX, RSP, 64)
+	wJmp(s, lRet)
+
+	// pread64(fd, buf, len, off): ReadFile with an OVERLAPPED offset.
+	wLbl(s, lPread)
+	wFdToHandle(s, RDI)
+	wMovRI(s, RAX, 0)
+	wSt(s, RSP, 80, RAX)
+	wSt(s, RSP, 88, RAX)
+	wSt(s, RSP, 96, R12) // Offset (low) + OffsetHigh
+	wSt(s, RSP, 104, RAX)
+	wSt(s, RSP, 64, RAX)
+	wLea(s, RAX, RSP, 80)
+	wSt(s, RSP, 32, RAX)
+	wMovRR(s, RDX, RSI)
+	wMovRR(s, R8, RBX)
+	wLea(s, R9, RSP, 64)
+	wCallImp(s, PEImpReadFile)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, readFail)
+	wLdW(s, 4, RAX, RSP, 64)
+	wJmp(s, lRet)
+
+	// openat(dirfd, path, flags, mode): the dirfd is always AT_FDCWD here.
+	wLbl(s, lOpenAt)
+	wMovRR(s, RDI, RSI)
+	wMovRR(s, RSI, RBX)
+	// open(path, flags, mode): CreateFileA.
+	wLbl(s, lOpen)
+	accW := s.NewLabel()
+	accRW := s.NewLabel()
+	accDone := s.NewLabel()
+	noAppend := s.NewLabel()
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 3)
+	wCaseRI(s, RAX, 1, accW)
+	wCaseRI(s, RAX, 2, accRW)
+	wMovRI(s, R11, 0x80000000) // GENERIC_READ
+	wJmp(s, accDone)
+	wLbl(s, accW)
+	wMovRI(s, R11, 0x40000000) // GENERIC_WRITE
+	wJmp(s, accDone)
+	wLbl(s, accRW)
+	wMovRI(s, R11, 0xC0000000) // GENERIC_READ | GENERIC_WRITE
+	wLbl(s, accDone)
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 0x400) // O_APPEND
+	wCaseRI(s, RAX, 0, noAppend)
+	wMovRI(s, R11, 0x00100004) // SYNCHRONIZE | FILE_APPEND_DATA
+	wLbl(s, noAppend)
+	// Creation disposition from O_CREAT (0x40), O_EXCL (0x80), O_TRUNC (0x200).
+	dCreat := s.NewLabel()
+	dTrunc := s.NewLabel()
+	dCreatTrunc := s.NewLabel()
+	dCreatExcl := s.NewLabel()
+	dDone := s.NewLabel()
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 0x40)
+	wAluRI(s, MOpCmp, RAX, 0)
+	wJcc(s, CCNE, dCreat)
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 0x200)
+	wAluRI(s, MOpCmp, RAX, 0)
+	wJcc(s, CCNE, dTrunc)
+	wMovRI(s, RAX, 3) // OPEN_EXISTING
+	wJmp(s, dDone)
+	wLbl(s, dTrunc)
+	wMovRI(s, RAX, 5) // TRUNCATE_EXISTING
+	wJmp(s, dDone)
+	wLbl(s, dCreat)
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 0x80)
+	wAluRI(s, MOpCmp, RAX, 0)
+	wJcc(s, CCNE, dCreatExcl)
+	wMovRR(s, RAX, RSI)
+	wAluRI(s, MOpAnd, RAX, 0x200)
+	wAluRI(s, MOpCmp, RAX, 0)
+	wJcc(s, CCNE, dCreatTrunc)
+	wMovRI(s, RAX, 4) // OPEN_ALWAYS
+	wJmp(s, dDone)
+	wLbl(s, dCreatTrunc)
+	wMovRI(s, RAX, 2) // CREATE_ALWAYS
+	wJmp(s, dDone)
+	wLbl(s, dCreatExcl)
+	wMovRI(s, RAX, 1) // CREATE_NEW
+	wLbl(s, dDone)
+	wSt(s, RSP, 32, RAX)
+	wMovRI(s, RAX, 0x02000080) // FILE_FLAG_BACKUP_SEMANTICS (directories) | FILE_ATTRIBUTE_NORMAL
+	wSt(s, RSP, 40, RAX)
+	wMovRI(s, RAX, 0)
+	wSt(s, RSP, 48, RAX)
+	wMovRR(s, RCX, RDI)
+	wMovRR(s, RDX, R11)
+	wMovRI(s, R8, 7) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+	wMovRI(s, R9, 0)
+	wCallImp(s, PEImpCreateFileA)
+	wCaseRI(s, RAX, -1, lErr)
+	wJmp(s, lRet)
+
+	// close(fd): CloseHandle; the standard handles stay open.
+	wLbl(s, lClose)
+	wAluRI(s, MOpCmp, RDI, 2)
+	wJcc(s, CCBE, lRet0)
+	wMovRR(s, RCX, RDI)
+	wCallImp(s, PEImpCloseHandle)
+	wJmp(s, lRet0)
+
+	// stat/lstat(path, buf): GetFileAttributesExA fills st_mode, st_size and st_mtim.
+	wLbl(s, lStat)
+	wMovRR(s, RCX, RDI)
+	wMovRI(s, RDX, 0) // GetFileExInfoStandard
+	wLea(s, R8, RSP, 80)
+	wCallImp(s, PEImpGetFileAttributesExA)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, lErr)
+	wMovRR(s, RDI, RSI)
+	wMovRI(s, RAX, 0)
+	wMovRI(s, RCX, 144)
+	s.EmitM(MInst{Op: MOpRepStosb})
+	isFile := s.NewLabel()
+	modeDone := s.NewLabel()
+	wLdW(s, 4, RAX, RSP, 80)
+	wAluRI(s, MOpAnd, RAX, 0x10) // FILE_ATTRIBUTE_DIRECTORY
+	wCaseRI(s, RAX, 0, isFile)
+	wMovRI(s, RAX, 0x41ed) // S_IFDIR | 0755
+	wJmp(s, modeDone)
+	wLbl(s, isFile)
+	wMovRI(s, RAX, 0x81a4) // S_IFREG | 0644
+	wLbl(s, modeDone)
+	wStW(s, 4, RSI, 24, RAX)
+	wLdW(s, 4, RAX, RSP, 108) // nFileSizeHigh
+	wAluRI(s, MOpShl, RAX, 32)
+	wLdW(s, 4, RCX, RSP, 112) // nFileSizeLow
+	wAluRR(s, MOpOr, RAX, RCX)
+	wSt(s, RSI, 48, RAX)
+	wLdW(s, 4, RAX, RSP, 104) // ftLastWriteTime (high)
+	wAluRI(s, MOpShl, RAX, 32)
+	wLdW(s, 4, RCX, RSP, 100) // ftLastWriteTime (low)
+	wAluRR(s, MOpOr, RAX, RCX)
+	wMovRI(s, RCX, 116444736000000000) // 1601 -> 1970 in 100 ns units
+	wAluRR(s, MOpSub, RAX, RCX)
+	wMovRI(s, RDX, 0)
+	wMovRI(s, RCX, 10000000)
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	wSt(s, RSI, 88, RAX)
+	wAluRI(s, MOpImul, RDX, 100)
+	wSt(s, RSI, 96, RDX)
+	wJmp(s, lRet0)
+
+	// exit/exit_group(code): ExitProcess.
+	wLbl(s, lExit)
+	wMovRR(s, RCX, RDI)
+	wCallImp(s, PEImpExitProcess)
+	s.EmitM(MInst{Op: MOpUd2})
+
+	// nanosleep(&timespec{sec, nsec}): Sleep(ms).
+	wLbl(s, lSleep)
+	wLd(s, RAX, RDI, 0)
+	wAluRI(s, MOpImul, RAX, 1000)
+	wMovRR(s, R8, RAX)
+	wLd(s, RAX, RDI, 8)
+	wMovRI(s, RDX, 0)
+	wMovRI(s, RCX, 1000000)
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	wAluRR(s, MOpAdd, RAX, R8)
+	wMovRR(s, RCX, RAX)
+	wCallImp(s, PEImpSleep)
+	wJmp(s, lRet0)
+
+	// mkdir(path, mode) / rmdir(path) / unlink(path) / chdir(path).
+	wLbl(s, lMkdir)
+	wMovRR(s, RCX, RDI)
+	wMovRI(s, RDX, 0)
+	wCallImp(s, PEImpCreateDirectoryA)
+	wJmp(s, lBoolOk)
+	wLbl(s, lRmdir)
+	wMovRR(s, RCX, RDI)
+	wCallImp(s, PEImpRemoveDirectoryA)
+	wJmp(s, lBoolOk)
+	wLbl(s, lUnlink)
+	wMovRR(s, RCX, RDI)
+	wCallImp(s, PEImpDeleteFileA)
+	wJmp(s, lBoolOk)
+	wLbl(s, lChdir)
+	wMovRR(s, RCX, RDI)
+	wCallImp(s, PEImpSetCurrentDirectoryA)
+	wJmp(s, lBoolOk)
+
+	// rename(old, new): MoveFileExA(MOVEFILE_REPLACE_EXISTING).
+	wLbl(s, lRename)
+	wMovRR(s, RCX, RDI)
+	wMovRR(s, RDX, RSI)
+	wMovRI(s, R8, 1)
+	wCallImp(s, PEImpMoveFileExA)
+	wJmp(s, lBoolOk)
+
+	// getcwd(buf, size): GetCurrentDirectoryA, '\' -> '/', returns length + NUL.
+	wLbl(s, lGetcwd)
+	cwdLoop := s.NewLabel()
+	cwdNext := s.NewLabel()
+	cwdDone := s.NewLabel()
+	wMovRR(s, RCX, RSI)
+	wMovRR(s, RDX, RDI)
+	wCallImp(s, PEImpGetCurrentDirectoryA)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, lErr)
+	wAluRR(s, MOpCmp, RAX, RSI)
+	rangeErr := s.NewLabel()
+	wJcc(s, CCAE, rangeErr)
+	wMovRR(s, R8, RDI)
+	wMovRR(s, R9, RDI)
+	wAluRR(s, MOpAdd, R9, RAX)
+	wLbl(s, cwdLoop)
+	wAluRR(s, MOpCmp, R8, R9)
+	wJcc(s, CCAE, cwdDone)
+	wLdW(s, 1, R10, R8, 0)
+	wAluRI(s, MOpCmp, R10, 92)
+	wJcc(s, CCNE, cwdNext)
+	wMovRI(s, R10, 47)
+	wStW(s, 1, R8, 0, R10)
+	wLbl(s, cwdNext)
+	wAluRI(s, MOpAdd, R8, 1)
+	wJmp(s, cwdLoop)
+	wLbl(s, cwdDone)
+	wAluRI(s, MOpAdd, RAX, 1)
+	wJmp(s, lRet)
+	wLbl(s, rangeErr)
+	wMovRI(s, RAX, -34) // -ERANGE
+	wJmp(s, lRet)
+
+	// clock_gettime(id, &ts): REALTIME from the precise system time,
+	// every other clock from the performance counter.
+	wLbl(s, lClock)
+	mono := s.NewLabel()
+	wAluRI(s, MOpCmp, RDI, 0)
+	wJcc(s, CCNE, mono)
+	wLea(s, RCX, RSP, 64)
+	wCallImp(s, PEImpGetSystemTimePreciseAsFileTime)
+	wLd(s, RAX, RSP, 64)
+	wMovRI(s, RCX, 116444736000000000)
+	wAluRR(s, MOpSub, RAX, RCX)
+	wMovRI(s, RDX, 0)
+	wMovRI(s, RCX, 10000000)
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	wSt(s, RSI, 0, RAX)
+	wAluRI(s, MOpImul, RDX, 100)
+	wSt(s, RSI, 8, RDX)
+	wJmp(s, lRet0)
+	wLbl(s, mono)
+	wLea(s, RCX, RSP, 64)
+	wCallImp(s, PEImpQueryPerformanceCounter)
+	wLea(s, RCX, RSP, 72)
+	wCallImp(s, PEImpQueryPerformanceFrequency)
+	wLd(s, RAX, RSP, 64)
+	wMovRI(s, RDX, 0)
+	wLd(s, RCX, RSP, 72)
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	wSt(s, RSI, 0, RAX)
+	wMovRR(s, RAX, RDX)
+	wAluRI(s, MOpImul, RAX, 1000000000)
+	wMovRI(s, RDX, 0)
+	s.EmitM(MInst{Op: MOpDiv, SrcK: MKReg, SrcR: RCX})
+	wSt(s, RSI, 8, RAX)
+	wJmp(s, lRet0)
+
+	// mmap(addr, len, ...): VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).
+	wLbl(s, lMmap)
+	nomem := s.NewLabel()
+	wMovRI(s, RCX, 0)
+	wMovRR(s, RDX, RSI)
+	wMovRI(s, R8, 0x3000)
+	wMovRI(s, R9, 4)
+	wCallImp(s, PEImpVirtualAlloc)
+	wCaseRI(s, RAX, 0, nomem)
+	wJmp(s, lRet)
+	wLbl(s, nomem)
+	wMovRI(s, RAX, -12) // -ENOMEM
+	wJmp(s, lRet)
+
+	// getpid(): GetCurrentProcessId.
+	wLbl(s, lGetpid)
+	wCallImp(s, PEImpGetCurrentProcessId)
+	wZext32(s, RAX)
+	wJmp(s, lRet)
+
+	// BOOL result: TRUE -> 0, FALSE -> mapped GetLastError.
+	wLbl(s, lBoolOk)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 0, lErr)
+	wJmp(s, lRet0)
+
+	// Map GetLastError to -errno.
+	wLbl(s, lErr)
+	eNoent := s.NewLabel()
+	eAcces := s.NewLabel()
+	eExist := s.NewLabel()
+	eNotEmpty := s.NewLabel()
+	wCallImp(s, PEImpGetLastError)
+	wZext32(s, RAX)
+	wCaseRI(s, RAX, 2, eNoent)   // ERROR_FILE_NOT_FOUND
+	wCaseRI(s, RAX, 3, eNoent)   // ERROR_PATH_NOT_FOUND
+	wCaseRI(s, RAX, 5, eAcces)   // ERROR_ACCESS_DENIED
+	wCaseRI(s, RAX, 80, eExist)  // ERROR_FILE_EXISTS
+	wCaseRI(s, RAX, 183, eExist) // ERROR_ALREADY_EXISTS
+	wCaseRI(s, RAX, 145, eNotEmpty)
+	wJmp(s, lIO)
+	wLbl(s, eNoent)
+	wMovRI(s, RAX, -2)
+	wJmp(s, lRet)
+	wLbl(s, eAcces)
+	wMovRI(s, RAX, -13)
+	wJmp(s, lRet)
+	wLbl(s, eExist)
+	wMovRI(s, RAX, -17)
+	wJmp(s, lRet)
+	wLbl(s, eNotEmpty)
+	wMovRI(s, RAX, -39)
+	wJmp(s, lRet)
+
+	wLbl(s, lIO)
+	wMovRI(s, RAX, -5) // -EIO
+	wJmp(s, lRet)
+	wLbl(s, lUnsup)
+	wMovRI(s, RAX, -38) // -ENOSYS
+	wJmp(s, lRet)
+	wLbl(s, lRet0)
+	wMovRI(s, RAX, 0)
+	wLbl(s, lRet)
+	wLd(s, RSI, RBP, -32)
+	wLd(s, RDI, RBP, -24)
+	wLd(s, R12, RBP, -16)
+	wLd(s, RBX, RBP, -8)
+	wMovRR(s, RSP, RBP)
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+	s.EmitM(MInst{Op: MOpRet})
+}
+
+// emitWinProcArgs emits `_fc_rt_win_args`: on first call it splits
+// GetCommandLineA into a NUL-terminated argv and indexes the
+// GetEnvironmentStringsA block as envp, then stores {argc, argv, envp} at
+// BssProcArgs. Returns RAX = &BssProcArgs.
+// Quoting follows the Microsoft C runtime rules: `"` toggles quoting, and a run
+// of backslashes is special only before a quote.
+func emitWinProcArgs(s *State, rt const *RuntimeLabels) {
+	done := s.NewLabel()
+	skipWs := s.NewLabel()
+	argStart := s.NewLabel()
+	noStore := s.NewLabel()
+	chLoop := s.NewLabel()
+	chPlain := s.NewLabel()
+	chQuote := s.NewLabel()
+	chStore := s.NewLabel()
+	chSlash := s.NewLabel()
+	slCount := s.NewLabel()
+	slCounted := s.NewLabel()
+	slEmit := s.NewLabel()
+	slLoop := s.NewLabel()
+	slDone := s.NewLabel()
+	argEnd := s.NewLabel()
+	cmdEnd := s.NewLabel()
+	envLoop := s.NewLabel()
+	envScan := s.NewLabel()
+	envSkip := s.NewLabel()
+	envEnd := s.NewLabel()
+	isWs := s.NewLabel()
+
+	wLbl(s, rt.LblWinArgs)
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+	wMovRR(s, RBP, RSP)
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBX})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: R12})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RDI})
+	s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RSI})
+	wAluRI(s, MOpAnd, RSP, -16)
+	wAluRI(s, MOpSub, RSP, 32)
+	s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RBX, Imm: i64(s.BssProcArgs)})
+	s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: R12, Imm: i64(rt.WinArgsBss)})
+	wLd(s, RAX, R12, 0)
+	wAluRI(s, MOpCmp, RAX, 0)
+	wJcc(s, CCNE, done)
+	wMovRI(s, RAX, 1)
+	wSt(s, R12, 0, RAX)
+
+	// RSI = source, RDI = output bytes, R11 = next argv slot, R9 = argc, R10 = in-quote.
+	wCallImp(s, PEImpGetCommandLineA)
+	wMovRR(s, RSI, RAX)
+	wLea(s, RDI, R12, i32(winArgsStrOff))
+	wLea(s, R11, R12, i32(winArgsArgvOff))
+	wMovRI(s, R9, 0)
+	wLbl(s, skipWs)
+	wLdW(s, 1, RAX, RSI, 0)
+	wCaseRI(s, RAX, 0, cmdEnd)
+	wAluRI(s, MOpCmp, RAX, 32)
+	wJcc(s, CCE, isWs)
+	wAluRI(s, MOpCmp, RAX, 9)
+	wJcc(s, CCNE, argStart)
+	wLbl(s, isWs)
+	wAluRI(s, MOpAdd, RSI, 1)
+	wJmp(s, skipWs)
+	wLbl(s, argStart)
+	wAluRI(s, MOpCmp, R9, i64(WinArgsMaxArgv))
+	wJcc(s, CCAE, noStore)
+	wSt(s, R11, 0, RDI)
+	wAluRI(s, MOpAdd, R11, 8)
+	wAluRI(s, MOpAdd, R9, 1)
+	wLbl(s, noStore)
+	wMovRI(s, R10, 0)
+	wLbl(s, chLoop)
+	wLdW(s, 1, RAX, RSI, 0)
+	wCaseRI(s, RAX, 0, argEnd)
+	wAluRI(s, MOpCmp, R10, 0)
+	wJcc(s, CCNE, chPlain)
+	wCaseRI(s, RAX, 32, argEnd)
+	wCaseRI(s, RAX, 9, argEnd)
+	wLbl(s, chPlain)
+	wCaseRI(s, RAX, 34, chQuote)
+	wCaseRI(s, RAX, 92, chSlash)
+	wLbl(s, chStore)
+	wStW(s, 1, RDI, 0, RAX)
+	wAluRI(s, MOpAdd, RDI, 1)
+	wAluRI(s, MOpAdd, RSI, 1)
+	wJmp(s, chLoop)
+	wLbl(s, chQuote)
+	wAluRI(s, MOpXor, R10, 1)
+	wAluRI(s, MOpAdd, RSI, 1)
+	wJmp(s, chLoop)
+	// A run of k backslashes: before a quote it gives k/2 backslashes, and an
+	// odd k also makes the quote literal. Elsewhere the k backslashes stay.
+	wLbl(s, chSlash)
+	wMovRI(s, R8, 0)
+	wLbl(s, slCount)
+	wLdW(s, 1, RAX, RSI, 0)
+	wAluRI(s, MOpCmp, RAX, 92)
+	wJcc(s, CCNE, slCounted)
+	wAluRI(s, MOpAdd, R8, 1)
+	wAluRI(s, MOpAdd, RSI, 1)
+	wJmp(s, slCount)
+	wLbl(s, slCounted)
+	wMovRR(s, RCX, R8)
+	wAluRI(s, MOpCmp, RAX, 34)
+	wJcc(s, CCNE, slEmit)
+	wAluRI(s, MOpShr, RCX, 1)
+	wLbl(s, slEmit)
+	wMovRI(s, RAX, 92)
+	wLbl(s, slLoop)
+	wAluRI(s, MOpCmp, RCX, 0)
+	wJcc(s, CCE, slDone)
+	wStW(s, 1, RDI, 0, RAX)
+	wAluRI(s, MOpAdd, RDI, 1)
+	wAluRI(s, MOpSub, RCX, 1)
+	wJmp(s, slLoop)
+	wLbl(s, slDone)
+	wLdW(s, 1, RAX, RSI, 0)
+	wAluRI(s, MOpCmp, RAX, 34)
+	wJcc(s, CCNE, chLoop)
+	wAluRI(s, MOpAnd, R8, 1)
+	wAluRI(s, MOpCmp, R8, 0)
+	wJcc(s, CCE, chLoop) // even run: the quote toggles quoting
+	wStW(s, 1, RDI, 0, RAX) // odd run: literal quote
+	wAluRI(s, MOpAdd, RDI, 1)
+	wAluRI(s, MOpAdd, RSI, 1)
+	wJmp(s, chLoop)
+	wLbl(s, argEnd)
+	wMovRI(s, RCX, 0)
+	wStW(s, 1, RDI, 0, RCX)
+	wAluRI(s, MOpAdd, RDI, 1)
+	wJmp(s, skipWs)
+	wLbl(s, cmdEnd)
+	wMovRI(s, RAX, 0)
+	wSt(s, R11, 0, RAX)
+	wSt(s, RBX, 0, R9)
+	wLea(s, RAX, R12, i32(winArgsArgvOff))
+	wSt(s, RBX, 8, RAX)
+
+	// envp: one pointer per "NAME=value\0" entry until the empty entry.
+	wCallImp(s, PEImpGetEnvironmentStringsA)
+	wLea(s, R11, R12, i32(winArgsEnvOff))
+	wMovRI(s, R9, 0)
+	wCaseRI(s, RAX, 0, envEnd)
+	wLbl(s, envLoop)
+	wLdW(s, 1, RCX, RAX, 0)
+	wCaseRI(s, RCX, 0, envEnd)
+	wAluRI(s, MOpCmp, R9, i64(WinArgsMaxEnv))
+	wJcc(s, CCAE, envScan)
+	wSt(s, R11, 0, RAX)
+	wAluRI(s, MOpAdd, R11, 8)
+	wAluRI(s, MOpAdd, R9, 1)
+	wLbl(s, envScan)
+	wLdW(s, 1, RCX, RAX, 0)
+	wCaseRI(s, RCX, 0, envSkip)
+	wAluRI(s, MOpAdd, RAX, 1)
+	wJmp(s, envScan)
+	wLbl(s, envSkip)
+	wAluRI(s, MOpAdd, RAX, 1)
+	wJmp(s, envLoop)
+	wLbl(s, envEnd)
+	wMovRI(s, RAX, 0)
+	wSt(s, R11, 0, RAX)
+	wLea(s, RAX, R12, i32(winArgsEnvOff))
+	wSt(s, RBX, 16, RAX)
+
+	wLbl(s, done)
+	wMovRR(s, RAX, RBX)
+	wLd(s, RSI, RBP, -32)
+	wLd(s, RDI, RBP, -24)
+	wLd(s, R12, RBP, -16)
+	wLd(s, RBX, RBP, -8)
+	wMovRR(s, RSP, RBP)
+	s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+	s.EmitM(MInst{Op: MOpRet})
+}

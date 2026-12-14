@@ -491,6 +491,9 @@ func scanBlockRuntimeNeeds(m const *ir.Module, rt *RuntimeLabels, bi u32, win64 
 		if win64 && op == ir.OpSyscall && ins.Aux == 0 {
 			rt.NeedWinSyscall = true
 		}
+		if win64 && op == ir.OpSyscall && ins.Aux == 1 {
+			rt.NeedWinArgs = true
+		}
 		if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
 			if op == ir.OpContYield && ins.Aux == 2 {
 				// Aux == 2 queries current continuation pointer (R15) directly; no runtime helper needed!
@@ -653,6 +656,12 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 	}
 	if rt.NeedWinSyscall {
 		rt.LblWinSyscall = s.NewLabel()
+	}
+	if rt.NeedWinArgs {
+		s.BssLen = (s.BssLen + 15) & ^u32(15)
+		rt.WinArgsBss = s.BssLen
+		s.BssLen += WinArgsBytes
+		rt.LblWinArgs = s.NewLabel()
 	}
 	if rt.NeedCont {
 		rt.LblContStart = s.NewLabel()
@@ -1492,10 +1501,15 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				} else if op == ir.OpSyscall {
 					if win64 {
 						if ins.Aux == 1 {
+							// {argc, argv, envp} from GetCommandLineA / GetEnvironmentStringsA
+							s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblWinArgs)})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
 							baseOff := lc.slotOf(ins.Dst)
-							s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RCX, Disp: 0})
 							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RCX, Disp: 8})
 							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff + 8})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RCX, Disp: 16})
 							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: baseOff + 16})
 						} else {
 							sysRegs := [6]u8{RDI, RSI, RDX, R10, R8, R9}
