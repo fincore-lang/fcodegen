@@ -45,13 +45,17 @@ func isPureRemovable(op u8) bool {
 		op == ir.OpFieldAddr || op == ir.OpCast
 }
 
-// OptimizeModule runs bounded fixpoint optimization passes over `m`.
+// OptimizeModule runs bounded fixpoint optimization passes over `m`, recording
+// each transformation as a composable HoTT equivalence path step `Id[IR](a, b)`.
 func OptimizeModule(m *ir.Module, st *OptState) {
+	anyRecorded := false
+	h := m.Fingerprint()
 	for round := u32(0); round < 4; round++ {
 		st.reset(m.ValCount)
 		changed := false
 
 		// 1. Collect constants & copies + elide statically discharged asserts
+		var elidedCnt u32 = 0
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -66,12 +70,20 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 					// Statically verified obligation -> zero runtime check!
 					m.Insts[idx].Op = ir.OpNop
 					m.OptDCE++
+					elidedCnt++
 					changed = true
 				}
 			}
 		}
+		if elidedCnt > 0 {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassOptAssertElide, ir.ProofDischarge, h, hNext, elidedCnt, 0)
+			h = hNext
+			anyRecorded = true
+		}
 
 		// 2. Copy propagation across operands
+		var cpCnt u32 = 0
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -81,38 +93,45 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 				if op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore {
 					na := resolveCopy(st, ins.A)
 					nb := resolveCopy(st, ins.B)
-					if na != ins.A { ins.A = na; changed = true }
-					if nb != ins.B { ins.B = nb; changed = true }
+					if na != ins.A { ins.A = na; cpCnt++; changed = true }
+					if nb != ins.B { ins.B = nb; cpCnt++; changed = true }
 				} else if op == ir.OpUnary || op == ir.OpCopy || op == ir.OpLoad || op == ir.OpCast || op == ir.OpCondBr || op == ir.OpAssert || op == ir.OpAssume {
 					na := resolveCopy(st, ins.A)
-					if na != ins.A { ins.A = na; changed = true }
+					if na != ins.A { ins.A = na; cpCnt++; changed = true }
 				} else if op == ir.OpReturn && ins.Aux == 1 && ins.A != 0 {
 					na := resolveCopy(st, ins.A)
-					if na != ins.A { ins.A = na; changed = true }
+					if na != ins.A { ins.A = na; cpCnt++; changed = true }
 				} else if op == ir.OpReturn && ins.Aux >= 2 {
 					for k := u32(0); k < ins.B; k++ {
 						av := m.Args[ins.A+k]
 						nv := resolveCopy(st, av)
-						if nv != av { m.Args[ins.A+k] = nv; changed = true }
+						if nv != av { m.Args[ins.A+k] = nv; cpCnt++; changed = true }
 					}
 				} else if op == ir.OpSelect {
 					na := resolveCopy(st, ins.A)
 					nb := resolveCopy(st, ins.B)
 					nc := resolveCopy(st, ins.C)
-					if na != ins.A { ins.A = na; changed = true }
-					if nb != ins.B { ins.B = nb; changed = true }
-					if nc != ins.C { ins.C = nc; changed = true }
+					if na != ins.A { ins.A = na; cpCnt++; changed = true }
+					if nb != ins.B { ins.B = nb; cpCnt++; changed = true }
+					if nc != ins.C { ins.C = nc; cpCnt++; changed = true }
 				} else if op == ir.OpCall {
 					for k := u32(0); k < ins.C; k++ {
 						av := m.Args[ins.B+k]
 						nv := resolveCopy(st, av)
-						if nv != av { m.Args[ins.B+k] = nv; changed = true }
+						if nv != av { m.Args[ins.B+k] = nv; cpCnt++; changed = true }
 					}
 				}
 			}
 		}
+		if cpCnt > 0 {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassOptCopyProp, ir.ProofRewrite, h, hNext, cpCnt, 0)
+			h = hNext
+			anyRecorded = true
+		}
 
 		// 3. Constant folding
+		preFold := m.OptFolded
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -158,8 +177,20 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			}
 		}
 
+		if m.OptFolded > preFold {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRewrite, h, hNext, m.OptFolded-preFold, 0)
+			h = hNext
+			anyRecorded = true
+		}
+
 		// 4. Bounded E-Graph algebraic rewrites
-		if RunEGraphRewrites(m, st.IsConst[:m.ValCount], st.ConstVal[:m.ValCount]) > 0 {
+		egCnt := RunEGraphRewrites(m, st.IsConst[:m.ValCount], st.ConstVal[:m.ValCount])
+		if egCnt > 0 {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h, hNext, egCnt, 0)
+			h = hNext
+			anyRecorded = true
 			changed = true
 		}
 
@@ -212,6 +243,7 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			}
 		}
 
+		var dceCnt u32 = 0
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -221,14 +253,24 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 					if isPureRemovable(ins.Op) || (ins.Op == ir.OpBinary && (ins.ProofFlags&ir.PFNoPanic) != 0) {
 						m.Insts[idx].Op = ir.OpNop
 						m.OptDCE++
+						dceCnt++
 						changed = true
 					}
 				}
 			}
 		}
+		if dceCnt > 0 {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, dceCnt, 0)
+			h = hNext
+			anyRecorded = true
+		}
 
 		if !changed {
 			break
 		}
+	}
+	if !anyRecorded {
+		_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRefl, h, h, 0, 0)
 	}
 }

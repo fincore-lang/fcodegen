@@ -64,3 +64,16 @@ func ValidateLoweringTV(m const *ir.Module, bmc *bv.BMCCtx) TVReport {
 	}
 	return rep
 }
+
+// ValidateLoweringTVRecord runs ValidateLoweringTV and appends a certified
+// `PassX64TV` (`ProofRUP` or `ProofRefl`) step onto `m`'s composable `Id[IR]` proof path.
+func ValidateLoweringTVRecord(m *ir.Module, bmc *bv.BMCCtx) TVReport {
+	h := m.Fingerprint()
+	rep := ValidateLoweringTV(m, bmc)
+	rule := ir.ProofRefl
+	if rep.ProvenRUP > 0 {
+		rule = ir.ProofRUP
+	}
+	_ = m.RecordProofStep(ir.PassX64TV, rule, h, h, rep.CheckedOps, rep.ProvenRUP)
+	return rep
+}

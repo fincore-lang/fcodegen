@@ -70,4 +70,10 @@ func TestTripleOracleOptimizationPreservesSemantics(t *testing.T) {
 	if !rAfter.OK || rAfter.IntVal != rBefore.IntVal {
 		t.Error("EvalVM after opt diverged from ground truth!")
 	}
+
+	// Oracle 3: Independent HoTT composable proof-path check (`p_1 · ... · p_k : Id[IR]`)
+	pchk := ir.VerifyProofPath(&m)
+	if !pchk.Valid || pchk.StepCount < 10 || pchk.StartHash == pchk.EndHash || pchk.BrokenAt != -1 {
+		t.Error("expected continuous valid composable Id[IR] proof path across verify + opt passes")
+	}
 }
