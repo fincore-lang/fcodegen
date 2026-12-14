@@ -661,3 +661,71 @@ func TestX64DynamicCFFIELF64AndWin64PE(t *testing.T) {
 		t.Error("expected non-empty self-contained GAS assembly stream")
 	}
 }
+
+func TestZeroCopyExternalBlobsELFAndPE(t *testing.T) {
+	m.Reset("extblob_test", ir.LayoutX64())
+	empty := [0]u32{}
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+
+	var blobData [4096]byte
+	blobData[0] = 'Z'
+	blobData[1] = 'G'
+	blobData[2] = 'Z'
+	blobData[3] = '2'
+	blobData[4095] = 0x5A
+	bid := m.AddBlob(0, 4096)
+
+	sv := m.NewVal(ir.TyStr)
+	m.Emit(mb, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, Aux: 1, A: bid})
+	ln := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpFatMeta, Dst: ln, TypeID: ir.TyI64, A: sv})
+	m.EmitRet(mb, ln)
+
+	// 1. Linux ELF64 with caller-provided output slice and zero-copy external blob
+	if !x64.CompileModule(&m, &xSt, &lc, false) {
+		t.Error("CompileModule failed for external blob (Linux)")
+	}
+	region r {
+		est := x64.EstimateOutputSize(&xSt, &m)
+		out := r.Bytes(est)
+		n, ok := x64.LinkELF64WithSymbolsBlobs(&xSt, &m, blobData[:], out)
+		if !ok || n < 4096 || out[0] != 0x7F || out[1] != 'E' {
+			t.Error("LinkELF64WithSymbolsBlobs failed")
+		}
+		foundSig := false
+		for i := usize(0); i+4 <= n; i++ {
+			if out[i] == 'Z' && out[i+1] == 'G' && out[i+2] == 'Z' && out[i+3] == '2' {
+				foundSig = true
+				break
+			}
+		}
+		if !foundSig {
+			t.Error("external blob payload missing from ELF64 .rodata")
+		}
+	}
+
+	// 2. Windows PE32+ with caller-provided output slice and zero-copy external blob
+	if !x64.CompileModule(&m, &xSt, &lc, true) {
+		t.Error("CompileModule failed for external blob (Win64)")
+	}
+	region r2 {
+		est := x64.EstimateOutputSize(&xSt, &m)
+		out := r2.Bytes(est)
+		n, ok := x64.LinkPE32PlusBlobs(&xSt, blobData[:], out)
+		if !ok || n < 4096 || out[0] != 'M' || out[1] != 'Z' {
+			t.Error("LinkPE32PlusBlobs failed")
+		}
+		foundSig := false
+		for i := usize(0); i+4 <= n; i++ {
+			if out[i] == 'Z' && out[i+1] == 'G' && out[i+2] == 'Z' && out[i+3] == '2' {
+				foundSig = true
+				break
+			}
+		}
+		if !foundSig {
+			t.Error("external blob payload missing from PE32+ .rdata")
+		}
+	}
+}

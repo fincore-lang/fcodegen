@@ -86,6 +86,16 @@ func putShdr(buf []byte, off usize, name u32, shType u32, flags u64, addr u64, f
 	put8(buf, off+56, entsize)
 }
 
+// EstimateOutputSize returns a safe upper bound on the linked ELF64/PE32+ output
+// size (including all external read-only blobs, symbol tables, and DWARF4 sections).
+func EstimateOutputSize(s const *State, m const *ir.Module) usize {
+	fc := usize(s.FuncCount)
+	if m != nil && usize(m.FuncCount) > fc {
+		fc = usize(m.FuncCount)
+	}
+	return usize(s.CodeLen) + usize(s.TotalRoLen()) + fc*160 + usize(s.LineCount)*48 + 262144
+}
+
 // LinkELF64 emits a complete, executable, NX-stack static Linux x86-64 ELF64 binary
 // into `s.OutBuf[:s.OutLen]`. Zero external assembler or linker required!
 func LinkELF64(s *State) bool {
@@ -94,61 +104,71 @@ func LinkELF64(s *State) bool {
 
 // elfAppendSymtabAndDwarf appends `.shstrtab`, `.strtab`, `.symtab`, optional DWARF v4
 // `.debug_abbrev`/`.debug_info`/`.debug_line`, and section headers at `startPos`.
-func elfAppendSymtabAndDwarf(s *State, m const *ir.Module, startPos usize, textVaddr u64, textFileOff u64) (usize, u64, u16, u16) {
+func elfAppendSymtabAndDwarf(s *State, m const *ir.Module, extOut []byte, useExt bool, startPos usize, textVaddr u64, textFileOff u64) (usize, u64, u16, u16) {
 	if m == nil || m.FuncCount == 0 {
 		return startPos, 0, 0, 0
 	}
+	var out []byte
+	if useExt {
+		out = extOut
+	} else {
+		out = s.OutBuf[:]
+	}
+	outCap := len(out)
 	pos := (startPos + 7) & ^usize(7)
-	for i := startPos; i < pos; i++ { s.OutBuf[i] = 0 }
+	if pos >= outCap {
+		return startPos, 0, 0, 0
+	}
+	for i := startPos; i < pos; i++ { out[i] = 0 }
 
 	// .shstrtab
 	shstrOff := pos
 	shstr := "\x00.text\x00.strtab\x00.symtab\x00.shstrtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00"
-	for i := usize(0); i < len(shstr); i++ { put1(s.OutBuf[:], pos+i, shstr[i]) }
+	for i := usize(0); i < len(shstr); i++ { put1(out, pos+i, shstr[i]) }
 	shstrLen := len(shstr)
 	pos += shstrLen
 
 	// .strtab (symbol names: _start + every fMIR function)
 	strtabOff := pos
-	put1(s.OutBuf[:], pos, 0); pos++
+	put1(out, pos, 0); pos++
 	startNameIdx := u32(pos - strtabOff)
 	stName := "_start\x00"
-	for i := usize(0); i < len(stName); i++ { put1(s.OutBuf[:], pos+i, stName[i]) }
+	for i := usize(0); i < len(stName); i++ { put1(out, pos+i, stName[i]) }
 	pos += len(stName)
 
 	var fnNameIdx [MaxFuncs]u32
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
 		fnNameIdx[fi] = u32(pos - strtabOff)
 		nm := m.Strings.Slice(m.Funcs[fi].NameStr)
-		for k := usize(0); k < len(nm); k++ { put1(s.OutBuf[:], pos+k, nm[k]) }
+		for k := usize(0); k < len(nm); k++ { put1(out, pos+k, nm[k]) }
 		pos += len(nm)
-		put1(s.OutBuf[:], pos, 0); pos++
+		put1(out, pos, 0); pos++
 	}
 	strtabLen := pos - strtabOff
 
 	// .symtab (24 bytes per Elf64_Sym: null + _start + funcs)
 	pos = (pos + 7) & ^usize(7)
 	symtabOff := pos
-	for k := usize(0); k < 24; k++ { put1(s.OutBuf[:], pos+k, 0) }
+	for k := usize(0); k < 24; k++ { put1(out, pos+k, 0) }
 	pos += 24
-	put4(s.OutBuf[:], pos+0, startNameIdx)
-	put1(s.OutBuf[:], pos+4, 0x12)
-	put1(s.OutBuf[:], pos+5, 0)
-	put2(s.OutBuf[:], pos+6, 1)
-	put8(s.OutBuf[:], pos+8, textVaddr+u64(s.EntryOff))
-	put8(s.OutBuf[:], pos+16, 16)
+	put4(out, pos+0, startNameIdx)
+	put1(out, pos+4, 0x12)
+	put1(out, pos+5, 0)
+	put2(out, pos+6, 1)
+	put8(out, pos+8, textVaddr+u64(s.EntryOff))
+	put8(out, pos+16, 16)
 	pos += 24
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
 		var fsz u64 = 0
 		if s.Funcs[fi].EndOff > s.Funcs[fi].StartOff {
 			fsz = u64(s.Funcs[fi].EndOff - s.Funcs[fi].StartOff)
 		}
-		put4(s.OutBuf[:], pos+0, fnNameIdx[fi])
-		put1(s.OutBuf[:], pos+4, 0x12)
-		put1(s.OutBuf[:], pos+5, 0)
-		put2(s.OutBuf[:], pos+6, 1)
-		put8(s.OutBuf[:], pos+8, textVaddr+u64(s.Funcs[fi].StartOff))
-		put8(s.OutBuf[:], pos+16, fsz)
+		put4(out, pos+0, fnNameIdx[fi])
+		put1(out, pos+4, 0x12)
+		put1(out, pos+5, 0)
+		put2(out, pos+6, 1)
+		put8(out, pos+8, textVaddr+u64(s.Funcs[fi].StartOff))
+		put8(out, pos+16, fsz)
 		pos += 24
 	}
 	symtabLen := pos - symtabOff
@@ -160,156 +180,156 @@ func elfAppendSymtabAndDwarf(s *State, m const *ir.Module, startPos usize, textV
 	var infoLen usize = 0
 	var dbgOff usize = 0
 	var dbgLen usize = 0
-	if s.LineCount > 0 && pos+512 < MaxOutBuf {
+	if s.LineCount > 0 && pos+512 < outCap {
 		abbrevOff = pos
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 0x11); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 0x25); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
-		put1(s.OutBuf[:], pos, 0x13); pos++; put1(s.OutBuf[:], pos, 0x05); pos++
-		put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
-		put1(s.OutBuf[:], pos, 0x1B); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
-		put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
-		put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
-		put1(s.OutBuf[:], pos, 0x10); pos++; put1(s.OutBuf[:], pos, 0x17); pos++
-		put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
-		put1(s.OutBuf[:], pos, 2); pos++
-		put1(s.OutBuf[:], pos, 0x2E); pos++
-		put1(s.OutBuf[:], pos, 0); pos++
-		put1(s.OutBuf[:], pos, 0x03); pos++; put1(s.OutBuf[:], pos, 0x08); pos++
-		put1(s.OutBuf[:], pos, 0x11); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
-		put1(s.OutBuf[:], pos, 0x12); pos++; put1(s.OutBuf[:], pos, 0x01); pos++
-		put1(s.OutBuf[:], pos, 0); pos++; put1(s.OutBuf[:], pos, 0); pos++
-		put1(s.OutBuf[:], pos, 0); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 0x11); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 0x25); pos++; put1(out, pos, 0x08); pos++
+		put1(out, pos, 0x13); pos++; put1(out, pos, 0x05); pos++
+		put1(out, pos, 0x03); pos++; put1(out, pos, 0x08); pos++
+		put1(out, pos, 0x1B); pos++; put1(out, pos, 0x08); pos++
+		put1(out, pos, 0x11); pos++; put1(out, pos, 0x01); pos++
+		put1(out, pos, 0x12); pos++; put1(out, pos, 0x01); pos++
+		put1(out, pos, 0x10); pos++; put1(out, pos, 0x17); pos++
+		put1(out, pos, 0); pos++; put1(out, pos, 0); pos++
+		put1(out, pos, 2); pos++
+		put1(out, pos, 0x2E); pos++
+		put1(out, pos, 0); pos++
+		put1(out, pos, 0x03); pos++; put1(out, pos, 0x08); pos++
+		put1(out, pos, 0x11); pos++; put1(out, pos, 0x01); pos++
+		put1(out, pos, 0x12); pos++; put1(out, pos, 0x01); pos++
+		put1(out, pos, 0); pos++; put1(out, pos, 0); pos++
+		put1(out, pos, 0); pos++
 		abbrevLen = pos - abbrevOff
 
 		infoOff = pos
-		put4(s.OutBuf[:], pos, 0); pos += 4
-		put2(s.OutBuf[:], pos, 4); pos += 2
-		put4(s.OutBuf[:], pos, 0); pos += 4
-		put1(s.OutBuf[:], pos, 8); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
-		pos = putStrZ(s.OutBuf[:], pos, "finc")
-		put2(s.OutBuf[:], pos, 0x000C); pos += 2
+		put4(out, pos, 0); pos += 4
+		put2(out, pos, 4); pos += 2
+		put4(out, pos, 0); pos += 4
+		put1(out, pos, 8); pos++
+		put1(out, pos, 1); pos++
+		pos = putStrZ(out, pos, "finc")
+		put2(out, pos, 0x000C); pos += 2
 		if s.DebugFileCount > 0 {
 			fo := usize(s.DebugFiles[0])
 			fl := usize(s.DebugFileLens[0])
-			pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
+			pos = putBytesZ(out, pos, s.DebugStrBuf[fo:fo+fl])
 		} else if mn := m.Strings.Slice(m.NameStr); len(mn) > 0 {
-			pos = putBytesZ(s.OutBuf[:], pos, mn)
+			pos = putBytesZ(out, pos, mn)
 		} else {
-			pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+			pos = putStrZ(out, pos, "module.fmir")
 		}
 		if s.DebugCompLen > 0 {
 			co := usize(s.DebugCompOff)
 			cl := usize(s.DebugCompLen)
-			pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[co:co+cl])
+			pos = putBytesZ(out, pos, s.DebugStrBuf[co:co+cl])
 		} else {
-			pos = putStrZ(s.OutBuf[:], pos, ".")
+			pos = putStrZ(out, pos, ".")
 		}
-		put8(s.OutBuf[:], pos, textVaddr); pos += 8
-		put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
-		put4(s.OutBuf[:], pos, 0); pos += 4
-		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs && pos+512 < MaxOutBuf; fi++ {
+		put8(out, pos, textVaddr); pos += 8
+		put8(out, pos, textVaddr+u64(s.CodeLen)); pos += 8
+		put4(out, pos, 0); pos += 4
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs && pos+512 < outCap; fi++ {
 			if s.Funcs[fi].EndOff <= s.Funcs[fi].StartOff {
 				continue
 			}
-			put1(s.OutBuf[:], pos, 2); pos++
+			put1(out, pos, 2); pos++
 			if s.Funcs[fi].NameLen > 0 {
 				no := usize(s.Funcs[fi].NameOff)
 				nl := usize(s.Funcs[fi].NameLen)
-				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[no:no+nl])
+				pos = putBytesZ(out, pos, s.DebugStrBuf[no:no+nl])
 			} else {
-				pos = putBytesZ(s.OutBuf[:], pos, m.Strings.Slice(m.Funcs[fi].NameStr))
+				pos = putBytesZ(out, pos, m.Strings.Slice(m.Funcs[fi].NameStr))
 			}
-			put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].StartOff)); pos += 8
-			put8(s.OutBuf[:], pos, textVaddr+u64(s.Funcs[fi].EndOff)); pos += 8
+			put8(out, pos, textVaddr+u64(s.Funcs[fi].StartOff)); pos += 8
+			put8(out, pos, textVaddr+u64(s.Funcs[fi].EndOff)); pos += 8
 		}
-		put1(s.OutBuf[:], pos, 0); pos++
+		put1(out, pos, 0); pos++
 		infoLen = pos - infoOff
-		put4(s.OutBuf[:], infoOff, u32(infoLen-4))
+		put4(out, infoOff, u32(infoLen-4))
 
 		dbgOff = pos
-		put4(s.OutBuf[:], pos, 0); pos += 4
-		put2(s.OutBuf[:], pos, 4); pos += 2
+		put4(out, pos, 0); pos += 4
+		put2(out, pos, 4); pos += 2
 		hdrLenPos := pos
-		put4(s.OutBuf[:], pos, 0); pos += 4
+		put4(out, pos, 0); pos += 4
 		hdrStart := pos
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 0xFB); pos++
-		put1(s.OutBuf[:], pos, 14); pos++
-		put1(s.OutBuf[:], pos, 13); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 0xFB); pos++
+		put1(out, pos, 14); pos++
+		put1(out, pos, 13); pos++
 		stdOps := [12]u8{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}
-		for k := usize(0); k < 12; k++ { put1(s.OutBuf[:], pos, stdOps[k]); pos++ }
-		put1(s.OutBuf[:], pos, 0); pos++
+		for k := usize(0); k < 12; k++ { put1(out, pos, stdOps[k]); pos++ }
+		put1(out, pos, 0); pos++
 		if s.DebugFileCount > 0 {
-			for fi := u32(0); fi < s.DebugFileCount && pos+512 < MaxOutBuf; fi++ {
+			for fi := u32(0); fi < s.DebugFileCount && pos+512 < outCap; fi++ {
 				fo := usize(s.DebugFiles[fi])
 				fl := usize(s.DebugFileLens[fi])
-				pos = putBytesZ(s.OutBuf[:], pos, s.DebugStrBuf[fo:fo+fl])
-				put1(s.OutBuf[:], pos, 0); pos++
-				put1(s.OutBuf[:], pos, 0); pos++
-				put1(s.OutBuf[:], pos, 0); pos++
+				pos = putBytesZ(out, pos, s.DebugStrBuf[fo:fo+fl])
+				put1(out, pos, 0); pos++
+				put1(out, pos, 0); pos++
+				put1(out, pos, 0); pos++
 			}
 		} else {
 			mn := m.Strings.Slice(m.NameStr)
 			if len(mn) == 0 {
-				pos = putStrZ(s.OutBuf[:], pos, "module.fmir")
+				pos = putStrZ(out, pos, "module.fmir")
 			} else {
-				pos = putBytesZ(s.OutBuf[:], pos, mn)
+				pos = putBytesZ(out, pos, mn)
 			}
-			put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 0); pos++
+			put1(out, pos, 0); pos++
+			put1(out, pos, 0); pos++
+			put1(out, pos, 0); pos++
 		}
-		put1(s.OutBuf[:], pos, 0); pos++
-		put4(s.OutBuf[:], hdrLenPos, u32(pos-hdrStart))
+		put1(out, pos, 0); pos++
+		put4(out, hdrLenPos, u32(pos-hdrStart))
 
 		var prevFile u32 = 1
 		var prevLine i64 = 1
 		var prevAddr u64 = 0
 		addrSet := false
-		for li := u32(0); li < s.LineCount && pos+48 < MaxOutBuf; li++ {
+		for li := u32(0); li < s.LineCount && pos+48 < outCap; li++ {
 			le := s.Lines[li]
 			addr := textVaddr + u64(le.CodeOff)
 			if addrSet && addr < prevAddr {
-				put1(s.OutBuf[:], pos, 0); pos++
-				put1(s.OutBuf[:], pos, 1); pos++
-				put1(s.OutBuf[:], pos, 1); pos++
+				put1(out, pos, 0); pos++
+				put1(out, pos, 1); pos++
+				put1(out, pos, 1); pos++
 				prevFile = 1
 				prevLine = 1
 				addrSet = false
 			}
 			if le.FileID > 0 && le.FileID != prevFile {
-				put1(s.OutBuf[:], pos, 4); pos++
-				pos = putULEB128(s.OutBuf[:], pos, u64(le.FileID))
+				put1(out, pos, 4); pos++
+				pos = putULEB128(out, pos, u64(le.FileID))
 				prevFile = le.FileID
 			}
-			put1(s.OutBuf[:], pos, 0); pos++
-			put1(s.OutBuf[:], pos, 9); pos++
-			put1(s.OutBuf[:], pos, 2); pos++
-			put8(s.OutBuf[:], pos, addr); pos += 8
+			put1(out, pos, 0); pos++
+			put1(out, pos, 9); pos++
+			put1(out, pos, 2); pos++
+			put8(out, pos, addr); pos += 8
 			prevAddr = addr
 			addrSet = true
 			delta := i64(le.Line) - prevLine
 			if delta != 0 {
-				put1(s.OutBuf[:], pos, 3); pos++
-				pos = putSLEB128(s.OutBuf[:], pos, delta)
+				put1(out, pos, 3); pos++
+				pos = putSLEB128(out, pos, delta)
 				prevLine = i64(le.Line)
 			}
-			put1(s.OutBuf[:], pos, 1); pos++
+			put1(out, pos, 1); pos++
 		}
-		put1(s.OutBuf[:], pos, 0); pos++
-		put1(s.OutBuf[:], pos, 9); pos++
-		put1(s.OutBuf[:], pos, 2); pos++
-		put8(s.OutBuf[:], pos, textVaddr+u64(s.CodeLen)); pos += 8
-		put1(s.OutBuf[:], pos, 0); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
-		put1(s.OutBuf[:], pos, 1); pos++
+		put1(out, pos, 0); pos++
+		put1(out, pos, 9); pos++
+		put1(out, pos, 2); pos++
+		put8(out, pos, textVaddr+u64(s.CodeLen)); pos += 8
+		put1(out, pos, 0); pos++
+		put1(out, pos, 1); pos++
+		put1(out, pos, 1); pos++
 		dbgLen = pos - dbgOff
-		put4(s.OutBuf[:], dbgOff, u32(dbgLen-4))
+		put4(out, dbgOff, u32(dbgLen-4))
 	}
 
 	pos = (pos + 7) & ^usize(7)
@@ -318,16 +338,16 @@ func elfAppendSymtabAndDwarf(s *State, m const *ir.Module, startPos usize, textV
 	if dbgLen > 0 { shNum = 8 }
 	var shStrNdx u16 = 4
 	total := startPos
-	if pos+usize(shNum)*64 <= MaxOutBuf {
-		for k := usize(0); k < 64; k++ { put1(s.OutBuf[:], pos+k, 0) }
-		putShdr(s.OutBuf[:], pos+64, 1, 1, 6, textVaddr, textFileOff, u64(s.CodeLen), 0, 0, 16, 0)
-		putShdr(s.OutBuf[:], pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)
-		putShdr(s.OutBuf[:], pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)
-		putShdr(s.OutBuf[:], pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)
+	if pos+usize(shNum)*64 <= outCap {
+		for k := usize(0); k < 64; k++ { put1(out, pos+k, 0) }
+		putShdr(out, pos+64, 1, 1, 6, textVaddr, textFileOff, u64(s.CodeLen), 0, 0, 16, 0)
+		putShdr(out, pos+128, 7, 3, 0, 0, u64(strtabOff), u64(strtabLen), 0, 0, 1, 0)
+		putShdr(out, pos+192, 15, 2, 0, 0, u64(symtabOff), u64(symtabLen), 2, 1, 8, 24)
+		putShdr(out, pos+256, 23, 3, 0, 0, u64(shstrOff), u64(shstrLen), 0, 0, 1, 0)
 		if dbgLen > 0 {
-			putShdr(s.OutBuf[:], pos+320, 33, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0)
-			putShdr(s.OutBuf[:], pos+384, 47, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)
-			putShdr(s.OutBuf[:], pos+448, 59, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0)
+			putShdr(out, pos+320, 33, 1, 0, 0, u64(abbrevOff), u64(abbrevLen), 0, 0, 1, 0)
+			putShdr(out, pos+384, 47, 1, 0, 0, u64(infoOff), u64(infoLen), 0, 0, 1, 0)
+			putShdr(out, pos+448, 59, 1, 0, 0, u64(dbgOff), u64(dbgLen), 0, 0, 1, 0)
 		}
 		total = pos + usize(shNum)*64
 	}
@@ -355,6 +375,24 @@ func elfAlign64(v u64, a u64) u64 {
 // .rela.dyn (R_X86_64_GLOB_DAT, DF_BIND_NOW), .plt stubs, .dynamic, .got, .bss, plus
 // optional .symtab and DWARF v4 debug sections. Zero gcc/ld required!
 func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
+	var noBlobs [0]byte
+	var noOut [0]byte
+	total, ok := linkELF64DynamicCore(s, m, noBlobs[:], noOut[:], false)
+	if !ok {
+		return false
+	}
+	s.OutLen = total
+	return true
+}
+
+func LinkELF64DynamicBlobs(s *State, m const *ir.Module, blobs const []byte, out []byte) (usize, bool) {
+	return linkELF64DynamicCore(s, m, blobs, out, true)
+}
+
+func linkELF64DynamicCore(s *State, m const *ir.Module, blobs const []byte, extOut []byte, useExt bool) (usize, bool) {
+	if s.CodeOver || s.RoOver {
+		return 0, false
+	}
 	s.AddDynNeeded(const []byte("libc.so.6"))
 	lsmIdx := s.FindOrAddDynSym(const []byte("__libc_start_main"))
 
@@ -366,7 +404,7 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 	for i := u32(0); i < s.DynNeededCount; i++ {
 		o := usize(s.DynNeeded[i])
 		l := usize(s.DynNeededLens[i])
-		if dynStrLen+l+1 > len(dynStr) { return false }
+		if dynStrLen+l+1 > len(dynStr) { return 0, false }
 		needOff[i] = u32(dynStrLen)
 		for k := usize(0); k < l; k++ { dynStr[dynStrLen+k] = s.DynStrBuf[o+k] }
 		dynStrLen += l
@@ -377,7 +415,7 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 	for i := u32(0); i < s.DynSymCount; i++ {
 		o := usize(s.DynSyms[i])
 		l := usize(s.DynSymLens[i])
-		if dynStrLen+l+1 > len(dynStr) { return false }
+		if dynStrLen+l+1 > len(dynStr) { return 0, false }
 		symOff[i] = u32(dynStrLen)
 		for k := usize(0); k < l; k++ { dynStr[dynStrLen+k] = s.DynStrBuf[o+k] }
 		dynStrLen += l
@@ -417,9 +455,10 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 	pltSz := 32 + u64(s.DynSymCount)*8
 	rxEndOff := pltFileOff + pltSz
 
+	roBaseForBlobs := s.RoBaseForExtBlobs()
 	roFileOff := elfAlign64(rxEndOff, pageSz)
 	roVaddr := ELFBaseVaddr + roFileOff
-	roFileSz := u64(s.RoLen)
+	roFileSz := u64(s.TotalRoLen())
 	if roFileSz == 0 { roFileSz = 1 }
 	roEndOff := roFileOff + roFileSz
 
@@ -441,85 +480,91 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 	rwMemSz := bssRelOff + u64(s.BssLen)
 	if rwMemSz == 0 { rwMemSz = 16 }
 
+	var out []byte
+	if useExt {
+		out = extOut
+	} else {
+		out = s.OutBuf[:]
+	}
 	totalFileSz := usize(rwFileOff + rwFileSz)
-	if totalFileSz+4096 > MaxOutBuf {
-		return false
+	if totalFileSz+4096 > len(out) {
+		return 0, false
 	}
 	for i := usize(0); i < totalFileSz; i++ {
-		s.OutBuf[i] = 0
+		out[i] = 0
 	}
 
 	// Copy .text and patch all fixups (including FixRel32Dyn -> PLT stub)
-	for i := usize(0); i < usize(s.CodeLen); i++ {
-		s.OutBuf[usize(textFileOff)+i] = s.Code[i]
-	}
+	_ = copy(out[usize(textFileOff):usize(textFileOff)+usize(s.CodeLen)], s.Code[:usize(s.CodeLen)])
 	for fi := u32(0); fi < s.FixupCount; fi++ {
 		fx := s.Fixups[fi]
 		p := usize(textFileOff) + usize(fx.CodeOff)
 		if fx.Kind == FixAbsRo64 {
-			put8(s.OutBuf[:], p, roVaddr+u64(fx.Target))
+			put8(out, p, roVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
+			put8(out, p, roVaddr+u64(roBaseForBlobs)+u64(s.ExtBlobRoOff[fx.Target]))
 		} else if fx.Kind == FixAbsBss64 {
-			put8(s.OutBuf[:], p, bssVaddr+u64(fx.Target))
+			put8(out, p, bssVaddr+u64(fx.Target))
 		} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
-			put8(s.OutBuf[:], p, textVaddr+u64(s.Funcs[fx.Target].StartOff))
+			put8(out, p, textVaddr+u64(s.Funcs[fx.Target].StartOff))
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
-			put8(s.OutBuf[:], p, textVaddr+u64(s.Labels[fx.Target]))
+			put8(out, p, textVaddr+u64(s.Labels[fx.Target]))
 		} else if fx.Kind == FixAbsCode64 {
-			put8(s.OutBuf[:], p, textVaddr+u64(fx.Target))
+			put8(out, p, textVaddr+u64(fx.Target))
 		} else if fx.Kind == FixRel32Dyn && fx.Target < s.DynSymCount {
 			stubVaddr := pltStubBase + u64(fx.Target)*8
 			nextRip := textVaddr + u64(fx.CodeOff) + 4
-			put4(s.OutBuf[:], p, u32(i32(i64(stubVaddr)-i64(nextRip))))
+			put4(out, p, u32(i32(i64(stubVaddr)-i64(nextRip))))
 		}
 	}
 
 	// Write .interp
-	for i := usize(0); i < len(interpStr); i++ { put1(s.OutBuf[:], usize(interpOff)+i, interpStr[i]) }
-	put1(s.OutBuf[:], usize(interpOff)+len(interpStr), 0)
+	for i := usize(0); i < len(interpStr); i++ { put1(out, usize(interpOff)+i, interpStr[i]) }
+	put1(out, usize(interpOff)+len(interpStr), 0)
 
 	// Write SysV .hash
-	put4(s.OutBuf[:], usize(hashOff)+0, 1)
-	put4(s.OutBuf[:], usize(hashOff)+4, u32(nDynSyms))
+	put4(out, usize(hashOff)+0, 1)
+	put4(out, usize(hashOff)+4, u32(nDynSyms))
 
 	// Write .dynsym
 	for k := u32(0); k < s.DynSymCount; k++ {
 		so := usize(dynsymOff) + usize(k+1)*24
-		put4(s.OutBuf[:], so+0, symOff[k])
-		put1(s.OutBuf[:], so+4, 0x12) // STB_GLOBAL | STT_FUNC
-		put1(s.OutBuf[:], so+5, 0)
-		put2(s.OutBuf[:], so+6, 0) // SHN_UNDEF
-		put8(s.OutBuf[:], so+8, 0)
-		put8(s.OutBuf[:], so+16, 0)
+		put4(out, so+0, symOff[k])
+		put1(out, so+4, 0x12) // STB_GLOBAL | STT_FUNC
+		put1(out, so+5, 0)
+		put2(out, so+6, 0) // SHN_UNDEF
+		put8(out, so+8, 0)
+		put8(out, so+16, 0)
 	}
 
 	// Write .dynstr
-	for i := usize(0); i < dynStrLen; i++ { put1(s.OutBuf[:], usize(dynstrOff)+i, dynStr[i]) }
+	for i := usize(0); i < dynStrLen; i++ { put1(out, usize(dynstrOff)+i, dynStr[i]) }
 
 	// Write .rela.dyn (R_X86_64_GLOB_DAT = 6)
 	for k := u32(0); k < s.DynSymCount; k++ {
 		ro := usize(relaOff) + usize(k)*24
-		put8(s.OutBuf[:], ro+0, gotVaddr+u64(k)*8)
-		put8(s.OutBuf[:], ro+8, (u64(k+1)<<32)|u64(6))
-		put8(s.OutBuf[:], ro+16, 0)
+		put8(out, ro+0, gotVaddr+u64(k)*8)
+		put8(out, ro+8, (u64(k+1)<<32)|u64(6))
+		put8(out, ro+16, 0)
 	}
 
 	// Emit 32-byte _fc_dyn_start at pltFileOff calling __libc_start_main(mainVaddr, argc, argv, 0, 0, rtld_fini, stack_end)
 	mainVaddr := textVaddr + u64(s.DynMainOff)
 	po := usize(pltFileOff)
-	put1(s.OutBuf[:], po+0, 0x31); put1(s.OutBuf[:], po+1, 0xED)                                // xorl %ebp, %ebp
-	put1(s.OutBuf[:], po+2, 0x49); put1(s.OutBuf[:], po+3, 0x89); put1(s.OutBuf[:], po+4, 0xD1) // movq %rdx, %r9
-	put1(s.OutBuf[:], po+5, 0x5E)                                                               // popq %rsi (argc)
-	put1(s.OutBuf[:], po+6, 0x48); put1(s.OutBuf[:], po+7, 0x89); put1(s.OutBuf[:], po+8, 0xE2) // movq %rsp, %rdx (argv)
-	put1(s.OutBuf[:], po+9, 0x48); put1(s.OutBuf[:], po+10, 0x83); put1(s.OutBuf[:], po+11, 0xE4); put1(s.OutBuf[:], po+12, 0xF0) // andq $-16, %rsp
-	put1(s.OutBuf[:], po+13, 0x50)                                                              // pushq %rax
-	put1(s.OutBuf[:], po+14, 0x54)                                                              // pushq %rsp
-	put1(s.OutBuf[:], po+15, 0x45); put1(s.OutBuf[:], po+16, 0x31); put1(s.OutBuf[:], po+17, 0xC0) // xorl %r8d, %r8d
-	put1(s.OutBuf[:], po+18, 0x31); put1(s.OutBuf[:], po+19, 0xC9)                                 // xorl %ecx, %ecx
-	put1(s.OutBuf[:], po+20, 0xBF); put4(s.OutBuf[:], po+21, u32(mainVaddr))                       // movl $mainVaddr, %edi
-	put1(s.OutBuf[:], po+25, 0xFF); put1(s.OutBuf[:], po+26, 0x15)                                 // call *got[lsmIdx](%rip)
+	put1(out, po+0, 0x31); put1(out, po+1, 0xED)                                // xorl %ebp, %ebp
+	put1(out, po+2, 0x49); put1(out, po+3, 0x89); put1(out, po+4, 0xD1) // movq %rdx, %r9
+	put1(out, po+5, 0x5E)                                                               // popq %rsi (argc)
+	put1(out, po+6, 0x48); put1(out, po+7, 0x89); put1(out, po+8, 0xE2) // movq %rsp, %rdx (argv)
+	put1(out, po+9, 0x48); put1(out, po+10, 0x83); put1(out, po+11, 0xE4); put1(out, po+12, 0xF0) // andq $-16, %rsp
+	put1(out, po+13, 0x50)                                                              // pushq %rax
+	put1(out, po+14, 0x54)                                                              // pushq %rsp
+	put1(out, po+15, 0x45); put1(out, po+16, 0x31); put1(out, po+17, 0xC0) // xorl %r8d, %r8d
+	put1(out, po+18, 0x31); put1(out, po+19, 0xC9)                                 // xorl %ecx, %ecx
+	put1(out, po+20, 0xBF); put4(out, po+21, u32(mainVaddr))                       // movl $mainVaddr, %edi
+	put1(out, po+25, 0xFF); put1(out, po+26, 0x15)                                 // call *got[lsmIdx](%rip)
 	lsmDisp := i64(gotVaddr+u64(lsmIdx)*8) - i64(pltVaddr+31)
-	put4(s.OutBuf[:], po+27, u32(i32(lsmDisp)))
-	put1(s.OutBuf[:], po+31, 0xF4) // hlt
+	put4(out, po+27, u32(i32(lsmDisp)))
+	put1(out, po+31, 0xF4) // hlt
 
 	// Emit 8-byte PLT stubs (`jmp *got[k](%rip); nop; nop`)
 	for k := u32(0); k < s.DynSymCount; k++ {
@@ -527,158 +572,207 @@ func LinkELF64Dynamic(s *State, m const *ir.Module) bool {
 		stubVaddr := pltStubBase + u64(k)*8
 		slotVaddr := gotVaddr + u64(k)*8
 		disp := i64(slotVaddr) - i64(stubVaddr+6)
-		put1(s.OutBuf[:], so+0, 0xFF); put1(s.OutBuf[:], so+1, 0x25)
-		put4(s.OutBuf[:], so+2, u32(i32(disp)))
-		put1(s.OutBuf[:], so+6, 0x90); put1(s.OutBuf[:], so+7, 0x90)
+		put1(out, so+0, 0xFF); put1(out, so+1, 0x25)
+		put4(out, so+2, u32(i32(disp)))
+		put1(out, so+6, 0x90); put1(out, so+7, 0x90)
 	}
 
-	// Copy .rodata
-	for i := usize(0); i < usize(s.RoLen); i++ { put1(s.OutBuf[:], usize(roFileOff)+i, s.RoBuf[i]) }
+	// Copy .rodata + zero-copy external blobs
+	_ = copy(out[usize(roFileOff):usize(roFileOff)+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	if s.ExtRoLen > 0 {
+		extBase := usize(roFileOff) + usize(roBaseForBlobs)
+		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {
+			if !s.ExtBlobHas[bi] { continue }
+			so := usize(s.ExtBlobSrcOff[bi])
+			bl := usize(s.ExtBlobLen[bi])
+			do := extBase + usize(s.ExtBlobRoOff[bi])
+			if so+bl <= len(blobs) && do+bl < len(out) {
+				_ = copy(out[do:do+bl], blobs[so:so+bl])
+				out[do+bl] = 0
+			}
+		}
+	}
 
 	// Write .dynamic entries
 	dp := usize(dynFileOff)
 	for i := u32(0); i < s.DynNeededCount; i++ {
-		put8(s.OutBuf[:], dp, 1); put8(s.OutBuf[:], dp+8, u64(needOff[i])); dp += 16 // DT_NEEDED
+		put8(out, dp, 1); put8(out, dp+8, u64(needOff[i])); dp += 16 // DT_NEEDED
 	}
-	put8(s.OutBuf[:], dp, 4); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+hashOff); dp += 16   // DT_HASH
-	put8(s.OutBuf[:], dp, 5); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+dynstrOff); dp += 16 // DT_STRTAB
-	put8(s.OutBuf[:], dp, 6); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+dynsymOff); dp += 16 // DT_SYMTAB
-	put8(s.OutBuf[:], dp, 7); put8(s.OutBuf[:], dp+8, ELFBaseVaddr+relaOff); dp += 16   // DT_RELA
-	put8(s.OutBuf[:], dp, 8); put8(s.OutBuf[:], dp+8, relaSz); dp += 16                 // DT_RELASZ
-	put8(s.OutBuf[:], dp, 9); put8(s.OutBuf[:], dp+8, 24); dp += 16                     // DT_RELAENT
-	put8(s.OutBuf[:], dp, 10); put8(s.OutBuf[:], dp+8, dynstrSz); dp += 16              // DT_STRSZ
-	put8(s.OutBuf[:], dp, 11); put8(s.OutBuf[:], dp+8, 24); dp += 16                    // DT_SYMENT
-	put8(s.OutBuf[:], dp, 30); put8(s.OutBuf[:], dp+8, 8); dp += 16                     // DT_FLAGS = DF_BIND_NOW
-	put8(s.OutBuf[:], dp, 0); put8(s.OutBuf[:], dp+8, 0)                                // DT_NULL
+	put8(out, dp, 4); put8(out, dp+8, ELFBaseVaddr+hashOff); dp += 16   // DT_HASH
+	put8(out, dp, 5); put8(out, dp+8, ELFBaseVaddr+dynstrOff); dp += 16 // DT_STRTAB
+	put8(out, dp, 6); put8(out, dp+8, ELFBaseVaddr+dynsymOff); dp += 16 // DT_SYMTAB
+	put8(out, dp, 7); put8(out, dp+8, ELFBaseVaddr+relaOff); dp += 16   // DT_RELA
+	put8(out, dp, 8); put8(out, dp+8, relaSz); dp += 16                 // DT_RELASZ
+	put8(out, dp, 9); put8(out, dp+8, 24); dp += 16                     // DT_RELAENT
+	put8(out, dp, 10); put8(out, dp+8, dynstrSz); dp += 16              // DT_STRSZ
+	put8(out, dp, 11); put8(out, dp+8, 24); dp += 16                    // DT_SYMENT
+	put8(out, dp, 30); put8(out, dp+8, 8); dp += 16                     // DT_FLAGS = DF_BIND_NOW
+	put8(out, dp, 0); put8(out, dp+8, 0)                                // DT_NULL
 
 	// Append .symtab + optional DWARF v4 debug sections
-	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, totalFileSz, textVaddr, textFileOff)
+	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, extOut, useExt, totalFileSz, textVaddr, textFileOff)
 
 	// ELF64 Header (entry = _fc_dyn_start at pltVaddr)
-	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
-	put1(s.OutBuf[:], 4, 2); put1(s.OutBuf[:], 5, 1); put1(s.OutBuf[:], 6, 1)
-	put2(s.OutBuf[:], 16, 2)        // ET_EXEC
-	put2(s.OutBuf[:], 18, 62)       // EM_X86_64
-	put4(s.OutBuf[:], 20, 1)        // EV_CURRENT
-	put8(s.OutBuf[:], 24, pltVaddr) // e_entry = _fc_dyn_start
-	put8(s.OutBuf[:], 32, phOff)
-	put8(s.OutBuf[:], 40, shOff)
-	put4(s.OutBuf[:], 48, 0)
-	put2(s.OutBuf[:], 52, 64)
-	put2(s.OutBuf[:], 54, 56)
-	put2(s.OutBuf[:], 56, phNum)
-	put2(s.OutBuf[:], 58, 64)
-	put2(s.OutBuf[:], 60, shNum)
-	put2(s.OutBuf[:], 62, shStrNdx)
+	put1(out, 0, 0x7F); put1(out, 1, 'E'); put1(out, 2, 'L'); put1(out, 3, 'F')
+	put1(out, 4, 2); put1(out, 5, 1); put1(out, 6, 1)
+	put2(out, 16, 2)        // ET_EXEC
+	put2(out, 18, 62)       // EM_X86_64
+	put4(out, 20, 1)        // EV_CURRENT
+	put8(out, 24, pltVaddr) // e_entry = _fc_dyn_start
+	put8(out, 32, phOff)
+	put8(out, 40, shOff)
+	put4(out, 48, 0)
+	put2(out, 52, 64)
+	put2(out, 54, 56)
+	put2(out, 56, phNum)
+	put2(out, 58, 64)
+	put2(out, 60, shNum)
+	put2(out, 62, shStrNdx)
 
 	// 7 Program Headers
-	putPhdr(s.OutBuf[:], 64+0*56, 6, 4, phOff, ELFBaseVaddr+phOff, phTotalSz, phTotalSz, 8)
-	putPhdr(s.OutBuf[:], 64+1*56, 3, 4, interpOff, ELFBaseVaddr+interpOff, interpLen, interpLen, 1)
-	putPhdr(s.OutBuf[:], 64+2*56, 1, 5, 0, ELFBaseVaddr, rxEndOff, rxEndOff, pageSz)
-	putPhdr(s.OutBuf[:], 64+3*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, pageSz)
-	putPhdr(s.OutBuf[:], 64+4*56, 1, 6, rwFileOff, rwVaddr, rwFileSz, rwMemSz, pageSz)
-	putPhdr(s.OutBuf[:], 64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
-	putPhdr(s.OutBuf[:], 64+6*56, 0x6474E551, 6, 0, 0, 0, 0, 16)
+	putPhdr(out, 64+0*56, 6, 4, phOff, ELFBaseVaddr+phOff, phTotalSz, phTotalSz, 8)
+	putPhdr(out, 64+1*56, 3, 4, interpOff, ELFBaseVaddr+interpOff, interpLen, interpLen, 1)
+	putPhdr(out, 64+2*56, 1, 5, 0, ELFBaseVaddr, rxEndOff, rxEndOff, pageSz)
+	putPhdr(out, 64+3*56, 1, 4, roFileOff, roVaddr, roFileSz, roFileSz, pageSz)
+	putPhdr(out, 64+4*56, 1, 6, rwFileOff, rwVaddr, rwFileSz, rwMemSz, pageSz)
+	putPhdr(out, 64+5*56, 2, 6, dynFileOff, dynVaddr, dynSz, dynSz, 8)
+	putPhdr(out, 64+6*56, 0x6474E551, 6, 0, 0, 0, 0, 16)
 
 	s.LastTextVaddr = textVaddr
 	s.LastBssVaddr = bssVaddr
 	s.LastPltStubBase = pltStubBase
-	s.OutLen = total
-	return true
+	return total, true
 }
 
 // LinkELF64WithSymbols emits an executable ELF64 binary with `.rodata`, `.bss`,
 // and optional `.symtab`/`.strtab` function symbols (when `m != nil`).
 func LinkELF64WithSymbols(s *State, m const *ir.Module) bool {
-	roFileOff := (usize(ELFCodeOff) + usize(s.CodeLen) + 15) & ^usize(15)
-	roVaddr := ELFBaseVaddr + u64(roFileOff)
-	codeAndRoEnd := roFileOff + usize(s.RoLen)
-	bssVaddr := ((ELFBaseVaddr + u64(codeAndRoEnd) + 0xFFF) & ^u64(0xFFF))
-
-	if codeAndRoEnd+4096 > MaxOutBuf {
+	var noBlobs [0]byte
+	var noOut [0]byte
+	total, ok := linkELF64StaticCore(s, m, noBlobs[:], noOut[:], false)
+	if !ok {
 		return false
 	}
+	s.OutLen = total
+	return true
+}
+
+// LinkELF64WithSymbolsBlobs links into caller-provided `out`, streaming zero-copy
+// external read-only blobs directly from `blobs` without fixed `MaxOutBuf` limits.
+func LinkELF64WithSymbolsBlobs(s *State, m const *ir.Module, blobs const []byte, out []byte) (usize, bool) {
+	return linkELF64StaticCore(s, m, blobs, out, true)
+}
+
+func linkELF64StaticCore(s *State, m const *ir.Module, blobs const []byte, extOut []byte, useExt bool) (usize, bool) {
+	if s.CodeOver || s.RoOver {
+		return 0, false
+	}
+	roBaseForBlobs := s.RoBaseForExtBlobs()
+	roFileOff := (usize(ELFCodeOff) + usize(s.CodeLen) + 15) & ^usize(15)
+	roVaddr := ELFBaseVaddr + u64(roFileOff)
+	codeAndRoEnd := roFileOff + usize(s.TotalRoLen())
+	bssVaddr := ((ELFBaseVaddr + u64(codeAndRoEnd) + 0xFFF) & ^u64(0xFFF))
+
+	var out []byte
+	if useExt {
+		out = extOut
+	} else {
+		out = s.OutBuf[:]
+	}
+	if codeAndRoEnd+4096 > len(out) {
+		return 0, false
+	}
 	for i := usize(0); i < codeAndRoEnd; i++ {
-		s.OutBuf[i] = 0
+		out[i] = 0
 	}
 
-	// Copy .text machine code and patch FixAbsRo64 / FixAbsBss64 relocations
-	for i := usize(0); i < usize(s.CodeLen); i++ {
-		s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i]
-	}
+	// Copy .text machine code and patch FixAbsRo64 / FixAbsExtBlob64 / FixAbsBss64 relocations
+	_ = copy(out[usize(ELFCodeOff):usize(ELFCodeOff)+usize(s.CodeLen)], s.Code[:usize(s.CodeLen)])
 	for fi := u32(0); fi < s.FixupCount; fi++ {
 		fx := s.Fixups[fi]
 		if fx.Kind == FixAbsRo64 {
-			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), roVaddr+u64(fx.Target))
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), roVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), roVaddr+u64(roBaseForBlobs)+u64(s.ExtBlobRoOff[fx.Target]))
 		} else if fx.Kind == FixAbsBss64 {
-			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), bssVaddr+u64(fx.Target))
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), bssVaddr+u64(fx.Target))
 		} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
-			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fx.Target].StartOff))
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Funcs[fx.Target].StartOff))
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
-			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Labels[fx.Target]))
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(s.Labels[fx.Target]))
 		} else if fx.Kind == FixAbsCode64 {
-			put8(s.OutBuf[:], usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(fx.Target))
+			put8(out, usize(ELFCodeOff)+usize(fx.CodeOff), ELFBaseVaddr+ELFCodeOff+u64(fx.Target))
 		}
 	}
-	// Copy .rodata
-	for i := usize(0); i < usize(s.RoLen); i++ {
-		s.OutBuf[roFileOff+i] = s.RoBuf[i]
+	// Copy .rodata + zero-copy external blobs
+	_ = copy(out[roFileOff:roFileOff+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	if s.ExtRoLen > 0 {
+		extBase := roFileOff + usize(roBaseForBlobs)
+		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {
+			if !s.ExtBlobHas[bi] { continue }
+			so := usize(s.ExtBlobSrcOff[bi])
+			bl := usize(s.ExtBlobLen[bi])
+			do := extBase + usize(s.ExtBlobRoOff[bi])
+			if so+bl <= len(blobs) && do+bl < len(out) {
+				_ = copy(out[do:do+bl], blobs[so:so+bl])
+				out[do+bl] = 0
+			}
+		}
 	}
 
-	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, codeAndRoEnd, ELFBaseVaddr+ELFCodeOff, ELFCodeOff)
+	total, shOff, shNum, shStrNdx := elfAppendSymtabAndDwarf(s, m, extOut, useExt, codeAndRoEnd, ELFBaseVaddr+ELFCodeOff, ELFCodeOff)
 
 	// ELF64 Header (64 bytes)
-	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
-	put1(s.OutBuf[:], 4, 2) // ELFCLASS64
-	put1(s.OutBuf[:], 5, 1) // ELFDATA2LSB
-	put1(s.OutBuf[:], 6, 1) // EV_CURRENT
-	put2(s.OutBuf[:], 16, 2)  // ET_EXEC
-	put2(s.OutBuf[:], 18, 62) // EM_X86_64
-	put4(s.OutBuf[:], 20, 1)  // EV_CURRENT
-	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff)) // e_entry
-	put8(s.OutBuf[:], 32, 64)   // e_phoff
-	put8(s.OutBuf[:], 40, shOff) // e_shoff
-	put4(s.OutBuf[:], 48, 0)    // e_flags
+	put1(out, 0, 0x7F); put1(out, 1, 'E'); put1(out, 2, 'L'); put1(out, 3, 'F')
+	put1(out, 4, 2) // ELFCLASS64
+	put1(out, 5, 1) // ELFDATA2LSB
+	put1(out, 6, 1) // EV_CURRENT
+	put2(out, 16, 2)  // ET_EXEC
+	put2(out, 18, 62) // EM_X86_64
+	put4(out, 20, 1)  // EV_CURRENT
+	put8(out, 24, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff)) // e_entry
+	put8(out, 32, 64)   // e_phoff
+	put8(out, 40, shOff) // e_shoff
+	put4(out, 48, 0)    // e_flags
 	var phNum u16 = 2
 	if s.BssLen > 0 { phNum = 3 }
-	put2(s.OutBuf[:], 52, 64)   // e_ehsize
-	put2(s.OutBuf[:], 54, 56)   // e_phentsize
-	put2(s.OutBuf[:], 56, phNum) // e_phnum
-	put2(s.OutBuf[:], 58, 64)   // e_shentsize
-	put2(s.OutBuf[:], 60, shNum)
-	put2(s.OutBuf[:], 62, shStrNdx)
+	put2(out, 52, 64)   // e_ehsize
+	put2(out, 54, 56)   // e_phentsize
+	put2(out, 56, phNum) // e_phnum
+	put2(out, 58, 64)   // e_shentsize
+	put2(out, 60, shNum)
+	put2(out, 62, shStrNdx)
 
 	// Phdr 0: PT_LOAD (PF_R | PF_X = 5) covering .text + .rodata
 	loadSz := u64(codeAndRoEnd) - ELFCodeOff
-	put4(s.OutBuf[:], 64+0, 1)
-	put4(s.OutBuf[:], 64+4, 5)
-	put8(s.OutBuf[:], 64+8, ELFCodeOff)
-	put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff)
-	put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
-	put8(s.OutBuf[:], 64+32, loadSz)
-	put8(s.OutBuf[:], 64+40, loadSz)
-	put8(s.OutBuf[:], 64+48, 0x1000)
+	put4(out, 64+0, 1)
+	put4(out, 64+4, 5)
+	put8(out, 64+8, ELFCodeOff)
+	put8(out, 64+16, ELFBaseVaddr+ELFCodeOff)
+	put8(out, 64+24, ELFBaseVaddr+ELFCodeOff)
+	put8(out, 64+32, loadSz)
+	put8(out, 64+40, loadSz)
+	put8(out, 64+48, 0x1000)
 
 	// Phdr 1: PT_GNU_STACK (NX stack: PF_R | PF_W = 6)
-	put4(s.OutBuf[:], 120+0, 0x6474E551)
-	put4(s.OutBuf[:], 120+4, 6)
-	put8(s.OutBuf[:], 120+48, 16)
+	put4(out, 120+0, 0x6474E551)
+	put4(out, 120+4, 6)
+	put8(out, 120+48, 16)
 
 	// Phdr 2 (optional): PT_LOAD RW for .bss
 	if s.BssLen > 0 {
-		put4(s.OutBuf[:], 176+0, 1)
-		put4(s.OutBuf[:], 176+4, 6) // PF_R | PF_W
-		put8(s.OutBuf[:], 176+8, 0)
-		put8(s.OutBuf[:], 176+16, bssVaddr)
-		put8(s.OutBuf[:], 176+24, bssVaddr)
-		put8(s.OutBuf[:], 176+32, 0)
-		put8(s.OutBuf[:], 176+40, u64(s.BssLen))
-		put8(s.OutBuf[:], 176+48, 0x1000)
+		put4(out, 176+0, 1)
+		put4(out, 176+4, 6) // PF_R | PF_W
+		put8(out, 176+8, 0)
+		put8(out, 176+16, bssVaddr)
+		put8(out, 176+24, bssVaddr)
+		put8(out, 176+32, 0)
+		put8(out, 176+40, u64(s.BssLen))
+		put8(out, 176+48, 0x1000)
 	}
 
 	s.LastTextVaddr = ELFBaseVaddr + ELFCodeOff
 	s.LastBssVaddr = bssVaddr
 	s.LastPltStubBase = 0
-	s.OutLen = total
-	return true
+	return total, true
 }

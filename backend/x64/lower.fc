@@ -882,13 +882,25 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
 				} else if op == ir.OpConstBytes {
-					sb := m.Strings.Slice(ins.A)
-					roOff := s.AddRodata(sb)
-					s.EmitM(MInst{Op: MOpMovRo, DstK: MKReg, DstR: RAX, Imm: i64(roOff)})
-					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
-					if valByteSize(m, ins.Dst) >= 16 {
-						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: i64(len(sb))})
-						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst) + 8})
+					if ins.Aux == 1 && ins.A < m.BlobCount {
+						bid := ins.A
+						blen := m.BlobLen[bid]
+						s.EnsureExtBlob(bid, m.BlobOff[bid], blen)
+						s.EmitM(MInst{Op: MOpMovExtBlob, DstK: MKReg, DstR: RAX, Imm: i64(bid)})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						if valByteSize(m, ins.Dst) >= 16 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: i64(blen)})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst) + 8})
+						}
+					} else {
+						sb := m.Strings.Slice(ins.A)
+						roOff := s.AddRodata(sb)
+						s.EmitM(MInst{Op: MOpMovRo, DstK: MKReg, DstR: RAX, Imm: i64(roOff)})
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+						if valByteSize(m, ins.Dst) >= 16 {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: i64(len(sb))})
+							s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst) + 8})
+						}
 					}
 				} else if op == ir.OpFuncAddr {
 					s.EmitM(MInst{Op: MOpMovFunc, DstK: MKReg, DstR: RAX, Imm: i64(ins.A)})

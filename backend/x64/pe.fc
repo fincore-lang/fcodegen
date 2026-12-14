@@ -91,6 +91,24 @@ func peResolveDynDllAndFunc(raw const []byte, dllOut []byte) (usize, usize) {
 //   3. .bss   (RW, zero-fill):  globals, allocator state, 256 KiB region arena (`s.BssLen`)
 //   4. .idata (RW, file-backed): multi-DLL Import Directory (kernel32.dll + dynamic FFI DLLs), ILT, IAT, Hint/Name
 func LinkPE32Plus(s *State) bool {
+	var noBlobs [0]byte
+	var noOut [0]byte
+	total, ok := linkPE32PlusCore(s, noBlobs[:], noOut[:], false)
+	if !ok {
+		return false
+	}
+	s.OutLen = total
+	return true
+}
+
+func LinkPE32PlusBlobs(s *State, blobs const []byte, out []byte) (usize, bool) {
+	return linkPE32PlusCore(s, blobs, out, true)
+}
+
+func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) (usize, bool) {
+	if s.CodeOver || s.RoOver {
+		return 0, false
+	}
 	// Collect unique DLLs (DLL 0 is always kernel32.dll) and map every DynSym -> (dllIdx, funcName)
 	var dllNames [16][64]byte
 	var dllLens [16]usize
@@ -183,7 +201,8 @@ func LinkPE32Plus(s *State) bool {
 	textVirtSz := peAlign(codeSz+16, PESecAlign)
 	textRawOff := PEHeaderSize
 
-	roVirt := s.RoLen
+	roBaseForBlobs := s.RoBaseForExtBlobs()
+	roVirt := s.TotalRoLen()
 	if roVirt < 16 { roVirt = 16 }
 	rdataRVA := PETextRVA + textVirtSz
 	rdataRawOff := textRawOff + textRawSz
@@ -199,12 +218,18 @@ func LinkPE32Plus(s *State) bool {
 	idataRawOff := rdataRawOff + rdataRawSz
 	sizeOfImage := idataRVA + idataVirtSz
 
+	var out []byte
+	if useExt {
+		out = extOut
+	} else {
+		out = s.OutBuf[:]
+	}
 	totalFile := usize(idataRawOff + idataRawSz)
-	if totalFile > MaxOutBuf {
-		return false
+	if totalFile > len(out) {
+		return 0, false
 	}
 	for i := usize(0); i < totalFile; i++ {
-		s.OutBuf[i] = 0
+		out[i] = 0
 	}
 
 	// Assign IAT slot RVAs per DLL (DLL 0 core imports are always at slots 0..6!)
@@ -232,84 +257,82 @@ func LinkPE32Plus(s *State) bool {
 	}
 
 	// 1. DOS Header ("MZ") + e_lfanew = 0x80
-	put1(s.OutBuf[:], 0, 'M'); put1(s.OutBuf[:], 1, 'Z')
-	put4(s.OutBuf[:], 0x3C, 0x80)
+	put1(out, 0, 'M'); put1(out, 1, 'Z')
+	put4(out, 0x3C, 0x80)
 
 	// 2. PE Signature + COFF File Header at 0x80
 	pe := usize(0x80)
-	put1(s.OutBuf[:], pe+0, 'P'); put1(s.OutBuf[:], pe+1, 'E')
-	put2(s.OutBuf[:], pe+4, 0x8664)  // IMAGE_FILE_MACHINE_AMD64
-	put2(s.OutBuf[:], pe+6, 4)       // NumberOfSections (.text, .rdata, .bss, .idata)
-	put2(s.OutBuf[:], pe+20, 240)    // SizeOfOptionalHeader (PE32+)
-	put2(s.OutBuf[:], pe+22, 0x0023) // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+	put1(out, pe+0, 'P'); put1(out, pe+1, 'E')
+	put2(out, pe+4, 0x8664)  // IMAGE_FILE_MACHINE_AMD64
+	put2(out, pe+6, 4)       // NumberOfSections (.text, .rdata, .bss, .idata)
+	put2(out, pe+20, 240)    // SizeOfOptionalHeader (PE32+)
+	put2(out, pe+22, 0x0023) // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
 	// 3. Optional Header (PE32+, magic 0x020B) at pe+24
 	opt := pe + 24
-	put2(s.OutBuf[:], opt+0, 0x020B)
-	put4(s.OutBuf[:], opt+4, textRawSz)                    // SizeOfCode
-	put4(s.OutBuf[:], opt+8, rdataRawSz+idataRawSz)        // SizeOfInitializedData
-	put4(s.OutBuf[:], opt+12, bssVirtSz)                   // SizeOfUninitializedData
-	put4(s.OutBuf[:], opt+16, PETextRVA+s.EntryOff)        // AddressOfEntryPoint
-	put4(s.OutBuf[:], opt+20, PETextRVA)                   // BaseOfCode
-	put8(s.OutBuf[:], opt+24, PEImageBase)                 // ImageBase (fixed, no ASLR relocs)
-	put4(s.OutBuf[:], opt+32, PESecAlign)                  // SectionAlignment
-	put4(s.OutBuf[:], opt+36, PEFileAlign)                 // FileAlignment
-	put2(s.OutBuf[:], opt+40, 6)                           // MajorOperatingSystemVersion (Win Vista+)
-	put2(s.OutBuf[:], opt+48, 6)                           // MajorSubsystemVersion
-	put4(s.OutBuf[:], opt+56, sizeOfImage)                 // SizeOfImage
-	put4(s.OutBuf[:], opt+60, PEHeaderSize)                // SizeOfHeaders
-	put2(s.OutBuf[:], opt+68, 3)                           // IMAGE_SUBSYSTEM_WINDOWS_CUI
-	put2(s.OutBuf[:], opt+70, 0x8100)                      // NX_COMPAT | TERMINAL_SERVER_AWARE (no DYNAMIC_BASE)
-	put8(s.OutBuf[:], opt+72, 0x800000)                    // SizeOfStackReserve (8 MiB)
-	put8(s.OutBuf[:], opt+80, 0x10000)                     // SizeOfStackCommit (64 KiB)
-	put8(s.OutBuf[:], opt+88, 0x100000)                    // SizeOfHeapReserve (1 MiB)
-	put8(s.OutBuf[:], opt+96, 0x1000)                      // SizeOfHeapCommit (4 KiB)
-	put4(s.OutBuf[:], opt+108, 16)                         // NumberOfRvaAndSizes
+	put2(out, opt+0, 0x020B)
+	put4(out, opt+4, textRawSz)                    // SizeOfCode
+	put4(out, opt+8, rdataRawSz+idataRawSz)        // SizeOfInitializedData
+	put4(out, opt+12, bssVirtSz)                   // SizeOfUninitializedData
+	put4(out, opt+16, PETextRVA+s.EntryOff)        // AddressOfEntryPoint
+	put4(out, opt+20, PETextRVA)                   // BaseOfCode
+	put8(out, opt+24, PEImageBase)                 // ImageBase (fixed, no ASLR relocs)
+	put4(out, opt+32, PESecAlign)                  // SectionAlignment
+	put4(out, opt+36, PEFileAlign)                 // FileAlignment
+	put2(out, opt+40, 6)                           // MajorOperatingSystemVersion (Win Vista+)
+	put2(out, opt+48, 6)                           // MajorSubsystemVersion
+	put4(out, opt+56, sizeOfImage)                 // SizeOfImage
+	put4(out, opt+60, PEHeaderSize)                // SizeOfHeaders
+	put2(out, opt+68, 3)                           // IMAGE_SUBSYSTEM_WINDOWS_CUI
+	put2(out, opt+70, 0x8100)                      // NX_COMPAT | TERMINAL_SERVER_AWARE (no DYNAMIC_BASE)
+	put8(out, opt+72, 0x800000)                    // SizeOfStackReserve (8 MiB)
+	put8(out, opt+80, 0x10000)                     // SizeOfStackCommit (64 KiB)
+	put8(out, opt+88, 0x100000)                    // SizeOfHeapReserve (1 MiB)
+	put8(out, opt+96, 0x1000)                      // SizeOfHeapCommit (4 KiB)
+	put4(out, opt+108, 16)                         // NumberOfRvaAndSizes
 
 	// Data Directory[1]: Import Table -> idataRVA
-	put4(s.OutBuf[:], opt+112+8, idataRVA)
-	put4(s.OutBuf[:], opt+112+12, dirSz)
+	put4(out, opt+112+8, idataRVA)
+	put4(out, opt+112+12, dirSz)
 	// Data Directory[12]: IAT -> idataRVA + iatBase
-	put4(s.OutBuf[:], opt+112+96, idataRVA+iatBase)
-	put4(s.OutBuf[:], opt+112+100, totalThunks*8)
+	put4(out, opt+112+96, idataRVA+iatBase)
+	put4(out, opt+112+100, totalThunks*8)
 
 	// 4. Section Headers at opt + 240 (0x188..0x227)
 	sh := opt + 240
-	putCStr(s.OutBuf[:], sh+0, ".text")
-	put4(s.OutBuf[:], sh+8, codeSz)
-	put4(s.OutBuf[:], sh+12, PETextRVA)
-	put4(s.OutBuf[:], sh+16, textRawSz)
-	put4(s.OutBuf[:], sh+20, textRawOff)
-	put4(s.OutBuf[:], sh+36, 0x60000020)
+	putCStr(out, sh+0, ".text")
+	put4(out, sh+8, codeSz)
+	put4(out, sh+12, PETextRVA)
+	put4(out, sh+16, textRawSz)
+	put4(out, sh+20, textRawOff)
+	put4(out, sh+36, 0x60000020)
 
 	sh2 := sh + 40
-	putCStr(s.OutBuf[:], sh2+0, ".rdata")
-	put4(s.OutBuf[:], sh2+8, roVirt)
-	put4(s.OutBuf[:], sh2+12, rdataRVA)
-	put4(s.OutBuf[:], sh2+16, rdataRawSz)
-	put4(s.OutBuf[:], sh2+20, rdataRawOff)
-	put4(s.OutBuf[:], sh2+36, 0x40000040)
+	putCStr(out, sh2+0, ".rdata")
+	put4(out, sh2+8, roVirt)
+	put4(out, sh2+12, rdataRVA)
+	put4(out, sh2+16, rdataRawSz)
+	put4(out, sh2+20, rdataRawOff)
+	put4(out, sh2+36, 0x40000040)
 
 	sh3 := sh + 80
-	putCStr(s.OutBuf[:], sh3+0, ".bss")
-	put4(s.OutBuf[:], sh3+8, bssVirt)
-	put4(s.OutBuf[:], sh3+12, bssRVA)
-	put4(s.OutBuf[:], sh3+16, 0)
-	put4(s.OutBuf[:], sh3+20, 0)
-	put4(s.OutBuf[:], sh3+36, 0xC0000080)
+	putCStr(out, sh3+0, ".bss")
+	put4(out, sh3+8, bssVirt)
+	put4(out, sh3+12, bssRVA)
+	put4(out, sh3+16, 0)
+	put4(out, sh3+20, 0)
+	put4(out, sh3+36, 0xC0000080)
 
 	sh4 := sh + 120
-	putCStr(s.OutBuf[:], sh4+0, ".idata")
-	put4(s.OutBuf[:], sh4+8, idataUsed)
-	put4(s.OutBuf[:], sh4+12, idataRVA)
-	put4(s.OutBuf[:], sh4+16, idataRawSz)
-	put4(s.OutBuf[:], sh4+20, idataRawOff)
-	put4(s.OutBuf[:], sh4+36, 0xC0000040)
+	putCStr(out, sh4+0, ".idata")
+	put4(out, sh4+8, idataUsed)
+	put4(out, sh4+12, idataRVA)
+	put4(out, sh4+16, idataRawSz)
+	put4(out, sh4+20, idataRawOff)
+	put4(out, sh4+36, 0xC0000040)
 
 	// 5. Copy .text and patch ALL PE32+ relocations & IAT calls
-	for i := usize(0); i < usize(s.CodeLen); i++ {
-		s.OutBuf[usize(textRawOff)+i] = s.Code[i]
-	}
+	_ = copy(out[usize(textRawOff):usize(textRawOff)+usize(s.CodeLen)], s.Code[:usize(s.CodeLen)])
 	textVaddr := PEImageBase + u64(PETextRVA)
 	rdataVaddr := PEImageBase + u64(rdataRVA)
 	bssVaddr := PEImageBase + u64(bssRVA)
@@ -317,47 +340,60 @@ func LinkPE32Plus(s *State) bool {
 		fx := s.Fixups[fi]
 		off := usize(textRawOff) + usize(fx.CodeOff)
 		if fx.Kind == FixAbsRo64 {
-			put8(s.OutBuf[:], off, rdataVaddr+u64(fx.Target))
+			put8(out, off, rdataVaddr+u64(fx.Target))
+		} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
+			put8(out, off, rdataVaddr+u64(roBaseForBlobs)+u64(s.ExtBlobRoOff[fx.Target]))
 		} else if fx.Kind == FixAbsBss64 {
-			put8(s.OutBuf[:], off, bssVaddr+u64(fx.Target))
+			put8(out, off, bssVaddr+u64(fx.Target))
 		} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
-			put8(s.OutBuf[:], off, textVaddr+u64(s.Funcs[fx.Target].StartOff))
+			put8(out, off, textVaddr+u64(s.Funcs[fx.Target].StartOff))
 		} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
-			put8(s.OutBuf[:], off, textVaddr+u64(s.Labels[fx.Target]))
+			put8(out, off, textVaddr+u64(s.Labels[fx.Target]))
 		} else if fx.Kind == FixPEImp && usize(fx.Target) < PEImpCount {
 			nextRipRVA := PETextRVA + fx.CodeOff + 4
 			rel := i32(coreIatRVA[fx.Target]) - i32(nextRipRVA)
-			put4(s.OutBuf[:], off, u32(rel))
+			put4(out, off, u32(rel))
 		} else if fx.Kind == FixDynIat && fx.Target < s.DynSymCount && fx.Target < 256 {
 			nextRipRVA := PETextRVA + fx.CodeOff + 4
 			rel := i32(dynIatRVA[fx.Target]) - i32(nextRipRVA)
-			put4(s.OutBuf[:], off, u32(rel))
+			put4(out, off, u32(rel))
 		}
 	}
 
-	// 6. Copy .rdata section
-	for i := usize(0); i < usize(s.RoLen); i++ {
-		s.OutBuf[usize(rdataRawOff)+i] = s.RoBuf[i]
+	// 6. Copy .rdata section + zero-copy external blobs
+	_ = copy(out[usize(rdataRawOff):usize(rdataRawOff)+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	if s.ExtRoLen > 0 {
+		extBase := usize(rdataRawOff) + usize(roBaseForBlobs)
+		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {
+			if !s.ExtBlobHas[bi] { continue }
+			so := usize(s.ExtBlobSrcOff[bi])
+			bl := usize(s.ExtBlobLen[bi])
+			do := extBase + usize(s.ExtBlobRoOff[bi])
+			if so+bl <= len(blobs) && do+bl < len(out) {
+				_ = copy(out[do:do+bl], blobs[so:so+bl])
+				out[do+bl] = 0
+			}
+		}
 	}
 
 	// 7. Populate .idata Import Directory, DLL names, Hint/Names, ILT, and IAT
 	id := usize(idataRawOff)
 	for d := u32(0); d < dllCnt; d++ {
 		de := id + usize(d)*20
-		put4(s.OutBuf[:], de+0, idataRVA+dllIltOff[d])
-		put4(s.OutBuf[:], de+12, idataRVA+dllStrOff[d])
-		put4(s.OutBuf[:], de+16, idataRVA+dllIatOff[d])
-		pePutBytesZ(s.OutBuf[:], id+usize(dllStrOff[d]), dllNames[d][:dllLens[d]])
+		put4(out, de+0, idataRVA+dllIltOff[d])
+		put4(out, de+12, idataRVA+dllStrOff[d])
+		put4(out, de+16, idataRVA+dllIatOff[d])
+		pePutBytesZ(out, id+usize(dllStrOff[d]), dllNames[d][:dllLens[d]])
 	}
 	for k := usize(0); k < PEImpCount; k++ {
-		put2(s.OutBuf[:], id+usize(coreHintOff[k]), 0)
-		putCStr(s.OutBuf[:], id+usize(coreHintOff[k])+2, impNames[k])
+		put2(out, id+usize(coreHintOff[k]), 0)
+		putCStr(out, id+usize(coreHintOff[k])+2, impNames[k])
 	}
 	for k := u32(0); k < s.DynSymCount && k < 256; k++ {
-		put2(s.OutBuf[:], id+usize(dynHintOff[k]), 0)
+		put2(out, id+usize(dynHintOff[k]), 0)
 		fo := usize(dynFuncOff[k])
 		fl := usize(dynFuncLen[k])
-		pePutBytesZ(s.OutBuf[:], id+usize(dynHintOff[k])+2, s.DynStrBuf[fo:fo+fl])
+		pePutBytesZ(out, id+usize(dynHintOff[k])+2, s.DynStrBuf[fo:fo+fl])
 	}
 	_ = hintBase
 	var curSlot u32 = 0
@@ -365,22 +401,21 @@ func LinkPE32Plus(s *State) bool {
 		if d == 0 {
 			for k := usize(0); k < PEImpCount; k++ {
 				hRVA := u64(idataRVA + coreHintOff[k])
-				put8(s.OutBuf[:], id+usize(iltBase+curSlot*8), hRVA)
-				put8(s.OutBuf[:], id+usize(iatBase+curSlot*8), hRVA)
+				put8(out, id+usize(iltBase+curSlot*8), hRVA)
+				put8(out, id+usize(iatBase+curSlot*8), hRVA)
 				curSlot++
 			}
 		}
 		for k := u32(0); k < s.DynSymCount && k < 256; k++ {
 			if dynDllIdx[k] == d {
 				hRVA := u64(idataRVA + dynHintOff[k])
-				put8(s.OutBuf[:], id+usize(iltBase+curSlot*8), hRVA)
-				put8(s.OutBuf[:], id+usize(iatBase+curSlot*8), hRVA)
+				put8(out, id+usize(iltBase+curSlot*8), hRVA)
+				put8(out, id+usize(iatBase+curSlot*8), hRVA)
 				curSlot++
 			}
 		}
 		curSlot++ // null terminator thunk
 	}
 
-	s.OutLen = totalFile
-	return true
+	return totalFile, true
 }
