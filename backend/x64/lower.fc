@@ -7,6 +7,17 @@ import (
 	"github.com/fincore-lang/fmir/ir"
 )
 
+const (
+	// MaxSlotBackEdges bounds the CFG back edges tracked for slot reuse; a
+	// function with more back edges keeps one stack slot per value.
+	MaxSlotBackEdges = 16384
+	// MaxSlotPool bounds the reusable 8-byte stack slots per function.
+	MaxSlotPool = 2048
+	// maxSlotLivePasses bounds the back-edge live-range extension; a function
+	// that does not converge keeps one stack slot per value.
+	maxSlotLivePasses = 64
+)
+
 type LowerCtx struct {
 	ValOff     [ir.MaxVals]i32
 	ValExtraSz [ir.MaxVals]i32
@@ -17,6 +28,13 @@ type LowerCtx struct {
 	ValDefBlk  [ir.MaxVals]u32
 	ValLastUse [ir.MaxVals]u32
 	BlkLbl     [ir.MaxBlocks]u32
+	// Scratch for live-range stack slot reuse in functions of any size.
+	BlkStart [ir.MaxBlocks]u32
+	BlkEnd   [ir.MaxBlocks]u32
+	BeSrc    [MaxSlotBackEdges]u32
+	BeDst    [MaxSlotBackEdges]u32
+	PoolOff  [MaxSlotPool]i32
+	PoolEnd  [MaxSlotPool]u32
 	FrameSz    i32
 	EnvOff     i32
 	SretOff    i32
@@ -770,12 +788,12 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 			}
 		}
 
-		var blkStart [512]u32
-		var blkEnd [512]u32
+		blkStart := lc.BlkStart[:]
+		blkEnd := lc.BlkEnd[:]
 		var instIdx u32 = 0
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
-			if rel < 512 { blkStart[rel] = instIdx + 1 }
+			if usize(rel) < len(blkStart) { blkStart[rel] = instIdx + 1 }
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				instIdx++
 				ins := m.Insts[blk.InstStart+ii]
@@ -827,12 +845,12 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 				}
 			}
-			if rel < 512 { blkEnd[rel] = instIdx }
+			if usize(rel) < len(blkEnd) { blkEnd[rel] = instIdx }
 		}
 
 		// Pass 2: Scan all operand uses & collect CFG backedges for sound live-range slot reuse
-		var beSrc [512]u32
-		var beDst [512]u32
+		beSrc := lc.BeSrc[:]
+		beDst := lc.BeDst[:]
 		var beCnt u32 = 0
 		beOver := false
 		instIdx = 0
@@ -891,16 +909,16 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						tRel := ins.B - fn.BlockStart
 						fRel := ins.C - fn.BlockStart
 						if tRel <= rel {
-							if beCnt < 512 { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
+							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
 						}
 						if fRel <= rel {
-							if beCnt < 512 { beSrc[beCnt] = rel; beDst[beCnt] = fRel; beCnt++ } else { beOver = true }
+							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = fRel; beCnt++ } else { beOver = true }
 						}
 					}
 				} else if op == ir.OpBr {
 					tRel := ins.A - fn.BlockStart
 					if tRel <= rel {
-						if beCnt < 512 { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
+						if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
 					}
 				} else if op == ir.OpIndexAddr || op == ir.OpBinary || op == ir.OpCmp {
 					lc.markUse(ins.A, instIdx, rel, false)
@@ -934,12 +952,12 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						lc.markUse(m.Args[ins.C+ci*2], instIdx, rel, false)
 						cRel := m.Args[ins.C+ci*2+1] - fn.BlockStart
 						if cRel <= rel {
-							if beCnt < 512 { beSrc[beCnt] = rel; beDst[beCnt] = cRel; beCnt++ } else { beOver = true }
+							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = cRel; beCnt++ } else { beOver = true }
 						}
 					}
 					dRel := ins.B - fn.BlockStart
 					if dRel <= rel {
-						if beCnt < 512 { beSrc[beCnt] = rel; beDst[beCnt] = dRel; beCnt++ } else { beOver = true }
+						if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = dRel; beCnt++ } else { beOver = true }
 					}
 				} else if op == ir.OpReturn {
 					if ins.Aux == 1 && ins.A != 0 {
@@ -984,7 +1002,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 		}
 
 		// Finalize ValueID flags & extend cross-block live ranges over backedges
-		canReuseSlots := !hasSetJmp && fn.BlockCount <= 512 && !beOver
+		canReuseSlots := !hasSetJmp && usize(fn.BlockCount) <= len(blkStart) && !beOver
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -1000,7 +1018,8 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 			}
 		}
 		if canReuseSlots && beCnt > 0 {
-			for pass := u32(0); pass < 8; pass++ {
+			converged := false
+			for pass := u32(0); pass < maxSlotLivePasses; pass++ {
 				changed := false
 				for rel := u32(0); rel < fn.BlockCount; rel++ {
 					blk := m.Blocks[fn.BlockStart+rel]
@@ -1021,7 +1040,13 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						}
 					}
 				}
-				if !changed { break }
+				if !changed {
+					converged = true
+					break
+				}
+			}
+			if !converged {
+				canReuseSlots = false
 			}
 		}
 
@@ -1044,8 +1069,8 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				lc.ValOff[pv] = curOff
 			}
 		}
-		var poolOff [128]i32
-		var poolEnd [128]u32
+		poolOff := lc.PoolOff[:]
+		poolEnd := lc.PoolEnd[:]
 		var poolCnt u32 = 0
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
@@ -1078,7 +1103,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						if !reused {
 							curOff -= 8
 							lc.ValOff[v] = curOff
-							if poolCnt < 128 {
+							if usize(poolCnt) < len(poolOff) {
 								poolOff[poolCnt] = curOff
 								poolEnd[poolCnt] = lIdx
 								poolCnt++
