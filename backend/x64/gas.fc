@@ -87,7 +87,7 @@ func (ge *GasEmitter) Init(s const *State) {
 	ge.entryDone = false
 	for fi := u32(0); fi < s.FixupCount; fi++ {
 		k := s.Fixups[fi].Kind
-		if k == FixAbsRo64 || k == FixAbsExtBlob64 || k == FixAbsBss64 || k == FixAbsFunc64 || k == FixAbsLbl64 || k == FixAbsCode64 {
+		if k == FixAbsRo64 || k == FixAbsExtBlob64 || k == FixAbsBss64 || k == FixAbsFunc64 || k == FixAbsLbl64 || k == FixAbsCode64 || k == FixRel32Dyn {
 			if usize(ge.fxCount) < MaxFixups {
 				ge.fxOrder[ge.fxCount] = fi
 				ge.fxCount++
@@ -154,35 +154,54 @@ func (ge *GasEmitter) NextChunkWithBlobs(s const *State, m const *ir.Module, blo
 			for ge.fxCursor < ge.fxCount && s.Fixups[ge.fxOrder[ge.fxCursor]].CodeOff < ge.pos {
 				ge.fxCursor++
 			}
-			// Emit symbolic `.quad` if a 64-bit relocation starts exactly at ge.pos
-			if ge.fxCursor < ge.fxCount && s.Fixups[ge.fxOrder[ge.fxCursor]].CodeOff == ge.pos && ge.pos+8 <= s.CodeLen {
+			// Emit symbolic relocation if a fixup starts exactly at ge.pos
+			if ge.fxCursor < ge.fxCount && s.Fixups[ge.fxOrder[ge.fxCursor]].CodeOff == ge.pos {
 				fx := s.Fixups[ge.fxOrder[ge.fxCursor]]
-				ge.fxCursor++
-				p = gasPutBytes(out, p, ".quad ")
-				if fx.Kind == FixAbsRo64 {
-					p = gasPutBytes(out, p, ".L_ro_base+")
-					p = gasPutDecU64(out, p, u64(fx.Target))
-				} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
-					p = gasPutBytes(out, p, ".L_ro_base+")
-					p = gasPutDecU64(out, p, u64(s.RoBaseForExtBlobs())+u64(s.ExtBlobRoOff[fx.Target]))
-				} else if fx.Kind == FixAbsBss64 {
-					p = gasPutBytes(out, p, ".L_bss_base+")
-					p = gasPutDecU64(out, p, u64(fx.Target))
-				} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
-					p = gasPutBytes(out, p, ".L_text_base+")
-					p = gasPutDecU64(out, p, u64(s.Funcs[fx.Target].StartOff))
-				} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
-					p = gasPutBytes(out, p, ".L_text_base+")
-					p = gasPutDecU64(out, p, u64(s.Labels[fx.Target]))
-				} else if fx.Kind == FixAbsCode64 {
-					p = gasPutBytes(out, p, ".L_text_base+")
-					p = gasPutDecU64(out, p, u64(fx.Target))
-				} else {
-					p = gasPutBytes(out, p, "0")
+				if fx.Kind == FixRel32Dyn && ge.pos+4 <= s.CodeLen {
+					ge.fxCursor++
+					if fx.Target < s.DynSymCount && fx.Target < 256 {
+						so := usize(s.DynSyms[fx.Target])
+						sl := usize(s.DynSymLens[fx.Target])
+						p = gasPutBytes(out, p, ".long ")
+						for si := usize(0); si < sl && so+si < len(s.DynStrBuf) && p < len(out); si++ {
+							out[p] = s.DynStrBuf[so+si]
+							p++
+						}
+						p = gasPutBytes(out, p, "-(.+4)\n")
+					} else {
+						p = gasPutBytes(out, p, ".long 0\n")
+					}
+					ge.pos += 4
+					continue
 				}
-				p = gasPutBytes(out, p, "\n")
-				ge.pos += 8
-				continue
+				if ge.pos+8 <= s.CodeLen {
+					ge.fxCursor++
+					p = gasPutBytes(out, p, ".quad ")
+					if fx.Kind == FixAbsRo64 {
+						p = gasPutBytes(out, p, ".L_ro_base+")
+						p = gasPutDecU64(out, p, u64(fx.Target))
+					} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
+						p = gasPutBytes(out, p, ".L_ro_base+")
+						p = gasPutDecU64(out, p, u64(s.RoBaseForExtBlobs())+u64(s.ExtBlobRoOff[fx.Target]))
+					} else if fx.Kind == FixAbsBss64 {
+						p = gasPutBytes(out, p, ".L_bss_base+")
+						p = gasPutDecU64(out, p, u64(fx.Target))
+					} else if fx.Kind == FixAbsFunc64 && usize(fx.Target) < MaxFuncs {
+						p = gasPutBytes(out, p, ".L_text_base+")
+						p = gasPutDecU64(out, p, u64(s.Funcs[fx.Target].StartOff))
+					} else if fx.Kind == FixAbsLbl64 && usize(fx.Target) < MaxLabels && s.LabelBound[fx.Target] {
+						p = gasPutBytes(out, p, ".L_text_base+")
+						p = gasPutDecU64(out, p, u64(s.Labels[fx.Target]))
+					} else if fx.Kind == FixAbsCode64 {
+						p = gasPutBytes(out, p, ".L_text_base+")
+						p = gasPutDecU64(out, p, u64(fx.Target))
+					} else {
+						p = gasPutBytes(out, p, "0")
+					}
+					p = gasPutBytes(out, p, "\n")
+					ge.pos += 8
+					continue
+				}
 			}
 
 			// Compute next boundary (next relocation, _start entry, or end of .text)
