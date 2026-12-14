@@ -3,27 +3,69 @@
 // Mirrors FinCore's x64_isle.fc + LLVM2's translation validation!
 package x64 pure
 
-// ApplyISLE runs priority-ordered declarative x86-64 peephole rewrite rules:
-//   ISLE-1: Redundant self-move:         mov %r, %r                     => nop
-//   ISLE-2: Zero-identity ALU:           add/sub/or/xor $0, %r          => nop
-//   ISLE-3: Zero-compare to test:        cmp $0, %r                     => test %r, %r
-//   ISLE-4: Store-reload forwarding:     mov %r1, disp(%rbp); mov disp(%rbp), %r2
-//                                        => drop reload (r1==r2) or reg-reg mov %r1, %r2
-//   ISLE-7: Single-use SSA slot elision: if disp(%rbp) is written once, read once (here),
-//                                        and never address-taken, drop the dead store too!
-//   ISLE-5: Setcc+Movzx+Test+Jne fusion: setcc %al; movzx; [nop*]; test; jne L => jcc L
-//   ISLE-6: Immediate mul by 1:          imul $1, %r                    => nop
+// ApplyISLE runs priority-ordered declarative x86-64 peephole rewrite rules over all MInsts.
 func ApplyISLE(s *State) u32 {
-	// Pre-scan frame slot usage (`-8, -16, ...` up to 16 KiB frame) for sound ISLE-7 dead-store elision.
+	return ApplyISLERange(s, 0, s.MInstCount)
+}
+
+func nextRealMInst(s const *State, idx u32, end u32) u32 {
+	p := idx
+	for p < end && (s.MInsts[p].Op == MOpNop || s.MInsts[p].Op == MOpLoc) {
+		p++
+	}
+	return p
+}
+
+func nextJumpHitsLabel(s const *State, idx u32, end u32, targetLbl i64) bool {
+	p := idx
+	for p < end {
+		op := s.MInsts[p].Op
+		if op == MOpNop || op == MOpLoc {
+			p++
+			continue
+		}
+		if op == MOpLabel {
+			if s.MInsts[p].Imm == targetLbl {
+				return true
+			}
+			p++
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// ApplyISLERange runs priority-ordered declarative x86-64 peephole rewrite rules on `[start..end)`:
+//   ISLE-1:  Redundant self-move:         mov %r, %r                     => nop
+//   ISLE-2:  Zero-identity ALU:           add/sub/or/xor $0, %r          => nop
+//   ISLE-3:  Zero-compare to test:        cmp $0, %r                     => test %r, %r
+//   ISLE-4:  Store-reload forwarding:     mov %r1, disp(%rbp); [loc*]; mov disp(%rbp), %r2
+//                                         => drop reload (r1==r2) or reg-reg mov %r1, %r2
+//   ISLE-5:  Setcc+Movzx+Test+Jcc fusion: setcc %al; movzx; [nop|loc*]; test; jne/je L => jcc/jcc^1 L
+//   ISLE-6:  Immediate mul by 1:          imul $1, %r                    => nop
+//   ISLE-7:  Single-use SSA slot elision: Aux==1 or slotTag==5 => drop dead store too!
+//   ISLE-8:  Dead folded-imm store:       mov $imm, %r; mov %r, disp(%rbp) (slotTag==1) => nop, nop
+//   ISLE-9:  Fallthrough jump elision:    jmp L; [nop|loc|lbl*]; L:      => nop
+//   ISLE-10: Branch-over-jump inversion:  jcc(cc) L1; [nop|loc*]; jmp L2; [nop|loc|lbl*]; L1:
+//                                         => jcc(cc^1) L2; nop
+//   ISLE-13: Intra-BB RAX/RCX/RDX cache:  elide redundant disp(%rbp) reloads or forward via reg-reg mov
+func ApplyISLERange(s *State, start u32, end u32) u32 {
+	if end > s.MInstCount {
+		end = s.MInstCount
+	}
+	if start >= end {
+		return 0
+	}
+	// Pre-scan frame slot usage (`-8, -16, ...` up to 16 KiB frame) ONLY for `[start..end)`.
 	// Bit 0: written once, Bit 1: written >1, Bit 2: read once, Bit 3: read >1, Bit 4: address-taken (LEA).
 	var slotTag [2048]u8
-	for i := u32(0); i < s.MInstCount; i++ {
+	for i := start; i < end; i++ {
 		in := s.MInsts[i]
-		if in.Op == MOpNop { continue }
+		if in.Op == MOpNop || in.Op == MOpLoc { continue }
 		if in.Op == MOpLea && in.SrcK == MKFrame && in.Disp < 0 {
 			idx := u32((-in.Disp) >> 3)
 			if idx < 2048 {
-				// Mark nearby slots upward (higher addresses within aggregate) as addr-taken
 				lo := u32(0)
 				if idx > 64 { lo = idx - 64 }
 				for k := lo; k <= idx; k++ {
@@ -47,8 +89,10 @@ func ApplyISLE(s *State) u32 {
 	}
 
 	var rewrites u32 = 0
-	for i := u32(0); i < s.MInstCount; i++ {
+	// Pass 1: Local algebraic simplifications + ISLE-4/7/8 (skipping MOpNop/MOpLoc, never crossing MOpLabel)
+	for i := start; i < end; i++ {
 		in := s.MInsts[i]
+		if in.Op == MOpNop || in.Op == MOpLoc { continue }
 		// ISLE-1: mov %r, %r => nop
 		if in.Op == MOpMov && in.DstK == MKReg && in.SrcK == MKReg && in.DstR == in.SrcR {
 			s.MInsts[i].Op = MOpNop
@@ -73,76 +117,226 @@ func ApplyISLE(s *State) u32 {
 			rewrites++
 			continue
 		}
-		// ISLE-8: Dead folded-immediate store elimination:
-		//   mov $imm, %r; mov %r, disp(%rbp) where disp(%rbp) is written once, read 0 times, not addr-taken => nop, nop
-		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKReg && in.SrcK == MKImm {
-			nxt := s.MInsts[i+1]
-			if nxt.Op == MOpMov && nxt.DstK == MKFrame && nxt.SrcK == MKReg && nxt.SrcR == in.DstR && nxt.Disp < 0 && ((-nxt.Disp)&7) == 0 {
-				idx := u32((-nxt.Disp) >> 3)
-				if idx < 2048 && slotTag[idx] == 1 { // written once (1), read 0 times (0), not addr-taken (0)
-					s.MInsts[i].Op = MOpNop
-					s.MInsts[i+1].Op = MOpNop
-					rewrites++
-					continue
+		// ISLE-8: Dead folded-immediate store elimination
+		if in.Op == MOpMov && in.DstK == MKReg && in.SrcK == MKImm {
+			p1 := nextRealMInst(s, i+1, end)
+			if p1 < end {
+				nxt := s.MInsts[p1]
+				if nxt.Op == MOpMov && nxt.DstK == MKFrame && nxt.SrcK == MKReg && nxt.SrcR == in.DstR && nxt.Disp < 0 && ((-nxt.Disp)&7) == 0 {
+					idx := u32((-nxt.Disp) >> 3)
+					if idx < 2048 && slotTag[idx] == 1 {
+						s.MInsts[i].Op = MOpNop
+						s.MInsts[p1].Op = MOpNop
+						rewrites++
+						continue
+					}
 				}
 			}
 		}
-		// ISLE-4 & ISLE-7: mov %r1, disp(%rbp); mov disp(%rbp), %r2
-		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKFrame && in.SrcK == MKReg {
-			nxt := s.MInsts[i+1]
-			if nxt.Op == MOpMov && nxt.DstK == MKReg && nxt.SrcK == MKFrame && nxt.Disp == in.Disp {
-				singleUse := false
-				if in.Disp < 0 && ((-in.Disp)&7) == 0 {
-					idx := u32((-in.Disp) >> 3)
-					if idx < 2048 && slotTag[idx] == 5 { // written once (1) + read once (4), not addr-taken (16)
-						singleUse = true
+		// ISLE-4 & ISLE-7: mov %r1, disp(%rbp); [nop|loc*]; mov disp(%rbp), %r2
+		if in.Op == MOpMov && in.DstK == MKFrame && in.SrcK == MKReg {
+			p1 := nextRealMInst(s, i+1, end)
+			if p1 < end {
+				nxt := s.MInsts[p1]
+				if nxt.Op == MOpMov && nxt.DstK == MKReg && nxt.SrcK == MKFrame && nxt.Disp == in.Disp {
+					singleUse := in.Aux == 1
+					if !singleUse && in.Disp < 0 && ((-in.Disp)&7) == 0 {
+						idx := u32((-in.Disp) >> 3)
+						if idx < 2048 && slotTag[idx] == 5 {
+							singleUse = true
+						}
 					}
-				}
-				if nxt.DstR == in.SrcR {
-					s.MInsts[i+1].Op = MOpNop
-					if singleUse {
-						s.MInsts[i].Op = MOpNop
+					if nxt.DstR == in.SrcR {
+						s.MInsts[p1].Op = MOpNop
+						if singleUse {
+							s.MInsts[i].Op = MOpNop
+						}
+						rewrites++
+						continue
+					} else {
+						s.MInsts[p1] = MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: nxt.DstR, SrcR: in.SrcR}
+						if singleUse {
+							s.MInsts[i].Op = MOpNop
+						}
+						rewrites++
+						continue
 					}
-					rewrites++
-					continue
-				} else {
-					s.MInsts[i+1] = MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: nxt.DstR, SrcR: in.SrcR}
-					if singleUse {
-						s.MInsts[i].Op = MOpNop
-					}
-					rewrites++
-					continue
 				}
 			}
 		}
 	}
 
-	// Pass 2: ISLE-5: setcc %al; movzx8 %rax, %al; [nop*]; test %rax, %rax; jcc(NE) L => jcc(cc) L
-	for i := u32(0); i < s.MInstCount; i++ {
+	// Pass 2: ISLE-5 (Setcc+Movzx+Test+Jcc fusion), ISLE-9 (fallthrough jmp), ISLE-10 (branch-over-jmp)
+	for i := start; i < end; i++ {
 		in := s.MInsts[i]
-		if in.Op != MOpSetcc {
-			continue
-		}
-		// Find next 3 non-nop instructions
-		p1 := i + 1
-		for p1 < s.MInstCount && s.MInsts[p1].Op == MOpNop { p1++ }
-		p2 := p1 + 1
-		for p2 < s.MInstCount && s.MInsts[p2].Op == MOpNop { p2++ }
-		p3 := p2 + 1
-		for p3 < s.MInstCount && s.MInsts[p3].Op == MOpNop { p3++ }
-		if p3 < s.MInstCount {
-			i1 := s.MInsts[p1]
-			i2 := s.MInsts[p2]
-			i3 := s.MInsts[p3]
-			if i1.Op == MOpMovzx8 && i1.DstR == in.DstR && i2.Op == MOpTest && i2.DstR == in.DstR && i3.Op == MOpJcc && i3.Aux == CCNE {
+		if in.Op == MOpSetcc {
+			p1 := nextRealMInst(s, i+1, end)
+			p2 := end
+			p3 := end
+			if p1 < end { p2 = nextRealMInst(s, p1+1, end) }
+			if p2 < end { p3 = nextRealMInst(s, p2+1, end) }
+			if p3 < end {
+				i1 := s.MInsts[p1]
+				i2 := s.MInsts[p2]
+				i3 := s.MInsts[p3]
+				if i1.Op == MOpMovzx8 && i1.DstR == in.DstR && i2.Op == MOpTest && i2.DstR == in.DstR && i2.SrcR == in.DstR && i3.Op == MOpJcc && (i3.Aux == CCNE || i3.Aux == CCE) {
+					s.MInsts[i].Op = MOpNop
+					s.MInsts[p1].Op = MOpNop
+					s.MInsts[p2].Op = MOpNop
+					if i3.Aux == CCNE {
+						s.MInsts[p3].Aux = in.Aux
+					} else {
+						s.MInsts[p3].Aux = in.Aux ^ 1
+					}
+					rewrites++
+				}
+			}
+		} else if in.Op == MOpJmp {
+			if nextJumpHitsLabel(s, i+1, end, in.Imm) {
 				s.MInsts[i].Op = MOpNop
-				s.MInsts[p1].Op = MOpNop
-				s.MInsts[p2].Op = MOpNop
-				s.MInsts[p3].Aux = in.Aux
 				rewrites++
+			}
+		} else if in.Op == MOpJcc {
+			p1 := nextRealMInst(s, i+1, end)
+			if p1 < end && s.MInsts[p1].Op == MOpJmp {
+				if nextJumpHitsLabel(s, p1+1, end, in.Imm) {
+					s.MInsts[i].Aux = in.Aux ^ 1
+					s.MInsts[i].Imm = s.MInsts[p1].Imm
+					s.MInsts[p1].Op = MOpNop
+					rewrites++
+				}
 			}
 		}
 	}
+
+	// Pass 3: ISLE-13: Intra-basic-block RAX/RCX/RDX frame-slot register cache
+	var cValid [3]bool
+	var cDisp [3]i32
+	for i := start; i < end; i++ {
+		in := s.MInsts[i]
+		op := in.Op
+		if op == MOpNop || op == MOpLoc {
+			continue
+		}
+		if op == MOpLabel || op == MOpJmp || op == MOpJcc || op == MOpJmpReg || op == MOpJmpMemInd ||
+			op == MOpCall || op == MOpCallReg || op == MOpCallLbl || op == MOpCallImp || op == MOpCallDyn ||
+			op == MOpSyscall || op == MOpRet || op == MOpUd2 || op == MOpRepStosb || op == MOpRepMovsb || op == MOpAtomic {
+			cValid[0] = false; cValid[1] = false; cValid[2] = false
+			continue
+		}
+		if op == MOpMov {
+			if in.DstK == MKReg && in.SrcK == MKFrame {
+				if in.DstR < 3 && cValid[in.DstR] && cDisp[in.DstR] == in.Disp {
+					s.MInsts[i].Op = MOpNop
+					rewrites++
+					continue
+				}
+				hit := u8(3)
+				for k := u8(0); k < 3; k++ {
+					if cValid[k] && cDisp[k] == in.Disp {
+						hit = k
+						break
+					}
+				}
+				if hit < 3 {
+					s.MInsts[i] = MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: in.DstR, SrcR: hit}
+					rewrites++
+					if in.DstR < 3 {
+						cValid[in.DstR] = true
+						cDisp[in.DstR] = in.Disp
+					}
+					continue
+				}
+				if in.DstR < 3 {
+					cValid[in.DstR] = true
+					cDisp[in.DstR] = in.Disp
+				}
+				continue
+			}
+			if in.DstK == MKFrame {
+				for k := u8(0); k < 3; k++ {
+					if cValid[k] && cDisp[k] == in.Disp {
+						cValid[k] = false
+					}
+				}
+				if in.SrcK == MKReg && in.SrcR < 3 {
+					cValid[in.SrcR] = true
+					cDisp[in.SrcR] = in.Disp
+				}
+				continue
+			}
+			if in.DstK == MKMem {
+				for k := u8(0); k < 3; k++ {
+					if cValid[k] {
+						d := cDisp[k]
+						if d >= 0 || ((-d)&7) != 0 {
+							cValid[k] = false
+						} else {
+							idx := u32((-d) >> 3)
+							if idx >= 2048 || (slotTag[idx]&16) != 0 {
+								cValid[k] = false
+							}
+						}
+					}
+				}
+				continue
+			}
+			if in.DstK == MKReg && in.SrcK == MKReg {
+				if in.DstR < 3 {
+					if in.SrcR < 3 && cValid[in.SrcR] {
+						cValid[in.DstR] = true
+						cDisp[in.DstR] = cDisp[in.SrcR]
+					} else {
+						cValid[in.DstR] = false
+					}
+				}
+				continue
+			}
+			if in.DstK == MKReg && in.DstR == RBP {
+				cValid[0] = false; cValid[1] = false; cValid[2] = false
+				continue
+			}
+			if in.DstK == MKReg && in.DstR < 3 {
+				cValid[in.DstR] = false
+			}
+			continue
+		}
+		if op == MOpStoreW {
+			for k := u8(0); k < 3; k++ {
+				if cValid[k] {
+					d := cDisp[k]
+					if d >= 0 || ((-d)&7) != 0 {
+						cValid[k] = false
+					} else {
+						idx := u32((-d) >> 3)
+						if idx >= 2048 || (slotTag[idx]&16) != 0 {
+							cValid[k] = false
+						}
+					}
+				}
+			}
+			continue
+		}
+		if op == MOpCqo {
+			cValid[RDX] = false
+			continue
+		}
+		if op == MOpIdiv || op == MOpDiv {
+			cValid[RAX] = false
+			cValid[RDX] = false
+			continue
+		}
+		if op == MOpCmp || op == MOpTest || op == MOpPush ||
+			op == MOpMovToXmm || op == MOpAddSD || op == MOpSubSD || op == MOpMulSD || op == MOpDivSD ||
+			op == MOpUcomiSD || op == MOpCvtSI2SD || op == MOpAddSS || op == MOpSubSS || op == MOpMulSS ||
+			op == MOpDivSS || op == MOpUcomiSS || op == MOpCvtSI2SS || op == MOpCvtSD2SS || op == MOpCvtSS2SD {
+			continue
+		}
+		if in.DstR < 3 {
+			cValid[in.DstR] = false
+		}
+	}
+
 	s.ISLERewrites += rewrites
 	return rewrites
 }

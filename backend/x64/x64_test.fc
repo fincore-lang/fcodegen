@@ -729,3 +729,70 @@ func TestZeroCopyExternalBlobsELFAndPE(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactCodegenISLE9To13SlotReuseAndRodataDedup(t *testing.T) {
+	// 1. Verify ISLE-9 (fallthrough jmp elision), ISLE-10 (branch-over-jmp inversion),
+	//    and ISLE-13 (intra-BB RAX/RCX/RDX frame-slot register cache).
+	xSt.Reset()
+	l1 := xSt.NewLabel()
+	l2 := xSt.NewLabel()
+	xSt.EmitM(x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, SrcK: x64.MKFrame, DstR: x64.RAX, Disp: -8})
+	xSt.EmitM(x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, SrcK: x64.MKFrame, DstR: x64.RAX, Disp: -8}) // ISLE-13 redundant reload -> nop
+	xSt.EmitM(x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, SrcK: x64.MKFrame, DstR: x64.RCX, Disp: -8}) // ISLE-13 -> mov %rax, %rcx
+	xSt.EmitM(x64.MInst{Op: x64.MOpCmp, DstK: x64.MKReg, SrcK: x64.MKImm, DstR: x64.RAX, Imm: 0})     // ISLE-3 -> test
+	xSt.EmitM(x64.MInst{Op: x64.MOpJcc, Aux: x64.CCNE, Imm: i64(l1)})                                  // ISLE-10 -> je l2
+	xSt.EmitM(x64.MInst{Op: x64.MOpJmp, Imm: i64(l2)})
+	xSt.EmitM(x64.MInst{Op: x64.MOpLabel, Imm: i64(l1)})
+	xSt.EmitM(x64.MInst{Op: x64.MOpJmp, Imm: i64(l2)}) // ISLE-9 fallthrough -> nop
+	xSt.EmitM(x64.MInst{Op: x64.MOpLabel, Imm: i64(l2)})
+	rew := x64.ApplyISLERange(&xSt, 0, xSt.MInstCount)
+	if rew < 5 {
+		t.Error("expected >= 5 ISLE-3/9/10/13 rewrites")
+	}
+	if xSt.MInsts[1].Op != x64.MOpNop {
+		t.Error("ISLE-13 failed to elide redundant RAX frame reload")
+	}
+	if xSt.MInsts[2].Op != x64.MOpMov || xSt.MInsts[2].SrcK != x64.MKReg || xSt.MInsts[2].SrcR != x64.RAX {
+		t.Error("ISLE-13 failed to forward RAX -> RCX")
+	}
+	if xSt.MInsts[4].Op != x64.MOpJcc || xSt.MInsts[4].Aux != x64.CCE || xSt.MInsts[4].Imm != i64(l2) || xSt.MInsts[5].Op != x64.MOpNop {
+		t.Error("ISLE-10 failed to invert jcc+jmp over label")
+	}
+	if xSt.MInsts[7].Op != x64.MOpNop {
+		t.Error("ISLE-9 failed to elide fallthrough jmp")
+	}
+
+	// 2. Verify .rodata deduplication & live-range slot reuse + constant folding on a multi-function module.
+	m.Reset("compact_test", ir.LayoutX64())
+	sDup := m.Strings.Intern("hello_dedup_string_payload_1234567890")
+	empty := [0]u32{}
+	fn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fn)
+	b0 := m.AddBlock(fn, ir.HintNone)
+	// Emit 40 chained scalar ops + 4 repeated references to sDup; live-range reuse must keep FrameSz compact!
+	acc := m.EmitConstInt(b0, ir.TyI64, 1)
+	for k := u32(0); k < 40; k++ {
+		c1 := m.EmitConstInt(b0, ir.TyI64, 1)
+		acc = m.EmitBin(b0, ir.BinAdd, ir.TyI64, acc, c1)
+	}
+	for k := u32(0); k < 4; k++ {
+		sv := m.NewVal(ir.TyStr)
+		m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sDup})
+		ln := m.NewVal(ir.TyI64)
+		m.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Dst: ln, TypeID: ir.TyI64, A: sv})
+		acc = m.EmitBin(b0, ir.BinAdd, ir.TyI64, acc, ln)
+	}
+	m.EmitRet(b0, acc)
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) {
+		t.Error("CompileModule failed for compact codegen test")
+	}
+	// sDup is 37 bytes + NUL = 38 bytes; with dedup RoLen must be 38 (not 152!).
+	if xSt.RoLen != 38 {
+		t.Error("expected deduplicated RoLen == 38 bytes")
+	}
+	// With slot reuse + const folding, FrameSz must be much smaller than 40*16 = 640 bytes!
+	if lc.FrameSz > 128 {
+		t.Error("expected compact FrameSz <= 128 bytes via live-range slot reuse")
+	}
+}

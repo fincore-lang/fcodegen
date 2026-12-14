@@ -186,6 +186,7 @@ type State struct {
 	RoBuf         [MaxRoBuf]byte
 	RoLen         u32
 	RoOver        bool
+	StrRoOff      [16384]u32
 	ExtBlobSrcOff [256]u32
 	ExtBlobLen    [256]u32
 	ExtBlobRoOff  [256]u32
@@ -250,6 +251,9 @@ func (s *State) Reset() {
 	s.CodeOver = false
 	s.RoLen = 0
 	s.RoOver = false
+	for i := usize(0); i < 16384; i++ {
+		s.StrRoOff[i] = 0
+	}
 	s.ExtBlobCount = 0
 	s.ExtRoLen = 0
 	for i := usize(0); i < 256; i++ {
@@ -406,6 +410,17 @@ func (s *State) AddRodata(data const []byte) u32 {
 	return off
 }
 
+func (s *State) AddRodataStr(strID u32, data const []byte) u32 {
+	if usize(strID) < 16384 && s.StrRoOff[strID] != 0 {
+		return s.StrRoOff[strID] - 1
+	}
+	off := s.AddRodata(data)
+	if usize(strID) < 16384 {
+		s.StrRoOff[strID] = off + 1
+	}
+	return off
+}
+
 func (s *State) EnsureExtBlob(blobID u32, srcOff u32, ln u32) {
 	if blobID >= 256 {
 		s.RoOver = true
@@ -522,6 +537,11 @@ func (s *State) encAluRI(ext u8, dst u8, imm i64) {
 		s.emit1(0x83)
 		s.emitModRMReg(ext, dst)
 		s.emit1(u8(i8(imm)))
+	} else if dst == RAX {
+		// Short 6-byte RAX form: 48 (05|0D|25|2D|35|3D) imm32
+		s.emit1(0x48)
+		s.emit1((ext << 3) | 0x05)
+		s.emit4(u32(i32(imm)))
 	} else {
 		s.emit1(rex(true, 0, dst))
 		s.emit1(0x81)
@@ -546,6 +566,15 @@ func (s *State) encodeMInstBody() {
 			}
 		} else if op == MOpMov {
 			if in.DstK == MKReg && in.SrcK == MKReg {
+				// Fuse epilogue `mov %rbp, %rsp; pop %rbp` into 1-byte `leave` (0xC9, saves 3 bytes!)
+				if in.DstR == RSP && in.SrcR == RBP && i+1 < s.MInstCount {
+					nxt := s.MInsts[i+1]
+					if nxt.Op == MOpPop && nxt.DstK == MKReg && nxt.DstR == RBP {
+						s.emit1(0xC9)
+						i++
+						continue
+					}
+				}
 				s.emit1(rex(true, in.SrcR, in.DstR))
 				s.emit1(0x89)
 				s.emitModRMReg(in.SrcR, in.DstR)
@@ -555,6 +584,11 @@ func (s *State) encodeMInstBody() {
 					if in.DstR >= 8 { s.emit1(rex(false, in.DstR, in.DstR)) }
 					s.emit1(0x31)
 					s.emitModRMReg(in.DstR, in.DstR)
+				} else if in.Imm > 0 && in.Imm <= 4294967295 {
+					// mov r32, imm32 (zero-extends to 64-bit, 5-6 bytes instead of 7-10!)
+					if in.DstR >= 8 { s.emit1(rex(false, 0, in.DstR)) }
+					s.emit1(0xB8 + (in.DstR & 7))
+					s.emit4(u32(in.Imm))
 				} else if in.Imm >= -2147483648 && in.Imm <= 2147483647 {
 					s.emit1(rex(true, 0, in.DstR))
 					s.emit1(0xC7)
@@ -565,6 +599,11 @@ func (s *State) encodeMInstBody() {
 					s.emit1(0xB8 + (in.DstR & 7))
 					s.emit8(u64(in.Imm))
 				}
+			} else if in.DstK == MKFrame && in.SrcK == MKImm {
+				s.emit1(rex(true, 0, RBP))
+				s.emit1(0xC7)
+				s.emitModRMDisp(0, RBP, in.Disp)
+				s.emit4(u32(i32(in.Imm)))
 			} else if in.DstK == MKReg && in.SrcK == MKFrame {
 				s.emit1(rex(true, in.DstR, RBP))
 				s.emit1(0x8B)
@@ -604,10 +643,35 @@ func (s *State) encodeMInstBody() {
 				s.emit1(0x0F); s.emit1(0xAF)
 				s.emitModRMReg(in.DstR, in.SrcR)
 			} else {
-				s.emit1(rex(true, in.DstR, in.DstR))
-				s.emit1(0x69)
-				s.emitModRMReg(in.DstR, in.DstR)
-				s.emit4(u32(i32(in.Imm)))
+				// Strength-reduce positive power-of-2 immediate multiply into 1-cycle shl (4 bytes vs 7)
+				if in.Imm >= 2 && (in.Imm&(in.Imm-1)) == 0 {
+					var sh u8 = 0
+					tv := u64(in.Imm)
+					for step := u32(0); step < 63 && tv > 1; step++ {
+						tv = tv >> 1
+						sh++
+					}
+					s.emit1(rex(true, 0, in.DstR))
+					if sh == 1 {
+						s.emit1(0xD1)
+						s.emitModRMReg(4, in.DstR)
+					} else {
+						s.emit1(0xC1)
+						s.emitModRMReg(4, in.DstR)
+						s.emit1(sh)
+					}
+				} else if in.Imm >= -128 && in.Imm <= 127 {
+					// imul r64, r64, imm8 (4 bytes instead of 7)
+					s.emit1(rex(true, in.DstR, in.DstR))
+					s.emit1(0x6B)
+					s.emitModRMReg(in.DstR, in.DstR)
+					s.emit1(u8(i8(in.Imm)))
+				} else {
+					s.emit1(rex(true, in.DstR, in.DstR))
+					s.emit1(0x69)
+					s.emitModRMReg(in.DstR, in.DstR)
+					s.emit4(u32(i32(in.Imm)))
+				}
 			}
 		} else if op == MOpCqo {
 			s.emit1(0x48); s.emit1(0x99)
@@ -620,9 +684,15 @@ func (s *State) encodeMInstBody() {
 			if op == MOpShr { ext = 5 } else if op == MOpSar { ext = 7 }
 			s.emit1(rex(true, 0, in.DstR))
 			if in.SrcK == MKImm {
-				s.emit1(0xC1)
-				s.emitModRMReg(ext, in.DstR)
-				s.emit1(u8(in.Imm & 63))
+				sh := u8(in.Imm & 63)
+				if sh == 1 {
+					s.emit1(0xD1)
+					s.emitModRMReg(ext, in.DstR)
+				} else {
+					s.emit1(0xC1)
+					s.emitModRMReg(ext, in.DstR)
+					s.emit1(sh)
+				}
 			} else {
 				s.emit1(0xD3)
 				s.emitModRMReg(ext, in.DstR)
@@ -639,7 +709,11 @@ func (s *State) encodeMInstBody() {
 			if in.DstR >= 4 { s.emit1(rex(false, 0, in.DstR)) }
 			s.emit1(0x0F); s.emit1(0x90 + in.Aux); s.emitModRMReg(0, in.DstR)
 		} else if op == MOpMovzx8 {
-			s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0xB6); s.emitModRMReg(in.DstR, in.SrcR)
+			// movzx r32, r8 zero-extends to 64 bits (3 bytes when DstR < 8 && SrcR < 4!)
+			if in.DstR >= 8 || in.SrcR >= 4 {
+				s.emit1(rex(false, in.DstR, in.SrcR))
+			}
+			s.emit1(0x0F); s.emit1(0xB6); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpPush {
 			if in.SrcR >= 8 { s.emit1(0x41) }
 			s.emit1(0x50 + (in.SrcR & 7))
