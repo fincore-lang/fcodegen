@@ -612,19 +612,53 @@ func emitEntryWrapper(m const *ir.Module, s *State, win64 bool) {
 
 // CompileModule lowers an entire fMIR Module to MInst, applies ISLE peepholes,
 // and encodes native x86-64 machine code ready for LinkELF64 or LinkPE32Plus.
+func assignModuleGlobals(m const *ir.Module, s *State) {
+	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 2048; gi++ {
+		g := m.Globals[gi]
+		sz := m.Types.SizeOf(g.TypeID)
+		if sz < 8 { sz = 8 }
+		if !g.IsMut && g.InitConst > 0 && g.InitConst-1 < m.Strings.StrCount {
+			s.GlobOff[gi] = s.AddRodataAligned(m.Strings.Slice(g.InitConst-1), sz)
+			s.GlobInRodata[gi] = true
+		} else {
+			s.BssLen = (s.BssLen + 7) & ^u32(7)
+			s.GlobOff[gi] = s.BssLen
+			s.GlobInRodata[gi] = false
+			s.BssLen += sz
+		}
+	}
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		gr := m.GlobalRelocs[ri]
+		if gr.GlobalID >= m.GlobalCount || usize(gr.GlobalID) >= 2048 || !s.GlobInRodata[gr.GlobalID] {
+			continue
+		}
+		roOff := s.GlobOff[gr.GlobalID] + gr.Offset
+		if gr.Kind == ir.GRelocGlobal {
+			if gr.Target < m.GlobalCount && usize(gr.Target) < 2048 {
+				if s.GlobInRodata[gr.Target] {
+					s.AddRoFixup(roOff, RoFixRo64, s.GlobOff[gr.Target], gr.Addend)
+				} else {
+					s.AddRoFixup(roOff, RoFixBss64, s.GlobOff[gr.Target], gr.Addend)
+				}
+			}
+		} else if gr.Kind == ir.GRelocFunc {
+			s.AddRoFixup(roOff, RoFixFunc64, gr.Target, gr.Addend)
+		} else if gr.Kind == ir.GRelocStr {
+			if gr.Target < m.Strings.StrCount {
+				strRoOff := s.AddRodataStr(gr.Target, m.Strings.Slice(gr.Target))
+				s.AddRoFixup(roOff, RoFixRo64, strRoOff, gr.Addend)
+			}
+		}
+	}
+}
+
 func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool {
 	s.Reset()
 	lc.Win64 = win64
 	s.FuncCount = m.FuncCount
 
-	// Assign .bss offsets for all module globals + 512B universal aggregate/multi-return buffer
-	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 2048; gi++ {
-		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
-		if sz < 8 { sz = 8 }
-		s.BssLen = (s.BssLen + 7) & ^u32(7)
-		s.GlobOff[gi] = s.BssLen
-		s.BssLen += sz
-	}
+	// Assign .rodata / .bss offsets for all module globals + 512B universal aggregate/multi-return buffer
+	assignModuleGlobals(m, s)
 	s.BssLen = (s.BssLen + 15) & ^u32(15)
 	s.BssRetBuf = s.BssLen
 	s.BssLen += 512
@@ -1341,7 +1375,11 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						lc.emitStoreVal(s, RAX, ins.Dst)
 					}
 				} else if op == ir.OpAddrGlobal && usize(ins.A) < 2048 {
-					s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RAX, Imm: i64(s.GlobOff[ins.A])})
+					if s.GlobInRodata[ins.A] {
+						s.EmitM(MInst{Op: MOpMovRo, DstK: MKReg, DstR: RAX, Imm: i64(s.GlobOff[ins.A])})
+					} else {
+						s.EmitM(MInst{Op: MOpMovBss, DstK: MKReg, DstR: RAX, Imm: i64(s.GlobOff[ins.A])})
+					}
 					lc.emitStoreVal(s, RAX, ins.Dst)
 				} else if op == ir.OpZeroInit {
 					lc.emitLoadVal(s, RDI, ins.A)

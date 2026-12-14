@@ -22,14 +22,8 @@ func StreamBegin(m const *ir.Module, s *State, ss *StreamState, win64 bool) {
 	ss.Win64 = win64
 	ss.RT = RuntimeLabels{}
 
-	// Assign .bss offsets for all module globals + universal aggregate return buffer + proc args
-	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 2048; gi++ {
-		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
-		if sz < 8 { sz = 8 }
-		s.BssLen = (s.BssLen + 7) & ^u32(7)
-		s.GlobOff[gi] = s.BssLen
-		s.BssLen += sz
-	}
+	// Assign .rodata / .bss offsets for all module globals + universal aggregate return buffer + proc args
+	assignModuleGlobals(m, s)
 	s.BssLen = (s.BssLen + 15) & ^u32(15)
 	s.BssRetBuf = s.BssLen
 	s.BssLen += 512

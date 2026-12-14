@@ -392,6 +392,7 @@ func linkPE32PlusCore(s *State, blobs const []byte, extOut []byte, useExt bool) 
 
 	// 6. Copy .rdata section + zero-copy external blobs
 	_ = copy(out[usize(rdataRawOff):usize(rdataRawOff)+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	patchRodataFixups(s, out, usize(rdataRawOff), textVaddr, rdataVaddr, bssVaddr)
 	if s.ExtRoLen > 0 {
 		extBase := usize(rdataRawOff) + usize(roBaseForBlobs)
 		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {

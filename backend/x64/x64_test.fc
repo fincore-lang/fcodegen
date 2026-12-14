@@ -847,3 +847,98 @@ func TestWin64FileSyscallsAndProcessArgs(t *testing.T) {
 		t.Error("PE32+ must not import CreateThread when no thread is spawned")
 	}
 }
+
+func readU64LE(buf const []byte, off usize) u64 {
+	var v u64 = 0
+	for i := usize(0); i < 8; i++ {
+		v |= u64(buf[off+i]) << u64(i*8)
+	}
+	return v
+}
+
+func TestStaticRodataGlobalsAndRelocsELFAndPE(t *testing.T) {
+	m.Reset("rodata_relocs", ir.LayoutX64())
+	empty := [0]u32{}
+	fnHelper := m.AddFunc("helper", empty[:], ir.TyI64)
+	bh := m.AddBlock(fnHelper, ir.HintNone)
+	c7 := m.EmitConstInt(bh, ir.TyI64, 7)
+	m.EmitRet(bh, c7)
+
+	ty8 := m.Types.InternArray(ir.TyU8, 8)
+	ty32 := m.Types.InternArray(ir.TyU8, 32)
+	gBss := m.AddGlobal("mut_bss", ir.TyU64, 0, true, false)
+	gLeaf := m.AddGlobal("ro_leaf", ty8, 0, false, false)
+	gTbl := m.AddGlobal("ro_tbl", ty32, 0, false, false)
+
+	leafBytes := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	var tblBytes [32]byte
+	if !m.SetGlobalInitBytes(gLeaf, leafBytes[:]) || !m.SetGlobalInitBytes(gTbl, tblBytes[:]) {
+		t.Error("SetGlobalInitBytes failed")
+	}
+	sHello := m.Strings.InternStr("hello_ro_reloc")
+	if !m.AddGlobalReloc(gTbl, 0, ir.GRelocStr, sHello, 0) ||
+		!m.AddGlobalReloc(gTbl, 8, ir.GRelocGlobal, gLeaf, 2) ||
+		!m.AddGlobalReloc(gTbl, 16, ir.GRelocGlobal, gBss, 0) ||
+		!m.AddGlobalReloc(gTbl, 24, ir.GRelocFunc, fnHelper, 0) {
+		t.Error("AddGlobalReloc failed")
+	}
+
+	fnMain := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fnMain)
+	bm := m.AddBlock(fnMain, ir.HintNone)
+	pTbl := m.NewVal(ir.TyRawPtr)
+	m.Emit(bm, ir.Inst{Op: ir.OpAddrGlobal, Dst: pTbl, TypeID: ir.TyRawPtr, A: gTbl})
+	c24 := m.EmitConstInt(bm, ir.TyU64, 24)
+	pFnSlot := m.EmitBin(bm, ir.BinAdd, ir.TyRawPtr, pTbl, c24)
+	fnPtr := m.NewVal(ir.TyRawPtr)
+	m.Emit(bm, ir.Inst{Op: ir.OpLoad, Dst: fnPtr, TypeID: ir.TyRawPtr, A: pFnSlot})
+	res := m.NewVal(ir.TyI64)
+	m.Emit(bm, ir.Inst{Op: ir.OpCallIndirect, Dst: res, TypeID: ir.TyI64, A: fnPtr, B: 0, C: 0})
+	m.EmitRet(bm, res)
+
+	vr := ir.ValidateModule(&m)
+	if !vr.OK || vr.ErrorCount != 0 {
+		t.Error("module with static rodata relocs must validate")
+	}
+
+	// 1. Static ELF64
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64(&xSt) {
+		t.Error("ELF64 compile/link failed for static rodata relocs")
+	}
+	if xSt.GlobInRodata[gBss] || !xSt.GlobInRodata[gLeaf] || !xSt.GlobInRodata[gTbl] {
+		t.Error("expected gLeaf and gTbl in .rodata and gBss in .bss")
+	}
+	if xSt.RoFixupCount != 4 {
+		t.Error("expected 4 RoFixups")
+	}
+	roFileOff := (usize(x64.ELFCodeOff) + usize(xSt.CodeLen) + 15) & ^usize(15)
+	roVaddr := x64.ELFBaseVaddr + u64(roFileOff)
+	codeAndRoEnd := roFileOff + usize(xSt.TotalRoLen())
+	bssVaddr := (x64.ELFBaseVaddr + u64(codeAndRoEnd) + 0xFFF) & ^u64(0xFFF)
+	textVaddr := x64.ELFBaseVaddr + x64.ELFCodeOff
+	tblFileOff := roFileOff + usize(xSt.GlobOff[gTbl])
+
+	gotStr := readU64LE(xSt.OutBuf[:], tblFileOff+0)
+	gotLeaf := readU64LE(xSt.OutBuf[:], tblFileOff+8)
+	gotBss := readU64LE(xSt.OutBuf[:], tblFileOff+16)
+	gotFn := readU64LE(xSt.OutBuf[:], tblFileOff+24)
+
+	wantStr := roVaddr + u64(xSt.StrRoOff[sHello]-1)
+	wantLeaf := roVaddr + u64(xSt.GlobOff[gLeaf]) + 2
+	wantBss := bssVaddr + u64(xSt.GlobOff[gBss])
+	wantFn := textVaddr + u64(xSt.Funcs[fnHelper].StartOff)
+	if gotStr != wantStr || gotLeaf != wantLeaf || gotBss != wantBss || gotFn != wantFn {
+		t.Error("ELF64 .rodata relocation values mismatch")
+	}
+
+	// 2. Windows PE32+
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("PE32+ compile/link failed for static rodata relocs")
+	}
+	if xSt.OutLen < 1024 || xSt.OutBuf[0] != 'M' || xSt.OutBuf[1] != 'Z' {
+		t.Error("invalid PE32+ output for static rodata relocs")
+	}
+	if xSt.RoFixupCount != 4 {
+		t.Error("expected 4 RoFixups for PE32+")
+	}
+}

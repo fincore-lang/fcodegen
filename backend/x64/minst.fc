@@ -159,7 +159,19 @@ const (
 	FixDynIat    u8 = 9 // Win64 PE32+ RIP-relative call to dynamic DLL IAT slot DynSyms[Target]
 	FixAbsCode64    u8 = 10 // 64-bit vaddr of raw .text offset (textVaddr + Target)
 	FixAbsExtBlob64 u8 = 11 // 64-bit vaddr of external read-only blob Target in .rodata
+
+	MaxRoFixups usize = 32768
+	RoFixRo64   u8 = 1 // 64-bit vaddr of rodata offset + Addend
+	RoFixBss64  u8 = 2 // 64-bit vaddr of bss offset + Addend
+	RoFixFunc64 u8 = 3 // 64-bit vaddr of fMIR FuncID + Addend
 )
+
+type RoFixup struct {
+	RoOff  u32
+	Kind   u8
+	Target u32
+	Addend i64
+}
 
 type MInst struct {
 	Op   u8
@@ -211,9 +223,12 @@ type State struct {
 	ExtBlobCount  u32
 	ExtRoLen      u32
 	BssLen      u32
-	BssRetBuf   u32
-	BssProcArgs u32
-	GlobOff     [2048]u32
+	BssRetBuf    u32
+	BssProcArgs  u32
+	GlobOff      [2048]u32
+	GlobInRodata [2048]bool
+	RoFixups     [MaxRoFixups]RoFixup
+	RoFixupCount u32
 
 	Labels     [MaxLabels]u32
 	LabelBound [MaxLabels]bool
@@ -277,6 +292,10 @@ func (s *State) Reset() {
 		s.ExtBlobHas[i] = false
 	}
 	s.BssLen = 0
+	for i := usize(0); i < 2048; i++ {
+		s.GlobInRodata[i] = false
+	}
+	s.RoFixupCount = 0
 	s.LabelCount = 1 // 0 reserved
 	s.FixupCount = 0
 	s.FuncCount = 0
@@ -436,6 +455,44 @@ func (s *State) AddRodataStr(strID u32, data const []byte) u32 {
 		s.StrRoOff[strID] = off + 1
 	}
 	return off
+}
+
+func (s *State) AddRodataAligned(data const []byte, totalSz u32) u32 {
+	aligned := (s.RoLen + 7) & ^u32(7)
+	n := u32(len(data))
+	sz := totalSz
+	if n > sz {
+		sz = n
+	}
+	if usize(aligned)+usize(sz) > MaxRoBuf {
+		s.RoOver = true
+		return aligned
+	}
+	for i := s.RoLen; i < aligned; i++ {
+		s.RoBuf[i] = 0
+	}
+	if n > 0 {
+		_ = copy(s.RoBuf[aligned:], data)
+	}
+	for i := n; i < sz; i++ {
+		s.RoBuf[aligned+i] = 0
+	}
+	s.RoLen = aligned + sz
+	return aligned
+}
+
+func (s *State) AddRoFixup(roOff u32, kind u8, target u32, addend i64) {
+	if usize(s.RoFixupCount) >= MaxRoFixups {
+		s.RoOver = true
+		return
+	}
+	s.RoFixups[s.RoFixupCount] = RoFixup{
+		RoOff:  roOff,
+		Kind:   kind,
+		Target: target,
+		Addend: addend,
+	}
+	s.RoFixupCount++
 }
 
 func (s *State) EnsureExtBlob(blobID u32, srcOff u32, ln u32) {

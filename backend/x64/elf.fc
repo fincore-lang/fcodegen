@@ -24,6 +24,27 @@ func put8(buf []byte, off usize, v u64) {
 	put4(buf, off, u32(v)); put4(buf, off+4, u32(v>>32))
 }
 
+func patchRodataFixups(s const *State, out []byte, roFileOff usize, textVaddr u64, roVaddr u64, bssVaddr u64) {
+	for fi := u32(0); fi < s.RoFixupCount; fi++ {
+		fx := s.RoFixups[fi]
+		var val u64 = 0
+		if fx.Kind == RoFixRo64 {
+			val = roVaddr + u64(fx.Target)
+		} else if fx.Kind == RoFixBss64 {
+			val = bssVaddr + u64(fx.Target)
+		} else if fx.Kind == RoFixFunc64 && usize(fx.Target) < MaxFuncs {
+			val = textVaddr + u64(s.Funcs[fx.Target].StartOff)
+		} else {
+			continue
+		}
+		val = u64(i64(val) + fx.Addend)
+		off := roFileOff + usize(fx.RoOff)
+		if off+8 <= len(out) {
+			put8(out, off, val)
+		}
+	}
+}
+
 func putULEB128(buf []byte, pos usize, val u64) usize {
 	for step := u32(0); step < 12; step++ {
 		b := u8(val & 0x7F)
@@ -579,6 +600,7 @@ func linkELF64DynamicCore(s *State, m const *ir.Module, blobs const []byte, extO
 
 	// Copy .rodata + zero-copy external blobs
 	_ = copy(out[usize(roFileOff):usize(roFileOff)+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	patchRodataFixups(s, out, usize(roFileOff), textVaddr, roVaddr, bssVaddr)
 	if s.ExtRoLen > 0 {
 		extBase := usize(roFileOff) + usize(roBaseForBlobs)
 		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {
@@ -706,6 +728,7 @@ func linkELF64StaticCore(s *State, m const *ir.Module, blobs const []byte, extOu
 	}
 	// Copy .rodata + zero-copy external blobs
 	_ = copy(out[roFileOff:roFileOff+usize(s.RoLen)], s.RoBuf[:usize(s.RoLen)])
+	patchRodataFixups(s, out, roFileOff, ELFBaseVaddr+ELFCodeOff, roVaddr, bssVaddr)
 	if s.ExtRoLen > 0 {
 		extBase := roFileOff + usize(roBaseForBlobs)
 		for bi := u32(0); bi < s.ExtBlobCount && bi < 256; bi++ {
