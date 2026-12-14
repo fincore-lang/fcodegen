@@ -1,9 +1,9 @@
 module github.com/fincore-lang/fcodegen
 
-finc 0.50.0
+finc 0.59.0
 
 require (
-	github.com/fincore-lang/fmir v0.3.2
-	github.com/fincore-lang/fsolve v0.2.2
-	github.com/fincore-lang/fverify v0.2.1
+	github.com/fincore-lang/fmir v0.3.5
+	github.com/fincore-lang/fsolve v0.2.3
+	github.com/fincore-lang/fverify v0.3.6
 )
