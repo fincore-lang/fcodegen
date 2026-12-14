@@ -16,6 +16,9 @@ type OptState struct {
 	ConstVal [ir.MaxVals]i64
 	CopyOf   [ir.MaxVals]u32
 	UseCnt   [ir.MaxVals]u32
+	AllocTag [ir.MaxVals]u32 // intra-func tag: non-zero => value derives from local OpAllocLinear candidate index+1
+	BlkVis   [ir.MaxBlocks]u32
+	BlkQ     [ir.MaxBlocks]u32
 }
 
 func (st *OptState) reset(n u32) {
@@ -43,6 +46,310 @@ func isPureRemovable(op u8) bool {
 	return op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpCopy ||
 		op == ir.OpUnary || op == ir.OpCmp || op == ir.OpSelect ||
 		op == ir.OpFieldAddr || op == ir.OpCast
+}
+
+// blockCanReachSelf returns true if block `startRel` lies on a CFG cycle within `fn`.
+func blockCanReachSelf(m const *ir.Module, fn ir.Func, startRel u32, st *OptState, stamp u32) bool {
+	if fn.BlockCount <= 1 || usize(fn.BlockCount) > ir.MaxBlocks {
+		return fn.BlockCount > 1
+	}
+	qh := usize(0)
+	qt := usize(0)
+	pushSucc := func(b u32) bool {
+		if b < fn.BlockStart || b >= fn.BlockStart+fn.BlockCount {
+			return false
+		}
+		rel := b - fn.BlockStart
+		if rel == startRel {
+			return true
+		}
+		if st.BlkVis[rel] != stamp {
+			st.BlkVis[rel] = stamp
+			st.BlkQ[qt] = rel
+			qt++
+		}
+		return false
+	}
+	visitTerm := func(rel u32) bool {
+		blk := m.Blocks[fn.BlockStart+rel]
+		if blk.InstCount == 0 {
+			return false
+		}
+		term := m.Insts[blk.InstStart+blk.InstCount-1]
+		if term.Op == ir.OpBr {
+			return pushSucc(term.A)
+		} else if term.Op == ir.OpCondBr {
+			if pushSucc(term.B) { return true }
+			return pushSucc(term.C)
+		} else if term.Op == ir.OpSwitch {
+			if pushSucc(term.B) { return true }
+			for k := u32(0); k < u32(term.Aux) && term.C+k*2+1 < m.ArgCount; k++ {
+				if pushSucc(m.Args[term.C+k*2+1]) { return true }
+			}
+		}
+		return false
+	}
+	if visitTerm(startRel) {
+		return true
+	}
+	for qh < qt {
+		cur := st.BlkQ[qh]
+		qh++
+		if visitTerm(cur) {
+			return true
+		}
+	}
+	return false
+}
+
+// runLocalAllocElide performs universal, sound intra-procedural heap-allocation optimization:
+//   1. Dead OpAllocLinear DCE: if a fresh allocation is never read and never escapes
+//      (only touched by OpZeroInit / OpStore / OpMemCopy-as-dst / OpDealloc / OpRelease),
+//      all those instructions are rewritten to OpNop.
+//   2. Acyclic Fixed-Size Heap-to-Stack Promotion: if a fresh OpAllocLinear has a constant
+//      byte size in (0, 4096], never escapes the function, is in an acyclic CFG block
+//      (executes at most once per call), and the function contains no SetJmp/ContYield,
+//      it is lowered directly to stack OpAlloca (with matching OpDealloc/OpRelease elided).
+func runLocalAllocElide(m *ir.Module, st *OptState) u32 {
+	var totalOps u32 = 0
+	var bfsStamp u32 = 1
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 { continue }
+
+		// Collect candidate OpAllocLinear instructions in this function (up to 64 per pass).
+		var candIdx [64]u32
+		var candRel [64]u32
+		var candDst [64]u32
+		var candSz  [64]i64
+		var candHasConstSz [64]bool
+		var candEsc [64]bool
+		var candRead [64]bool
+		candCnt := usize(0)
+		hasHazard := false
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpSetJmp || ins.Op == ir.OpLongJmp || ins.Op == ir.OpContYield {
+					hasHazard = true
+				}
+				if ins.Op == ir.OpAllocLinear && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && candCnt < 64 {
+					candIdx[candCnt] = idx
+					candRel[candCnt] = rel
+					candDst[candCnt] = ins.Dst
+					if ins.B != 0 && usize(ins.B) < ir.MaxVals && st.IsConst[ins.B] {
+						candHasConstSz[candCnt] = true
+						candSz[candCnt] = st.ConstVal[ins.B]
+					}
+					candCnt++
+				}
+			}
+		}
+		if candCnt == 0 { continue }
+
+		// Track all SSA values in `fn` and clear their tags cleanly afterward.
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				d := m.Insts[blk.InstStart+ii].Dst
+				if d != 0 && usize(d) < ir.MaxVals { st.AllocTag[d] = 0 }
+			}
+		}
+		for ci := usize(0); ci < candCnt; ci++ {
+			st.AllocTag[candDst[ci]] = u32(ci + 1)
+		}
+
+		// Propagate derived pointer aliases (OpCopy / OpFieldAddr / OpIndexAddr) within `fn`.
+		for prop := u32(0); prop < 4; prop++ {
+			pChanged := false
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					op := ins.Op
+					if (op == ir.OpCopy || op == ir.OpFieldAddr || op == ir.OpIndexAddr) && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && ins.A != 0 && usize(ins.A) < ir.MaxVals {
+						tA := st.AllocTag[ins.A]
+						if tA != 0 && st.AllocTag[ins.Dst] == 0 {
+							st.AllocTag[ins.Dst] = tA
+							pChanged = true
+						}
+					}
+				}
+			}
+			if !pChanged { break }
+		}
+
+		markEscVal := func(v u32) {
+			if v == 0 || usize(v) >= ir.MaxVals { return }
+			if tag := st.AllocTag[v]; tag > 0 && usize(tag-1) < candCnt {
+				candEsc[usize(tag-1)] = true
+			}
+		}
+
+		// Inspect every use of every tagged value in `fn`.
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpNop || op == ir.OpBr || op == ir.OpLoc || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionAlloc || op == ir.OpRegionEnter || op == ir.OpRegionExit {
+					continue
+				}
+				if op == ir.OpCopy || op == ir.OpFieldAddr {
+					continue
+				}
+				if op == ir.OpIndexAddr {
+					markEscVal(ins.B)
+					continue
+				}
+				if op == ir.OpLoad {
+					if ins.A != 0 && usize(ins.A) < ir.MaxVals {
+						if tag := st.AllocTag[ins.A]; tag > 0 && usize(tag-1) < candCnt {
+							candRead[usize(tag-1)] = true
+						}
+					}
+					continue
+				}
+				if op == ir.OpStore {
+					// Storing INTO the allocation (A) is safe; storing the pointer itself (B) escapes!
+					markEscVal(ins.B)
+					continue
+				}
+				if op == ir.OpZeroInit {
+					if ins.Aux != 0 { markEscVal(ins.B) }
+					continue
+				}
+				if op == ir.OpMemCopy {
+					// Destination (A) is a write; source (B) is a read; length (C) escapes if pointer.
+					if ins.B != 0 && usize(ins.B) < ir.MaxVals {
+						if tag := st.AllocTag[ins.B]; tag > 0 && usize(tag-1) < candCnt {
+							candRead[usize(tag-1)] = true
+						}
+					}
+					if ins.Aux == 0 { markEscVal(ins.C) }
+					continue
+				}
+				if op == ir.OpDealloc || op == ir.OpRelease {
+					continue
+				}
+				if op == ir.OpCall || op == ir.OpCallIndirect {
+					if op == ir.OpCallIndirect { markEscVal(ins.A) }
+					for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+						markEscVal(m.Args[ins.B+k])
+					}
+					continue
+				}
+				if op == ir.OpReturn {
+					if ins.Aux == 1 {
+						markEscVal(ins.A)
+					} else if ins.Aux >= 2 {
+						for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+							markEscVal(m.Args[ins.A+k])
+						}
+					}
+					continue
+				}
+				if op == ir.OpSyscall {
+					markEscVal(ins.A)
+					for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+						markEscVal(m.Args[ins.B+k])
+					}
+					continue
+				}
+				if op == ir.OpSwitch {
+					markEscVal(ins.A)
+					for k := u32(0); k < u32(ins.Aux) && ins.C+k*2 < m.ArgCount; k++ {
+						markEscVal(m.Args[ins.C+k*2])
+					}
+					continue
+				}
+				// Any other opcode using a tagged value conservatively marks it escaping!
+				markEscVal(ins.A)
+				markEscVal(ins.B)
+				markEscVal(ins.C)
+			}
+		}
+
+		// Decide action per candidate: 1 = dead DCE, 2 = promote to stack OpAlloca
+		var action [64]u8
+		anyAct := false
+		for ci := usize(0); ci < candCnt; ci++ {
+			if candEsc[ci] { continue }
+			if !candRead[ci] {
+				action[ci] = 1
+				anyAct = true
+			} else if !hasHazard && candHasConstSz[ci] && candSz[ci] > 0 && candSz[ci] <= 4096 && m.Types.TypeCount+4 < ir.MaxTypes {
+				bfsStamp++
+				if !blockCanReachSelf(m, fn, candRel[ci], st, bfsStamp) {
+					action[ci] = 2
+					anyAct = true
+				}
+			}
+		}
+		if anyAct {
+			for ci := usize(0); ci < candCnt; ci++ {
+				if action[ci] == 1 {
+					m.Insts[candIdx[ci]].Op = ir.OpNop
+					m.OptDCE++
+					totalOps++
+				} else if action[ci] == 2 {
+					sz := u32(candSz[ci])
+					var slotTy u32 = ir.TyU64
+					if sz > 8 {
+						slotTy = m.Types.InternArray(ir.TyU8, sz)
+					}
+					old := m.Insts[candIdx[ci]]
+					m.Insts[candIdx[ci]] = ir.Inst{
+						Op:         ir.OpAlloca,
+						Dst:        old.Dst,
+						TypeID:     slotTy,
+						A:          0,
+						B:          0,
+						ProofFlags: old.ProofFlags,
+						File:       old.File,
+						Line:       old.Line,
+					}
+					m.OptFolded++
+					totalOps++
+				}
+			}
+			// Elide dead writes/zeroes for action==1 and matching OpDealloc/OpRelease for action==1|2.
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					op := ins.Op
+					if ins.A == 0 || usize(ins.A) >= ir.MaxVals { continue }
+					tag := st.AllocTag[ins.A]
+					if tag == 0 || usize(tag-1) >= candCnt { continue }
+					act := action[usize(tag-1)]
+					if act == 1 && (op == ir.OpStore || op == ir.OpZeroInit || op == ir.OpMemCopy || op == ir.OpDealloc || op == ir.OpRelease) {
+						m.Insts[idx].Op = ir.OpNop
+						m.OptDCE++
+						totalOps++
+					} else if act == 2 && (op == ir.OpDealloc || op == ir.OpRelease) {
+						m.Insts[idx].Op = ir.OpNop
+						m.OptDCE++
+						totalOps++
+					}
+				}
+			}
+		}
+
+		// Clean up tags for this function
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				d := m.Insts[blk.InstStart+ii].Dst
+				if d != 0 && usize(d) < ir.MaxVals { st.AllocTag[d] = 0 }
+			}
+		}
+	}
+	return totalOps
 }
 
 // OptimizeModule runs bounded fixpoint optimization passes over `m`, recording
@@ -189,6 +496,16 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 		if egCnt > 0 {
 			hNext := m.Fingerprint()
 			_ = m.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h, hNext, egCnt, 0)
+			h = hNext
+			anyRecorded = true
+			changed = true
+		}
+
+		// 4b. Universal Local Non-Escaping Heap-to-Stack & Dead-Alloc DCE
+		allocElideCnt := runLocalAllocElide(m, st)
+		if allocElideCnt > 0 {
+			hNext := m.Fingerprint()
+			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, allocElideCnt, 0)
 			h = hNext
 			anyRecorded = true
 			changed = true

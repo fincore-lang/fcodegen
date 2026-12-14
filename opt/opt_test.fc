@@ -77,3 +77,78 @@ func TestTripleOracleOptimizationPreservesSemantics(t *testing.T) {
 		t.Error("expected continuous valid composable Id[IR] proof path across verify + opt passes")
 	}
 }
+
+func TestUniversalLocalAllocElideAndDeadAllocDCE(t *testing.T) {
+	m.Reset("opt_alloc_elide", ir.LayoutX64())
+	params := [1]u32{ir.TyI64}
+	fid := m.AddFunc("local_boxes", params[:], ir.TyI64)
+	bb := m.AddBlock(fid, ir.HintNone)
+	px := m.FuncParamVal(fid, 0)
+
+	// 1. Non-escaping local box (struct { a, b i64 }): must promote OpAllocLinear -> OpAlloca
+	p1 := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpAllocLinear, Dst: p1, TypeID: ir.TyRawPtr, A: 0, B: m.EmitConstInt(bb, ir.TyI64, 16)})
+	m.Emit(bb, ir.Inst{Op: ir.OpZeroInit, A: p1, B: 16})
+	f8 := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpFieldAddr, Dst: f8, TypeID: ir.TyRawPtr, A: p1, B: 8})
+	val := m.EmitBin(bb, ir.BinAdd, ir.TyI64, px, m.EmitConstInt(bb, ir.TyI64, 7))
+	m.Emit(bb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: f8, B: val})
+	got := m.NewVal(ir.TyI64)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: got, TypeID: ir.TyI64, A: f8})
+
+	// 2. Dead allocation (never read, never escapes): must be eliminated to OpNop
+	pDead := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpAllocLinear, Dst: pDead, TypeID: ir.TyRawPtr, A: 0, B: m.EmitConstInt(bb, ir.TyI64, 32)})
+	m.Emit(bb, ir.Inst{Op: ir.OpZeroInit, A: pDead, B: 32})
+	m.Emit(bb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pDead, B: px})
+	m.EmitRet(bb, got)
+
+	// 3. Soundness control: escaping allocation returned by callee MUST stay OpAllocLinear
+	empty := [0]u32{}
+	fEsc := m.AddFunc("esc_box", empty[:], ir.TyRawPtr)
+	bEsc := m.AddBlock(fEsc, ir.HintNone)
+	pEsc := m.NewVal(ir.TyRawPtr)
+	m.Emit(bEsc, ir.Inst{Op: ir.OpAllocLinear, Dst: pEsc, TypeID: ir.TyRawPtr, A: 0, B: m.EmitConstInt(bEsc, ir.TyI64, 16)})
+	m.EmitRet(bEsc, pEsc)
+
+	args := [1]i64{35}
+	rBefore := vm.Run(&m, fid, args[:], 1000)
+	if !rBefore.OK || rBefore.IntVal != 42 {
+		t.Error("EvalVM before alloc-elide expected 42")
+	}
+
+	opt.OptimizeModule(&m, &optSt)
+
+	rAfter := vm.Run(&m, fid, args[:], 1000)
+	if !rAfter.OK || rAfter.IntVal != 42 {
+		t.Error("EvalVM after alloc-elide must preserve exact value 42")
+	}
+
+	// Count remaining OpAllocLinear per function
+	var remLocal u32 = 0
+	var remEsc u32 = 0
+	fn0 := m.Funcs[fid]
+	for rel := u32(0); rel < fn0.BlockCount; rel++ {
+		blk := m.Blocks[fn0.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			if m.Insts[blk.InstStart+ii].Op == ir.OpAllocLinear { remLocal++ }
+		}
+	}
+	fn1 := m.Funcs[fEsc]
+	for rel := u32(0); rel < fn1.BlockCount; rel++ {
+		blk := m.Blocks[fn1.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			if m.Insts[blk.InstStart+ii].Op == ir.OpAllocLinear { remEsc++ }
+		}
+	}
+	if remLocal != 0 {
+		t.Error("expected 0 remaining OpAllocLinear in local_boxes (1 promoted to OpAlloca, 1 dead DCE'd)")
+	}
+	if remEsc != 1 {
+		t.Error("expected escaping allocation in esc_box to remain OpAllocLinear")
+	}
+	pchk := ir.VerifyProofPath(&m)
+	if !pchk.Valid || pchk.BrokenAt != -1 {
+		t.Error("alloc-elide must produce a valid composable Id[IR] proof path")
+	}
+}
