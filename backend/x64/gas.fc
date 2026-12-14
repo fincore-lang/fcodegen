@@ -9,8 +9,11 @@ package x64 pure
 import "github.com/fincore-lang/fmir/ir"
 
 type GasEmitter struct {
-	phase     u8 // 0=header, 1=.text, 2=.rodata, 3=.bss+footer, 4=done
+	phase     u8 // 0=header, 1=.text, 2=.rodata, 3=.rodata(extblobs), 4=.bss+footer, 5=done
 	pos       u32
+	blobIdx   u32
+	blobPos   u32
+	roCurOff  u32
 	fxOrder   [MaxFixups]u32
 	fxCount   u32
 	fxCursor  u32
@@ -76,12 +79,15 @@ func gasReadU64LE(src const []byte, off usize) u64 {
 func (ge *GasEmitter) Init(s const *State) {
 	ge.phase = 0
 	ge.pos = 0
+	ge.blobIdx = 0
+	ge.blobPos = 0
+	ge.roCurOff = 0
 	ge.fxCount = 0
 	ge.fxCursor = 0
 	ge.entryDone = false
 	for fi := u32(0); fi < s.FixupCount; fi++ {
 		k := s.Fixups[fi].Kind
-		if k == FixAbsRo64 || k == FixAbsBss64 || k == FixAbsFunc64 || k == FixAbsLbl64 || k == FixAbsCode64 {
+		if k == FixAbsRo64 || k == FixAbsExtBlob64 || k == FixAbsBss64 || k == FixAbsFunc64 || k == FixAbsLbl64 || k == FixAbsCode64 {
 			if usize(ge.fxCount) < MaxFixups {
 				ge.fxOrder[ge.fxCount] = fi
 				ge.fxCount++
@@ -113,9 +119,14 @@ func (ge *GasEmitter) Init(s const *State) {
 // NextChunk fills `out` with the next deterministic chunk of GAS assembly text.
 // Returns `(bytesWritten, moreChunks)`. Call repeatedly until `moreChunks == false`.
 func (ge *GasEmitter) NextChunk(s const *State, m const *ir.Module, out []byte) (usize, bool) {
+	var noBlobs [0]byte
+	return ge.NextChunkWithBlobs(s, m, noBlobs[:], out)
+}
+
+func (ge *GasEmitter) NextChunkWithBlobs(s const *State, m const *ir.Module, blobs const []byte, out []byte) (usize, bool) {
 	_ = m
 	lim := len(out)
-	if lim < 256 || ge.phase >= 4 {
+	if lim < 256 || ge.phase >= 5 {
 		return 0, false
 	}
 	p := usize(0)
@@ -151,6 +162,9 @@ func (ge *GasEmitter) NextChunk(s const *State, m const *ir.Module, out []byte) 
 				if fx.Kind == FixAbsRo64 {
 					p = gasPutBytes(out, p, ".L_ro_base+")
 					p = gasPutDecU64(out, p, u64(fx.Target))
+				} else if fx.Kind == FixAbsExtBlob64 && fx.Target < 256 && s.ExtBlobHas[fx.Target] {
+					p = gasPutBytes(out, p, ".L_ro_base+")
+					p = gasPutDecU64(out, p, u64(s.RoBaseForExtBlobs())+u64(s.ExtBlobRoOff[fx.Target]))
 				} else if fx.Kind == FixAbsBss64 {
 					p = gasPutBytes(out, p, ".L_bss_base+")
 					p = gasPutDecU64(out, p, u64(fx.Target))
@@ -211,7 +225,14 @@ func (ge *GasEmitter) NextChunk(s const *State, m const *ir.Module, out []byte) 
 	if ge.phase == 2 {
 		for step := u32(0); step < 65536 && p+160 < lim; step++ {
 			if ge.pos >= s.RoLen {
-				ge.phase = 3
+				ge.roCurOff = s.RoLen
+				ge.blobIdx = 0
+				ge.blobPos = 0
+				if s.ExtRoLen > 0 {
+					ge.phase = 3
+				} else {
+					ge.phase = 4
+				}
 				break
 			}
 			rem := s.RoLen - ge.pos
@@ -240,15 +261,85 @@ func (ge *GasEmitter) NextChunk(s const *State, m const *ir.Module, out []byte) 
 		}
 	}
 
-	if ge.phase == 3 && p+160 < lim {
+	if ge.phase == 3 {
+		extBase := s.RoBaseForExtBlobs()
+		for step := u32(0); step < 65536 && p+160 < lim; step++ {
+			if ge.blobIdx >= s.ExtBlobCount || ge.blobIdx >= 256 {
+				ge.phase = 4
+				break
+			}
+			if !s.ExtBlobHas[ge.blobIdx] {
+				ge.blobIdx++
+				ge.blobPos = 0
+				continue
+			}
+			targetOff := extBase + s.ExtBlobRoOff[ge.blobIdx]
+			if ge.roCurOff < targetOff {
+				pad := targetOff - ge.roCurOff
+				p = gasPutBytes(out, p, ".zero ")
+				p = gasPutDecU64(out, p, u64(pad))
+				p = gasPutBytes(out, p, "\n")
+				ge.roCurOff = targetOff
+				continue
+			}
+			blen := s.ExtBlobLen[ge.blobIdx]
+			srcOff := s.ExtBlobSrcOff[ge.blobIdx]
+			if ge.blobPos >= blen {
+				p = gasPutBytes(out, p, ".byte 0x0\n")
+				ge.roCurOff++
+				ge.blobIdx++
+				ge.blobPos = 0
+				continue
+			}
+			rem := blen - ge.blobPos
+			if rem >= 8 && usize(srcOff+ge.blobPos)+8 <= len(blobs) {
+				nq := rem / 8
+				if nq > 4 { nq = 4 }
+				if usize(srcOff+ge.blobPos)+usize(nq*8) > len(blobs) {
+					nq = u32((len(blobs) - usize(srcOff+ge.blobPos)) / 8)
+				}
+				if nq == 0 {
+					ge.blobPos = blen
+					continue
+				}
+				p = gasPutBytes(out, p, ".quad ")
+				for qi := u32(0); qi < nq; qi++ {
+					if qi > 0 { p = gasPutBytes(out, p, ",") }
+					p = gasPutHexU64(out, p, gasReadU64LE(blobs, usize(srcOff+ge.blobPos+qi*8)))
+				}
+				p = gasPutBytes(out, p, "\n")
+				ge.blobPos += nq * 8
+				ge.roCurOff += nq * 8
+			} else {
+				nEmit := rem
+				if nEmit > 16 { nEmit = 16 }
+				p = gasPutBytes(out, p, ".byte ")
+				for bi := u32(0); bi < nEmit; bi++ {
+					if bi > 0 { p = gasPutBytes(out, p, ",") }
+					var bv u8 = 0
+					idx := usize(srcOff + ge.blobPos + bi)
+					if idx < len(blobs) { bv = blobs[idx] }
+					p = gasPutHexU64(out, p, u64(bv))
+				}
+				p = gasPutBytes(out, p, "\n")
+				ge.blobPos += nEmit
+				ge.roCurOff += nEmit
+			}
+		}
+		if ge.phase == 3 {
+			return p, true
+		}
+	}
+
+	if ge.phase == 4 && p+160 < lim {
 		p = gasPutBytes(out, p, "\n.section .bss\n.balign 16\n.L_bss_base:\n.skip ")
 		bss := s.BssLen
 		if bss == 0 { bss = 16 }
 		p = gasPutDecU64(out, p, u64(bss))
 		p = gasPutBytes(out, p, "\n.section .note.GNU-stack,\"\",@progbits\n")
-		ge.phase = 4
+		ge.phase = 5
 		return p, false
 	}
 
-	return p, ge.phase < 4
+	return p, ge.phase < 5
 }
