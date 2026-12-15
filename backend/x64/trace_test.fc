@@ -1,0 +1,79 @@
+package x64_test
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+)
+
+func TestMInstTraceFibLoop(t *testing.T) {
+	// Compute fib(10) = 55 in RAX using RAX=a(0), RBX=b(1), RCX=n(10), RDX=tmp
+	var prog [13]x64.MInst
+	prog[0] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 0}
+	prog[1] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RBX, SrcK: x64.MKImm, Imm: 1}
+	prog[2] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RCX, SrcK: x64.MKImm, Imm: 10}
+	prog[3] = x64.MInst{Op: x64.MOpLabel, Imm: 1}
+	prog[4] = x64.MInst{Op: x64.MOpCmp, DstK: x64.MKReg, DstR: x64.RCX, SrcK: x64.MKImm, Imm: 0}
+	prog[5] = x64.MInst{Op: x64.MOpJcc, Aux: x64.CCLE, SrcK: x64.MKLbl, Imm: 2}
+	prog[6] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RDX, SrcK: x64.MKReg, SrcR: x64.RAX}
+	prog[7] = x64.MInst{Op: x64.MOpAdd, DstK: x64.MKReg, DstR: x64.RDX, SrcK: x64.MKReg, SrcR: x64.RBX}
+	prog[8] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKReg, SrcR: x64.RBX}
+	prog[9] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RBX, SrcK: x64.MKReg, SrcR: x64.RDX}
+	prog[10] = x64.MInst{Op: x64.MOpSub, DstK: x64.MKReg, DstR: x64.RCX, SrcK: x64.MKImm, Imm: 1}
+	prog[11] = x64.MInst{Op: x64.MOpJmp, SrcK: x64.MKLbl, Imm: 1}
+	prog[12] = x64.MInst{Op: x64.MOpLabel, Imm: 2}
+
+	var init [16]u64
+	tr := x64.ExecMInstTrace(prog[:], init, 256)
+	t.Assert(tr.Halted && !tr.Trapped, "expected fib loop to halt cleanly")
+	t.Assert(tr.FinalRegs[x64.RAX] == 55, "expected fib(10) == 55 in RAX")
+}
+
+func TestMInstTracePredictDiffPinpointsFirstDivergence(t *testing.T) {
+	// Expected program: RAX = (10 + 5) * 3 - 4 = 41
+	var exp [5]x64.MInst
+	exp[0] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 10}
+	exp[1] = x64.MInst{Op: x64.MOpAdd, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 5}
+	exp[2] = x64.MInst{Op: x64.MOpImul, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 3}
+	exp[3] = x64.MInst{Op: x64.MOpSub, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 4}
+	exp[4] = x64.MInst{Op: x64.MOpRet}
+
+	// Buggy program: step 3 uses Add instead of Sub -> RAX = 49 instead of 41
+	var bug [5]x64.MInst
+	for i := usize(0); i < 5; i++ { bug[i] = exp[i] }
+	bug[3] = x64.MInst{Op: x64.MOpAdd, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 4}
+
+	var init [16]u64
+	trExp := x64.ExecMInstTrace(exp[:], init, 64)
+	trBug := x64.ExecMInstTrace(bug[:], init, 64)
+
+	// Self-diff must match 100%
+	dSame := x64.DiffMInstTrace(&trExp, &trExp)
+	t.Assert(dSame.Match && dSame.Reason == x64.DiffOk, "self-diff must match")
+
+	// Diff against buggy stream must pinpoint step 3, RAX, expected=41, actual=49
+	d := x64.DiffMInstTrace(&trExp, &trBug)
+	t.Assert(!d.Match && d.Reason == x64.DiffReg, "expected DiffReg mismatch")
+	t.Assert(d.StepIdx == 3 && d.PC == 3, "expected divergence at exact step/PC 3")
+	t.Assert(d.MismatchReg == x64.RAX, "expected divergence in RAX")
+	t.Assert(d.ExpectedVal == 41 && d.ActualVal == 49, "expected 41 vs 49")
+}
+
+func TestMInstTraceFinalRegEquivalenceAcrossPeephole(t *testing.T) {
+	// Unoptimized: mov rax, 0; add rax, 7; ret
+	var unopt [3]x64.MInst
+	unopt[0] = x64.MInst{Op: x64.MOpMov, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 0}
+	unopt[1] = x64.MInst{Op: x64.MOpAdd, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 7}
+	unopt[2] = x64.MInst{Op: x64.MOpRet}
+
+	// Peephole-optimized: xor rax, rax; add rax, 7; ret
+	var opt [3]x64.MInst
+	opt[0] = x64.MInst{Op: x64.MOpXor, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKReg, SrcR: x64.RAX}
+	opt[1] = x64.MInst{Op: x64.MOpAdd, DstK: x64.MKReg, DstR: x64.RAX, SrcK: x64.MKImm, Imm: 7}
+	opt[2] = x64.MInst{Op: x64.MOpRet}
+
+	var init [16]u64
+	t1 := x64.ExecMInstTrace(unopt[:], init, 32)
+	t2 := x64.ExecMInstTrace(opt[:], init, 32)
+	d := x64.DiffMInstFinalRegs(&t1, &t2)
+	t.Assert(d.Match && t2.FinalRegs[x64.RAX] == 7, "peephole rewrite must preserve final registers")
+}

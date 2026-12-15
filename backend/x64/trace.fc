@@ -1,0 +1,333 @@
+// Instruction-Level MInst Trace & `--predict` Diff Engine (`backend/x64/trace.fc`).
+//
+// Roadmap 14.5: Executes a stream of x86-64 `MInst` instructions on a deterministic
+// architectural state (16 GP registers, flags, and virtual stack frame), recording
+// per-instruction register snapshots (`MInstTrace`), and provides `DiffMInstTrace`
+// to pinpoint the exact first diverging instruction/register when debugging
+// `fcodegen` lowering or peephole regressions.
+package x64 pure
+
+const (
+	TraceMaxSteps usize = 256
+	TraceStackQ   usize = 256 // 2 KiB virtual stack (256 x 8-byte slots)
+
+	FlagZF u8 = 1 << 0
+	FlagSF u8 = 1 << 1
+	FlagCF u8 = 1 << 2
+	FlagOF u8 = 1 << 3
+
+	DiffOk         u8 = 0
+	DiffLength     u8 = 1
+	DiffPC         u8 = 2
+	DiffReg        u8 = 3
+	DiffFlags      u8 = 4
+	DiffFinalState u8 = 5
+)
+
+type TraceStep struct {
+	PC    u32
+	Op    u8
+	Flags u8
+	Regs  [16]u64
+}
+
+type MInstTrace struct {
+	Steps      [TraceMaxSteps]TraceStep
+	StepCount  u32
+	FinalRegs  [16]u64
+	FinalFlags u8
+	Halted     bool
+	Trapped    bool
+}
+
+type TraceDiff struct {
+	Match       bool
+	Reason      u8
+	StepIdx     u32
+	PC          u32
+	Op          u8
+	MismatchReg u8
+	ExpectedVal u64
+	ActualVal   u64
+}
+
+func traceEvalCC(flags u8, cc u8) bool {
+	zf := (flags & FlagZF) != 0
+	sf := (flags & FlagSF) != 0
+	cf := (flags & FlagCF) != 0
+	of := (flags & FlagOF) != 0
+	if cc == CCE { return zf }
+	if cc == CCNE { return !zf }
+	if cc == CCB { return cf }
+	if cc == CCAE { return !cf }
+	if cc == CCBE { return cf || zf }
+	if cc == CCA { return !cf && !zf }
+	if cc == CCL { return sf != of }
+	if cc == CCGE { return sf == of }
+	if cc == CCLE { return zf || (sf != of) }
+	if cc == CCG { return !zf && (sf == of) }
+	return false
+}
+
+func traceComputeSubFlags(a u64, b u64) u8 {
+	r := a - b
+	var f u8 = 0
+	if r == 0 { f |= FlagZF }
+	if (r & (u64(1) << 63)) != 0 { f |= FlagSF }
+	if a < b { f |= FlagCF }
+	// Signed overflow on a - b: sign(a) != sign(b) && sign(r) != sign(a)
+	sa := (a >> 63) & 1
+	sb := (b >> 63) & 1
+	sr := (r >> 63) & 1
+	if sa != sb && sr != sa { f |= FlagOF }
+	return f
+}
+
+func traceComputeLogicFlags(r u64) u8 {
+	var f u8 = 0
+	if r == 0 { f |= FlagZF }
+	if (r & (u64(1) << 63)) != 0 { f |= FlagSF }
+	return f
+}
+
+func traceStackIdx(addr u64) (usize, bool) {
+	// Virtual stack base = 0x100000, size = TraceStackQ * 8 bytes.
+	if addr < 0x100000 { return 0, false }
+	off := addr - 0x100000
+	if (off & 7) != 0 { return 0, false }
+	idx := usize(off >> 3)
+	if idx >= TraceStackQ { return 0, false }
+	return idx, true
+}
+
+func traceFindLabel(insts const []MInst, lbl i64) (u32, bool) {
+	for i := usize(0); i < len(insts); i++ {
+		if insts[i].Op == MOpLabel && insts[i].Imm == lbl {
+			return u32(i), true
+		}
+	}
+	return 0, false
+}
+
+// ExecMInstTrace interprets `insts` for up to `maxSteps` steps, recording per-step
+// architectural register and flag snapshots.
+func ExecMInstTrace(insts const []MInst, initRegs [16]u64, maxSteps u32) MInstTrace {
+	var tr MInstTrace
+	var regs [16]u64
+	var stack [TraceStackQ]u64
+	for i := usize(0); i < 16; i++ {
+		regs[i] = initRegs[i]
+	}
+	if regs[RSP] == 0 {
+		regs[RSP] = 0x100000 + u64(TraceStackQ-16)*8
+	}
+	if regs[RBP] == 0 {
+		regs[RBP] = regs[RSP]
+	}
+	var flags u8 = 0
+	var pc u32 = 0
+	limit := maxSteps
+	if usize(limit) > TraceMaxSteps { limit = u32(TraceMaxSteps) }
+
+	for step := u32(0); step < limit; step++ {
+		if usize(pc) >= len(insts) {
+			tr.Halted = true
+			break
+		}
+		in := insts[pc]
+		op := in.Op
+		nextPC := pc + 1
+
+		if op == MOpNop || op == MOpLabel {
+			// Architectural no-op
+		} else if op == MOpMov {
+			var sv u64 = 0
+			if in.SrcK == MKReg {
+				sv = regs[in.SrcR&15]
+			} else if in.SrcK == MKImm {
+				sv = u64(in.Imm)
+			} else if in.SrcK == MKFrame {
+				addr := u64(i64(regs[RBP]) + i64(in.Disp))
+				if si, ok := traceStackIdx(addr); ok { sv = stack[si] }
+			} else if in.SrcK == MKMem {
+				addr := u64(i64(regs[in.SrcR&15]) + i64(in.Disp))
+				if si, ok := traceStackIdx(addr); ok { sv = stack[si] }
+			}
+			if in.DstK == MKReg {
+				regs[in.DstR&15] = sv
+			} else if in.DstK == MKFrame {
+				addr := u64(i64(regs[RBP]) + i64(in.Disp))
+				if si, ok := traceStackIdx(addr); ok { stack[si] = sv }
+			} else if in.DstK == MKMem {
+				addr := u64(i64(regs[in.DstR&15]) + i64(in.Disp))
+				if si, ok := traceStackIdx(addr); ok { stack[si] = sv }
+			}
+		} else if op == MOpLea {
+			if in.DstK == MKReg {
+				base := regs[RBP]
+				if in.SrcK == MKMem { base = regs[in.SrcR&15] }
+				regs[in.DstR&15] = u64(i64(base) + i64(in.Disp))
+			}
+		} else if op == MOpAdd || op == MOpSub || op == MOpAnd || op == MOpOr || op == MOpXor || op == MOpImul {
+			dr := in.DstR & 15
+			a := regs[dr]
+			var b u64 = 0
+			if in.SrcK == MKImm { b = u64(in.Imm) } else { b = regs[in.SrcR&15] }
+			var r u64 = a
+			if op == MOpAdd {
+				r = a + b
+				flags = traceComputeLogicFlags(r)
+			} else if op == MOpSub {
+				r = a - b
+				flags = traceComputeSubFlags(a, b)
+			} else if op == MOpAnd {
+				r = a & b
+				flags = traceComputeLogicFlags(r)
+			} else if op == MOpOr {
+				r = a | b
+				flags = traceComputeLogicFlags(r)
+			} else if op == MOpXor {
+				r = a ^ b
+				flags = traceComputeLogicFlags(r)
+			} else if op == MOpImul {
+				r = u64(i64(a) * i64(b))
+				flags = traceComputeLogicFlags(r)
+			}
+			regs[dr] = r
+		} else if op == MOpShl || op == MOpShr || op == MOpSar {
+			dr := in.DstR & 15
+			var sh u64 = 0
+			if in.SrcK == MKImm { sh = u64(in.Imm) & 63 } else { sh = regs[RCX] & 63 }
+			if op == MOpShl {
+				regs[dr] = regs[dr] << sh
+			} else if op == MOpShr {
+				regs[dr] = regs[dr] >> sh
+			} else {
+				regs[dr] = u64(i64(regs[dr]) >> sh)
+			}
+			flags = traceComputeLogicFlags(regs[dr])
+		} else if op == MOpNeg {
+			dr := in.DstR & 15
+			regs[dr] = u64(-i64(regs[dr]))
+			flags = traceComputeLogicFlags(regs[dr])
+		} else if op == MOpNot {
+			dr := in.DstR & 15
+			regs[dr] = ^regs[dr]
+		} else if op == MOpCqo {
+			if i64(regs[RAX]) < 0 { regs[RDX] = ^u64(0) } else { regs[RDX] = 0 }
+		} else if op == MOpIdiv {
+			d := i64(regs[in.SrcR&15])
+			if d == 0 { tr.Trapped = true; break }
+			q := i64(regs[RAX]) / d
+			rem := i64(regs[RAX]) % d
+			regs[RAX] = u64(q)
+			regs[RDX] = u64(rem)
+		} else if op == MOpDiv {
+			d := regs[in.SrcR&15]
+			if d == 0 { tr.Trapped = true; break }
+			regs[RAX] = regs[RAX] / d
+			regs[RDX] = regs[RAX] % d
+		} else if op == MOpCmp {
+			a := regs[in.DstR&15]
+			var b u64 = 0
+			if in.SrcK == MKImm { b = u64(in.Imm) } else { b = regs[in.SrcR&15] }
+			flags = traceComputeSubFlags(a, b)
+		} else if op == MOpTest {
+			a := regs[in.DstR&15]
+			var b u64 = 0
+			if in.SrcK == MKImm { b = u64(in.Imm) } else { b = regs[in.SrcR&15] }
+			flags = traceComputeLogicFlags(a & b)
+		} else if op == MOpSetcc {
+			dr := in.DstR & 15
+			var bit u64 = 0
+			if traceEvalCC(flags, in.Aux) { bit = 1 }
+			regs[dr] = (regs[dr] & ^u64(0xFF)) | bit
+		} else if op == MOpMovzx8 {
+			regs[in.DstR&15] = regs[in.SrcR&15] & 0xFF
+		} else if op == MOpPush {
+			regs[RSP] -= 8
+			if si, ok := traceStackIdx(regs[RSP]); ok {
+				stack[si] = regs[in.SrcR&15]
+			}
+		} else if op == MOpPop {
+			if si, ok := traceStackIdx(regs[RSP]); ok {
+				regs[in.DstR&15] = stack[si]
+			}
+			regs[RSP] += 8
+		} else if op == MOpJmp {
+			if tgt, ok := traceFindLabel(insts, in.Imm); ok {
+				nextPC = tgt
+			} else {
+				tr.Trapped = true; break
+			}
+		} else if op == MOpJcc {
+			if traceEvalCC(flags, in.Aux) {
+				if tgt, ok := traceFindLabel(insts, in.Imm); ok {
+					nextPC = tgt
+				} else {
+					tr.Trapped = true; break
+				}
+			}
+		} else if op == MOpRet {
+			tr.Steps[tr.StepCount] = TraceStep{PC: pc, Op: op, Flags: flags, Regs: regs}
+			tr.StepCount++
+			tr.Halted = true
+			break
+		} else if op == MOpUd2 {
+			tr.Trapped = true
+			break
+		}
+
+		tr.Steps[tr.StepCount] = TraceStep{PC: pc, Op: op, Flags: flags, Regs: regs}
+		tr.StepCount++
+		pc = nextPC
+	}
+
+	tr.FinalRegs = regs
+	tr.FinalFlags = flags
+	return tr
+}
+
+// DiffMInstTrace compares an expected (`--predict`) trace against an actual trace
+// instruction-by-instruction, returning the exact first point of divergence.
+func DiffMInstTrace(expected const *MInstTrace, actual const *MInstTrace) TraceDiff {
+	n := expected.StepCount
+	if actual.StepCount < n { n = actual.StepCount }
+	for i := u32(0); i < n; i++ {
+		es := expected.Steps[i]
+		as := actual.Steps[i]
+		if es.PC != as.PC {
+			return TraceDiff{Match: false, Reason: DiffPC, StepIdx: i, PC: as.PC, Op: as.Op, ExpectedVal: u64(es.PC), ActualVal: u64(as.PC)}
+		}
+		for r := u8(0); r < 16; r++ {
+			if es.Regs[r] != as.Regs[r] {
+				return TraceDiff{Match: false, Reason: DiffReg, StepIdx: i, PC: as.PC, Op: as.Op, MismatchReg: r, ExpectedVal: es.Regs[r], ActualVal: as.Regs[r]}
+			}
+		}
+		if es.Flags != as.Flags {
+			return TraceDiff{Match: false, Reason: DiffFlags, StepIdx: i, PC: as.PC, Op: as.Op, ExpectedVal: u64(es.Flags), ActualVal: u64(as.Flags)}
+		}
+	}
+	if expected.StepCount != actual.StepCount {
+		return TraceDiff{Match: false, Reason: DiffLength, StepIdx: n, ExpectedVal: u64(expected.StepCount), ActualVal: u64(actual.StepCount)}
+	}
+	return TraceDiff{Match: true, Reason: DiffOk}
+}
+
+// DiffMInstFinalRegs compares only final architectural register states (useful for
+// verifying semantic equivalence across peephole rewrites with different step counts).
+func DiffMInstFinalRegs(expected const *MInstTrace, actual const *MInstTrace) TraceDiff {
+	for r := u8(0); r < 16; r++ {
+		if expected.FinalRegs[r] != actual.FinalRegs[r] {
+			return TraceDiff{
+				Match:       false,
+				Reason:      DiffFinalState,
+				StepIdx:     actual.StepCount,
+				MismatchReg: r,
+				ExpectedVal: expected.FinalRegs[r],
+				ActualVal:   actual.FinalRegs[r],
+			}
+		}
+	}
+	return TraceDiff{Match: true, Reason: DiffOk}
+}
