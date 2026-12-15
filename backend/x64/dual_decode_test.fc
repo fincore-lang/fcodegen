@@ -1,0 +1,143 @@
+package x64
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func TestDualDecoderGPAndALU(t *testing.T) {
+	region r {
+		st := r.Alloc[State]()
+		var ins [24]MInst
+		n := usize(0)
+		ins[n] = MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP}; n++
+		ins[n] = MInst{Op: MOpPush, SrcK: MKReg, SrcR: R15}; n++
+		ins[n] = MInst{Op: MOpMov, DstK: MKReg, DstR: RBP, SrcK: MKReg, SrcR: RSP}; n++
+		ins[n] = MInst{Op: MOpMov, DstK: MKReg, DstR: R12, SrcK: MKReg, SrcR: R8}; n++
+		ins[n] = MInst{Op: MOpMov, DstK: MKReg, DstR: R9, SrcK: MKImm, Imm: 0x123456789ABCDEF0}; n++
+		ins[n] = MInst{Op: MOpAdd, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: R11}; n++
+		ins[n] = MInst{Op: MOpSub, DstK: MKReg, DstR: R14, SrcK: MKReg, SrcR: RCX}; n++
+		ins[n] = MInst{Op: MOpAnd, DstK: MKReg, DstR: RDX, SrcK: MKReg, SrcR: R9}; n++
+		ins[n] = MInst{Op: MOpOr, DstK: MKReg, DstR: RSI, SrcK: MKReg, SrcR: R15}; n++
+		ins[n] = MInst{Op: MOpXor, DstK: MKReg, DstR: R8, SrcK: MKReg, SrcR: R8}; n++
+		ins[n] = MInst{Op: MOpImul, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: R10}; n++
+		ins[n] = MInst{Op: MOpShl, DstK: MKReg, DstR: RAX, SrcK: MKImm, Imm: 5}; n++
+		ins[n] = MInst{Op: MOpShr, DstK: MKReg, DstR: R11, SrcK: MKReg, SrcR: RCX}; n++
+		ins[n] = MInst{Op: MOpSar, DstK: MKReg, DstR: RDX, SrcK: MKImm, Imm: 3}; n++
+		ins[n] = MInst{Op: MOpNeg, DstK: MKReg, DstR: R12}; n++
+		ins[n] = MInst{Op: MOpNot, DstK: MKReg, DstR: RAX}; n++
+		ins[n] = MInst{Op: MOpCqo}; n++
+		ins[n] = MInst{Op: MOpIdiv, SrcK: MKReg, SrcR: R9}; n++
+		ins[n] = MInst{Op: MOpDiv, SrcK: MKReg, SrcR: R10}; n++
+		ins[n] = MInst{Op: MOpCmp, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: R15}; n++
+		ins[n] = MInst{Op: MOpTest, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: RAX}; n++
+		ins[n] = MInst{Op: MOpPop, DstK: MKReg, DstR: R15}; n++
+		ins[n] = MInst{Op: MOpPop, DstK: MKReg, DstR: RBP}; n++
+		ins[n] = MInst{Op: MOpRet}; n++
+		rep := DualDecodeVerifyMInsts(st, ins[:n])
+		if !rep.OK { t.Fail() }
+	}
+}
+
+func TestDualDecoderMemoryAndDisp(t *testing.T) {
+	region r {
+		st := r.Alloc[State]()
+		var ins [12]MInst
+		n := usize(0)
+		ins[n] = MInst{Op: MOpMov, DstK: MKReg, DstR: RAX, SrcK: MKFrame, Disp: -8}; n++
+		ins[n] = MInst{Op: MOpMov, DstK: MKFrame, Disp: -256, SrcK: MKReg, SrcR: R13}; n++
+		ins[n] = MInst{Op: MOpLea, DstK: MKReg, DstR: RDI, SrcK: MKFrame, Disp: -64}; n++
+		ins[n] = MInst{Op: MOpLea, DstK: MKReg, DstR: R10, SrcK: MKMem, SrcR: R12, Disp: 16}; n++
+		ins[n] = MInst{Op: MOpLoadW, Aux: 1, DstK: MKReg, DstR: RAX, SrcK: MKMem, SrcR: R12, Disp: 0}; n++
+		ins[n] = MInst{Op: MOpLoadW, Aux: 4, Pad: 1, DstK: MKReg, DstR: R11, SrcK: MKMem, SrcR: R13, Disp: 4}; n++
+		ins[n] = MInst{Op: MOpStoreW, Aux: 2, DstK: MKMem, DstR: R12, Disp: 8, SrcK: MKReg, SrcR: R9}; n++
+		ins[n] = MInst{Op: MOpStoreW, Aux: 8, DstK: MKMem, DstR: RDI, Disp: 16, SrcK: MKReg, SrcR: R14}; n++
+		rep := DualDecodeVerifyMInsts(st, ins[:n])
+		if !rep.OK { t.Fail() }
+	}
+}
+
+func TestDualDecoderSSEAndFP(t *testing.T) {
+	region r {
+		st := r.Alloc[State]()
+		var ins [18]MInst
+		n := usize(0)
+		ins[n] = MInst{Op: MOpMovToXmm, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: RAX}; n++
+		ins[n] = MInst{Op: MOpMovFromXmm, DstK: MKReg, DstR: R11, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpAddSD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpSubSD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpMulSD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpDivSD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpAddSS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpSubSS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpMulSS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpDivSS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpUcomiSD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpUcomiSS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpCvtSI2SD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: RAX}; n++
+		ins[n] = MInst{Op: MOpCvtTSD2SI, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: 0}; n++
+		ins[n] = MInst{Op: MOpCvtSD2SS, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		ins[n] = MInst{Op: MOpCvtSS2SD, DstK: MKReg, DstR: 0, SrcK: MKReg, SrcR: 1}; n++
+		rep := DualDecodeVerifyMInsts(st, ins[:n])
+		if !rep.OK { t.Fail() }
+	}
+}
+
+func TestDualDecoderControlAndMisc(t *testing.T) {
+	region r {
+		st := r.Alloc[State]()
+		var ins [12]MInst
+		n := usize(0)
+		ins[n] = MInst{Op: MOpSetcc, Aux: CCL, DstK: MKReg, DstR: RAX}; n++
+		ins[n] = MInst{Op: MOpSetcc, Aux: CCNE, DstK: MKReg, DstR: R9}; n++
+		ins[n] = MInst{Op: MOpMovzx8, DstK: MKReg, DstR: RAX, SrcK: MKReg, SrcR: RAX}; n++
+		ins[n] = MInst{Op: MOpJmp, SrcK: MKLbl, Imm: 1}; n++
+		ins[n] = MInst{Op: MOpJcc, Aux: CCGE, SrcK: MKLbl, Imm: 1}; n++
+		ins[n] = MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: R11}; n++
+		ins[n] = MInst{Op: MOpJmpReg, SrcK: MKReg, SrcR: RAX}; n++
+		ins[n] = MInst{Op: MOpSyscall}; n++
+		ins[n] = MInst{Op: MOpUd2}; n++
+		ins[n] = MInst{Op: MOpRepMovsb}; n++
+		ins[n] = MInst{Op: MOpRepStosb}; n++
+		rep := DualDecodeVerifyMInsts(st, ins[:n])
+		if !rep.OK { t.Fail() }
+	}
+}
+
+func TestDualDecoderFailClosedOnCorruptedREX(t *testing.T) {
+	var buf [3]byte
+	buf[0] = 0x49 // REX.W|REX.B (missing REX.R!)
+	buf[1] = 0x01
+	buf[2] = 0xC8
+	d := DecodeX64Inst(buf[:], 0)
+	if !d.Valid || d.Length != 3 { t.Fail() }
+	var decs [1]DecodedX64
+	decs[0] = d
+	ins := MInst{Op: MOpAdd, DstK: MKReg, DstR: R8, SrcK: MKReg, SrcR: R9}
+	reason := checkMInstMatch(ins, decs[:], 1)
+	if reason != 4 { t.Fail() }
+}
+
+func TestDualDecoderCompiledModuleStream(t *testing.T) {
+	region r {
+		m := r.Alloc[ir.Module]()
+		m.Reset("dual_decode_mod", ir.LayoutX64())
+		pTys := [2]u32{ir.TyI64, ir.TyI64}
+		fid := m.AddFunc("sum_loop", pTys[:], ir.TyI64)
+		b0 := m.AddBlock(fid, ir.HintNone)
+		a := m.FuncParamVal(fid, 0)
+		b := m.FuncParamVal(fid, 1)
+		s := m.NewVal(ir.TyI64)
+		m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: s, TypeID: ir.TyI64, A: a, B: b})
+		m.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 1, A: s, TypeID: ir.TyI64})
+
+		st := r.Alloc[State]()
+		lc := r.Alloc[LowerCtx]()
+		if !CompileModule(m, st, lc, false) {
+			t.Fail()
+			return
+		}
+		ok, cnt := VerifyDecodedCodeStream(st.Code[:st.CodeLen])
+		if !ok || cnt == 0 { t.Fail() }
+	}
+}
