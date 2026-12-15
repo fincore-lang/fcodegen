@@ -39,10 +39,17 @@ const (
 	RT4   u8 = 29
 	RT5   u8 = 30
 	RT6   u8 = 31
+	RS11  u8 = 27 // current continuation (Cont*) of the running fiber, 0 outside fibers
+	RENV  u8 = 31 // closure environment passed to an indirect call (read by OpClosureEnv)
+	RA1   u8 = 11
+	RA2   u8 = 12
+	RA3   u8 = 13
 
 	FixJAL   u8 = 1 // JAL x0, lbl (unconditional jump)
 	FixBNE   u8 = 2 // BNE rs1, x0, lbl
 	FixCall  u8 = 3 // JAL ra, funcID
+	FixCallLbl u8 = 4 // JAL ra, label (runtime routine)
+	FixAddr    u8 = 5 // AUIPC rd + ADDI rd: address of funcID (pc-relative)
 )
 
 type State struct {
@@ -63,6 +70,9 @@ type State struct {
 	ValBase    u32
 	NeedRegion  bool
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
+	LblContStart  u32 // runtime routines for OpContStart/Yield/Resume with Aux == 1
+	LblContYield  u32
+	LblContResume u32
 }
 
 func (s *State) Reset() {
@@ -72,6 +82,9 @@ func (s *State) Reset() {
 	s.FixCount = 0
 	s.NeedRegion = false
 	s.RegionBytes = 0
+	s.LblContStart = 0
+	s.LblContYield = 0
+	s.LblContResume = 0
 }
 
 func (s *State) emit32(w u32) {
@@ -154,6 +167,12 @@ func (s *State) xori(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 4, rd, 0x
 func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x13)) }
 func (s *State) ret() { s.emit32(encI(0, RRA, 0, RZero, 0x67)) } // JALR x0, 0(ra)
 func (s *State) ecall() { s.emit32(0x00000073) }
+func (s *State) andi(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 7, rd, 0x13)) }
+func (s *State) jalr(rd u8, rs1 u8) { s.emit32(encI(0, rs1, 0, rd, 0x67)) }
+func (s *State) mv(rd u8, rs u8) { s.addi(rd, rs, 0) }
+func (s *State) jalLbl(lbl u32) { s.addFix(FixCallLbl, lbl, 0); s.emit32(0x6F) }
+func (s *State) jLbl(lbl u32) { s.addFix(FixJAL, lbl, 0); s.emit32(0x6F) }
+func (s *State) bnezLbl(rs u8, lbl u32) { s.addFix(FixBNE, lbl, rs); s.emit32(0x63) }
 
 func (s *State) loadImm(rd u8, val i64) {
 	if val >= -2048 && val <= 2047 {
@@ -173,6 +192,99 @@ func (s const *State) offOf(v u32) i32 {
 	idx := usize(v - s.ValBase)
 	if idx >= 1024 { return 16 }
 	return i32(s.ValOff[idx])
+}
+
+// valSlotBytes is the frame slot size of value v: its type size rounded up to 8 bytes
+// (16 for a closure or a string, 24 for a slice).
+func valSlotBytes(m const *ir.Module, v u32) u32 {
+	if v == 0 || v >= m.ValCount { return 8 }
+	n := m.Types.SizeOf(m.ValType[v])
+	if n < 8 { return 8 }
+	if n > 64 { return 8 } // larger aggregates live behind pointers
+	return (n + 7) & ^u32(7)
+}
+
+func (s *State) ensureContRuntime() {
+	if s.LblContStart != 0 { return }
+	s.LblContStart = s.newLabel()
+	s.LblContYield = s.newLabel()
+	s.LblContResume = s.newLabel()
+}
+
+// emitContRuntime emits the fiber switch routines for OpContStart/Yield/Resume (Aux == 1).
+// Cont layout (as in x64): +0 parent sp, +8 fiber sp, +16 state (0 running, 1 suspended,
+// 2 done), +24 op, +32 arg0, +40 arg1. Compiled code keeps values in frame slots, so a
+// switch saves only ra and s11 (the current Cont) on the stack and swaps sp.
+func (s *State) emitContRuntime() {
+	// start(a0=cont, a1=stackTop, a2=fnPtr, a3=env) -> a0 = op of the first yield, 0 when done
+	s.bindLabel(s.LblContStart)
+	s.addi(RSP, RSP, -16)
+	s.sd(RRA, RSP, 0)
+	s.sd(RS11, RSP, 8)
+	s.sd(RSP, RA0, 0)
+	s.sd(RZero, RA0, 16)
+	s.sd(RZero, RA0, 24)
+	s.mv(RS11, RA0)
+	s.andi(RSP, RA1, -16)
+	s.addi(RSP, RSP, -16)
+	s.sd(RA0, RSP, 0)
+	s.mv(RENV, RA3)
+	s.jalr(RRA, RA2)
+	// The fiber function returned: mark the Cont done and switch back to the parent.
+	s.ld(RT0, RSP, 0)
+	s.addi(RT1, RZero, 2)
+	s.sd(RT1, RT0, 16)
+	s.sd(RZero, RT0, 24)
+	s.ld(RSP, RT0, 0)
+	s.ld(RRA, RSP, 0)
+	s.ld(RS11, RSP, 8)
+	s.addi(RSP, RSP, 16)
+	s.mv(RA0, RZero)
+	s.ret()
+
+	// yield(a0=op, a1=arg0, a2=arg1) -> a0 = value passed to resume (0 outside a fiber)
+	inFiber := s.newLabel()
+	s.bindLabel(s.LblContYield)
+	s.bnezLbl(RS11, inFiber)
+	s.mv(RA0, RZero)
+	s.ret()
+	s.bindLabel(inFiber)
+	s.addi(RSP, RSP, -16)
+	s.sd(RRA, RSP, 0)
+	s.sd(RS11, RSP, 8)
+	s.sd(RSP, RS11, 8)
+	s.addi(RT1, RZero, 1)
+	s.sd(RT1, RS11, 16)
+	s.sd(RA0, RS11, 24)
+	s.sd(RA1, RS11, 32)
+	s.sd(RA2, RS11, 40)
+	s.ld(RSP, RS11, 0)
+	s.ld(RRA, RSP, 0)
+	s.ld(RS11, RSP, 8)
+	s.addi(RSP, RSP, 16)
+	s.ret()
+
+	// resume(a0=cont, a1=val) -> a0 = op of the next yield, 0 when the fiber finished
+	notSuspended := s.newLabel()
+	s.bindLabel(s.LblContResume)
+	s.ld(RT0, RA0, 16)
+	s.addi(RT0, RT0, -1)
+	s.bnezLbl(RT0, notSuspended)
+	s.addi(RSP, RSP, -16)
+	s.sd(RRA, RSP, 0)
+	s.sd(RS11, RSP, 8)
+	s.sd(RSP, RA0, 0)
+	s.sd(RZero, RA0, 16)
+	s.mv(RS11, RA0)
+	s.ld(RSP, RA0, 8)
+	s.ld(RRA, RSP, 0)
+	s.ld(RS11, RSP, 8)
+	s.addi(RSP, RSP, 16)
+	s.mv(RA0, RA1)
+	s.ret()
+	s.bindLabel(notSuspended)
+	s.mv(RA0, RZero)
+	s.ret()
 }
 
 // emitRegionAlloc lowers OpRegionAlloc: a zeroed, 16-byte aligned bump allocation
@@ -238,6 +350,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 	// _start: JAL ra, entryFn; ADDI a7, x0, 93 (SYS_exit); ECALL (a0 holds exit code!)
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount { entryFn = u32(m.EntryFunc) }
+	s.mv(RS11, RZero) // no fiber is running
 	s.addFix(FixCall, entryFn, 0); s.emit32(0x6F)
 	s.addi(RA7, RZero, 93)
 	s.ecall()
@@ -267,10 +380,11 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		if minV > maxV { minV = 1 }
 		if maxV >= minV && maxV-minV >= 1024 { return false }
 		s.ValBase = minV
-		var curOff u32 = 16 // [SP+0] = saved RA
+		// [SP+0] = saved RA, [SP+8] = closure environment (OpClosureEnv)
+		var curOff u32 = 16
 		for v := minV; v <= maxV && usize(v-minV) < 1024; v++ {
 			s.ValOff[usize(v-minV)] = curOff
-			curOff += 8
+			curOff += valSlotBytes(m, v)
 		}
 		allocaOff := curOff
 		if allocaOff > 2032 { return false }
@@ -286,6 +400,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		// Prologue: ADDI sp, sp, -frameSz; SD ra, 0(sp)
 		s.addi(RSP, RSP, -frameSz)
 		s.sd(RRA, RSP, 0)
+		s.sd(RENV, RSP, 8)
 		for pi := u32(0); pi < fn.ParamCount && pi < 8; pi++ {
 			s.sd(RA0+u8(pi), RSP, s.offOf(m.ParamVals[fn.ParamStart+pi]))
 		}
@@ -300,8 +415,77 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.loadImm(RT0, m.Const(ins.A))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
+					for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+						s.ld(RT0, RSP, s.offOf(ins.A)+i32(w))
+						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
+					}
+				} else if op == ir.OpFuncAddr {
+					s.addFix(FixAddr, ins.A, RT0); s.emit32(0x17); s.emit32(0x13)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpClosureEnv {
+					s.ld(RT0, RSP, 8)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpFatMake {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
+					s.ld(RT0, RSP, s.offOf(ins.B))
+					s.sd(RT0, RSP, s.offOf(ins.Dst)+8)
+					if ins.C != 0 && valSlotBytes(m, ins.Dst) >= 24 {
+						s.ld(RT0, RSP, s.offOf(ins.C))
+						s.sd(RT0, RSP, s.offOf(ins.Dst)+16)
+					}
+				} else if op == ir.OpFatData {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpFatMeta {
+					var moff i32 = 8
+					if ins.Aux == 1 { moff = 16 }
+					s.ld(RT0, RSP, s.offOf(ins.A)+moff)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpCallIndirect {
+					if ins.Aux > 1 { return false }
+					for k := u32(0); k < ins.C && k < 8; k++ {
+						s.ld(RA0+u8(k), RSP, s.offOf(m.Args[ins.B+k]))
+					}
+					// A closure is {fnPtr, envPtr}; a plain function pointer has no environment.
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					if valSlotBytes(m, ins.A) >= 16 {
+						s.ld(RENV, RSP, s.offOf(ins.A)+8)
+					} else {
+						s.mv(RENV, RZero)
+					}
+					s.jalr(RRA, RT0)
+					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+				} else if op == ir.OpContStart {
+					if ins.Aux != 1 { return false }
+					s.ensureContRuntime()
+					s.ld(RA0, RSP, s.offOf(ins.A))
+					s.ld(RA1, RSP, s.offOf(ins.B))
+					s.ld(RA2, RSP, s.offOf(ins.C))
+					if valSlotBytes(m, ins.C) >= 16 { s.ld(RA3, RSP, s.offOf(ins.C)+8) } else { s.mv(RA3, RZero) }
+					s.jalLbl(s.LblContStart)
+					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+				} else if op == ir.OpContYield {
+					if ins.Aux == 2 {
+						// curContPtr(): the running fiber's Cont, 0 outside fibers
+						if ins.Dst != 0 { s.sd(RS11, RSP, s.offOf(ins.Dst)) }
+					} else if ins.Aux == 1 {
+						s.ensureContRuntime()
+						s.ld(RA0, RSP, s.offOf(ins.A))
+						s.ld(RA1, RSP, s.offOf(ins.B))
+						s.ld(RA2, RSP, s.offOf(ins.C))
+						s.jalLbl(s.LblContYield)
+						if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+					} else {
+						return false
+					}
+				} else if op == ir.OpContResume {
+					if ins.Aux != 1 { return false }
+					s.ensureContRuntime()
+					s.ld(RA0, RSP, s.offOf(ins.A))
+					if ins.B != 0 { s.ld(RA1, RSP, s.offOf(ins.B)) } else { s.mv(RA1, RZero) }
+					s.jalLbl(s.LblContResume)
+					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
 				} else if op == ir.OpAlloca {
 					s.addi(RT0, RSP, i32(allocaOff))
 					allocaOff += frame.Size(m, ins.TypeID, 8)
@@ -383,11 +567,13 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		}
 	}
 
+	if s.LblContStart != 0 { s.emitContRuntime() }
+
 	// Patch JAL / BNE / Call fixups
 	for i := u32(0); i < s.FixCount; i++ {
 		pos := s.FixPos[i]
 		var target u32 = 0
-		if s.FixKind[i] == FixCall {
+		if s.FixKind[i] == FixCall || s.FixKind[i] == FixAddr {
 			if usize(s.FixTarget[i]) >= ir.MaxFuncs { return false }
 			target = s.FuncOff[s.FixTarget[i]]
 		} else {
@@ -397,7 +583,20 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		}
 		delta := i32(target) - i32(pos)
 		var inst u32 = 0
-		if s.FixKind[i] == FixJAL { inst = encJ(delta, RZero) } else if s.FixKind[i] == FixCall { inst = encJ(delta, RRA) } else if s.FixKind[i] == FixBNE { inst = encB(delta, RZero, s.FixRs1[i], 1) }
+		if s.FixKind[i] == FixAddr {
+			// AUIPC rd, hi20; ADDI rd, rd, lo12 (pc-relative function address)
+			rd := s.FixRs1[i]
+			hi := (delta + 0x800) >> 12
+			lo := delta - (hi << 12)
+			auipc := (u32(hi) << 12) | (u32(rd&31) << 7) | 0x17
+			addi := encI(lo, rd, 0, rd, 0x13)
+			s.Code[pos+0] = byte(auipc); s.Code[pos+1] = byte(auipc >> 8)
+			s.Code[pos+2] = byte(auipc >> 16); s.Code[pos+3] = byte(auipc >> 24)
+			s.Code[pos+4] = byte(addi); s.Code[pos+5] = byte(addi >> 8)
+			s.Code[pos+6] = byte(addi >> 16); s.Code[pos+7] = byte(addi >> 24)
+			continue
+		}
+		if s.FixKind[i] == FixJAL { inst = encJ(delta, RZero) } else if s.FixKind[i] == FixCall || s.FixKind[i] == FixCallLbl { inst = encJ(delta, RRA) } else if s.FixKind[i] == FixBNE { inst = encB(delta, RZero, s.FixRs1[i], 1) }
 		s.Code[pos+0] = byte(inst); s.Code[pos+1] = byte(inst >> 8)
 		s.Code[pos+2] = byte(inst >> 16); s.Code[pos+3] = byte(inst >> 24)
 	}
@@ -504,11 +703,14 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 			if vm.X[RA7] == 93 { return i64(vm.X[RA0]), true }
 		} else if op == 0x37 { // LUI
 			vm.X[rd] = u64(signExt(w&0xFFFFF000, 32))
+		} else if op == 0x17 { // AUIPC
+			vm.X[rd] = u64(i64(curPC) + signExt(w&0xFFFFF000, 32))
 		} else if op == 0x13 { // OP-IMM
 			imm := signExt(w>>20, 12)
 			if f3 == 0 { vm.X[rd] = u64(i64(vm.X[rs1]) + imm) }
 			if f3 == 3 { if vm.X[rs1] < u64(imm) { vm.X[rd] = 1 } else { vm.X[rd] = 0 } }
 			if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ u64(imm) }
+			if f3 == 7 { vm.X[rd] = vm.X[rs1] & u64(imm) }
 		} else if op == 0x33 { // OP (RV64IM)
 			if f7 == 0x01 {
 				if f3 == 0 { vm.X[rd] = vm.X[rs1] * vm.X[rs2] }

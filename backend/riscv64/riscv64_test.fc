@@ -166,3 +166,84 @@ func TestRegionArenaOverflowTraps(t *testing.T) {
 		t.Error("RV64VM region overflow expected exit status 134")
 	}
 }
+
+// TestFiberPingPong runs a closure as a cooperative fiber on a stack from the region
+// arena. The fiber yields three times (op 1, arg0 = counter, arg1 = curContPtr) and
+// main resumes it until it finishes. Expected: 10+11+12 + 3*100 (curContPtr matched)
+// + 13 (final counter) + 1 (curContPtr is 0 in main) = 347.
+func TestFiberPingPong(t *testing.T) {
+	m.Reset("fibers", ir.LayoutX64())
+	m.RegionInitBytes = 8192
+	empty := [0]u32{}
+	wfn := m.AddFunc("worker", empty[:], ir.TyVoid)
+	wb := m.AddBlock(wfn, ir.HintNone)
+	env := m.NewVal(ir.TyRawPtr)
+	m.Emit(wb, ir.Inst{Op: ir.OpClosureEnv, Dst: env, TypeID: ir.TyRawPtr})
+	one := m.EmitConstInt(wb, ir.TyI64, 1)
+	for k := 0; k < 3; k++ {
+		v := m.NewVal(ir.TyI64)
+		m.Emit(wb, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyI64, A: env})
+		m.Emit(wb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: env, B: m.EmitBin(wb, ir.BinAdd, ir.TyI64, v, one)})
+		cur := m.NewVal(ir.TyRawPtr)
+		m.Emit(wb, ir.Inst{Op: ir.OpContYield, Aux: 2, Dst: cur, TypeID: ir.TyRawPtr})
+		r := m.NewVal(ir.TyI64)
+		m.Emit(wb, ir.Inst{Op: ir.OpContYield, Aux: 1, Dst: r, TypeID: ir.TyI64, A: one, B: v, C: cur})
+	}
+	m.EmitRet(wb, 0)
+
+	mfn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mfn)
+	b := m.AddBlock(mfn, ir.HintNone)
+	tok := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI64, A: 1})
+	stack := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: stack, TypeID: ir.TyRawPtr, A: tok, B: m.EmitConstInt(b, ir.TyI64, 4096), C: 1})
+	stackTop := m.EmitBin(b, ir.BinAdd, ir.TyI64, stack, m.EmitConstInt(b, ir.TyI64, 4096))
+	cont := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: cont, TypeID: ir.TyRawPtr, A: tok, B: m.EmitConstInt(b, ir.TyI64, 80), C: 2})
+	cell := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: cell, TypeID: ir.TyRawPtr, A: tok, B: m.EmitConstInt(b, ir.TyI64, 8), C: 3})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: cell, B: m.EmitConstInt(b, ir.TyI64, 10)})
+	fa := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpFuncAddr, Dst: fa, TypeID: ir.TyRawPtr, A: wfn})
+	sig := m.Types.AddFuncSig(empty[:], empty[:], 0)
+	cloTy := m.Types.InternClosure(sig, ir.TyRawPtr)
+	clo := m.NewVal(cloTy)
+	m.Emit(b, ir.Inst{Op: ir.OpFatMake, Dst: clo, TypeID: cloTy, A: fa, B: cell})
+	op := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpContStart, Aux: 1, Dst: op, TypeID: ir.TyI64, A: cont, B: stackTop, C: clo})
+	hundred := m.EmitConstInt(b, ir.TyI64, 100)
+	zero := m.EmitConstInt(b, ir.TyI64, 0)
+	acc := m.EmitBin(b, ir.BinAdd, ir.TyI64, zero, zero)
+	ops := op
+	for k := 0; k < 3; k++ {
+		a0 := m.NewVal(ir.TyI64)
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: a0, TypeID: ir.TyI64, A: cont, B: 32})
+		a1 := m.NewVal(ir.TyI64)
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: a1, TypeID: ir.TyI64, A: cont, B: 40})
+		same := m.EmitCmp(b, ir.CmpEq, a1, cont)
+		acc = m.EmitBin(b, ir.BinAdd, ir.TyI64, acc, a0)
+		acc = m.EmitBin(b, ir.BinAdd, ir.TyI64, acc, m.EmitBin(b, ir.BinMul, ir.TyI64, same, hundred))
+		nop := m.NewVal(ir.TyI64)
+		m.Emit(b, ir.Inst{Op: ir.OpContResume, Aux: 1, Dst: nop, TypeID: ir.TyI64, A: cont, B: zero})
+		ops = m.EmitBin(b, ir.BinAdd, ir.TyI64, ops, nop)
+	}
+	fin := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: fin, TypeID: ir.TyI64, A: cell})
+	acc = m.EmitBin(b, ir.BinAdd, ir.TyI64, acc, fin)
+	mainCur := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpContYield, Aux: 2, Dst: mainCur, TypeID: ir.TyRawPtr})
+	acc = m.EmitBin(b, ir.BinAdd, ir.TyI64, acc, m.EmitCmp(b, ir.CmpEq, mainCur, zero))
+	// ops: 1 (start) + 1 + 1 + 0 (the last resume finds the fiber done) = 3
+	acc = m.EmitBin(b, ir.BinAdd, ir.TyI64, acc, m.EmitBin(b, ir.BinMul, ir.TyI64, m.EmitCmp(b, ir.CmpNe, ops, m.EmitConstInt(b, ir.TyI64, 3)), m.EmitConstInt(b, ir.TyI64, 1000)))
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	m.EmitRet(b, acc)
+
+	if !riscv64.CompileModule(&m, &st) || !riscv64.LinkELF64(&st) {
+		t.Error("RV64 fiber compile/link failed")
+	}
+	got, ok := rvm.ExecStart(&st, 200000)
+	if !ok || got != 347 {
+		t.Error("RV64VM fiber ping-pong expected 347")
+	}
+}
