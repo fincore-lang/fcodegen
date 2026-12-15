@@ -25,6 +25,8 @@ const (
 	DataVaddr    u64   = 0x18000000
 	MaxData      usize = 65536
 	VMDataWindow usize = 65536
+	VMOutMax     usize = 4096
+	MaxFrame     u32   = 1048576 // frame bytes per function (values + allocas)
 	CodeVaddr    u64   = 0x401000 // ELFBaseVaddr + ELFCodeOff: the VM runs code at the same addresses
 	TrapCode     i32   = 134      // exit status of OpUnreachable and a failed OpAssert
 
@@ -48,6 +50,7 @@ const (
 	RT6   u8 = 31
 	RS11  u8 = 27 // current continuation (Cont*) of the running fiber, 0 outside fibers
 	RENV  u8 = 31 // closure environment passed to an indirect call (read by OpClosureEnv)
+	RADDR u8 = 26 // s10: address scratch for offsets beyond the 12-bit immediate
 	RA1   u8 = 11
 	RA2   u8 = 12
 	RA3   u8 = 13
@@ -73,13 +76,16 @@ type State struct {
 	FixRs1     [MaxFixups]u8
 	FixCount   u32
 	FuncOff    [ir.MaxFuncs]u32
-	ValOff     [1024]u32
+	ValOff     [8192]u32
 	ValBase    u32
 	NeedRegion  bool
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 	Data          [MaxData]byte // initial bytes of the data segment at DataVaddr
 	DataLen       u32
 	GlobOff       [2048]u32 // offset of each global in Data
+	ValExtra      [8192]u32 // wider frame slot than the value type (fields, multi-result calls)
+	CurFunc       u32 // function and fMIR op being compiled; after a failed CompileModule
+	CurOp         u8  // they name what the backend could not lower
 	LblContStart  u32 // runtime routines for OpContStart/Yield/Resume with Aux == 1
 	LblContYield  u32
 	LblContResume u32
@@ -161,10 +167,24 @@ func encJ(imm i32, rd u8) u32 {
 	return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (u32(rd&31) << 7) | 0x6F
 }
 
-func (s *State) addi(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 0, rd, 0x13)) }
+func fits12(imm i32) bool { return imm >= -2048 && imm <= 2047 }
+
+func (s *State) addi(rd u8, rs1 u8, imm i32) {
+	if fits12(imm) { s.emit32(encI(imm, rs1, 0, rd, 0x13)); return }
+	s.loadImm(RADDR, i64(imm))
+	s.add(rd, rs1, RADDR)
+}
+
+// bigBase returns a base register and offset that fit a load or store immediate.
+func (s *State) bigBase(rs1 u8, imm i32) (u8, i32) {
+	if fits12(imm) { return rs1, imm }
+	s.loadImm(RADDR, i64(imm))
+	s.add(RADDR, RADDR, rs1)
+	return RADDR, 0
+}
 func (s *State) lui(rd u8, imm20 u32) { s.emit32((imm20 << 12) | (u32(rd&31) << 7) | 0x37) }
-func (s *State) ld(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x03)) }
-func (s *State) sd(rs2 u8, rs1 u8, imm i32) { s.emit32(encS(imm, rs2, rs1, 3, 0x23)) }
+func (s *State) ld(rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encI(o, b, 3, rd, 0x03)) }
+func (s *State) sd(rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encS(o, rs2, b, 3, 0x23)) }
 func (s *State) add(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 0, rd, 0x33)) }
 func (s *State) sub(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 0, rd, 0x33)) }
 func (s *State) mul(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 0, rd, 0x33)) }
@@ -178,8 +198,8 @@ func (s *State) xori(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 4, rd, 0x
 func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x13)) }
 func (s *State) ret() { s.emit32(encI(0, RRA, 0, RZero, 0x67)) } // JALR x0, 0(ra)
 func (s *State) ecall() { s.emit32(0x00000073) }
-func (s *State) load(f3 u32, rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, f3, rd, 0x03)) }
-func (s *State) store(f3 u32, rs2 u8, rs1 u8, imm i32) { s.emit32(encS(imm, rs2, rs1, f3, 0x23)) }
+func (s *State) load(f3 u32, rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encI(o, b, f3, rd, 0x03)) }
+func (s *State) store(f3 u32, rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encS(o, rs2, b, f3, 0x23)) }
 func (s *State) sll(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 1, rd, 0x33)) }
 func (s *State) srl(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 5, rd, 0x33)) }
 func (s *State) sra(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 5, rd, 0x33)) }
@@ -194,11 +214,17 @@ func (s *State) jalr(rd u8, rs1 u8) { s.emit32(encI(0, rs1, 0, rd, 0x67)) }
 func (s *State) mv(rd u8, rs u8) { s.addi(rd, rs, 0) }
 func (s *State) jalLbl(lbl u32) { s.addFix(FixCallLbl, lbl, 0); s.emit32(0x6F) }
 func (s *State) jLbl(lbl u32) { s.addFix(FixJAL, lbl, 0); s.emit32(0x6F) }
-func (s *State) bnezLbl(rs u8, lbl u32) { s.addFix(FixBNE, lbl, rs); s.emit32(0x63) }
+// bnezLbl branches to lbl when rs != 0: BEQ rs, x0, +8 over a JAL (reach of +-1 MiB).
+func (s *State) bnezLbl(rs u8, lbl u32) { s.emit32(encB(8, RZero, rs, 0)); s.jLbl(lbl) }
+func (s *State) fence() { s.emit32(0x0330000F) } // fence rw, rw
+// amo emits an A-extension instruction with aq and rl set (sequentially consistent).
+func (s *State) amo(funct5 u32, f3 u32, rd u8, rs1 u8, rs2 u8) {
+	s.emit32((funct5 << 27) | (3 << 25) | (u32(rs2&31) << 20) | (u32(rs1&31) << 15) | (f3 << 12) | (u32(rd&31) << 7) | 0x2F)
+}
 
 func (s *State) loadImm(rd u8, val i64) {
 	if val >= -2048 && val <= 2047 {
-		s.addi(rd, RZero, i32(val))
+		s.emit32(encI(i32(val), RZero, 0, rd, 0x13))
 		return
 	}
 	v32 := u32(val)
@@ -206,13 +232,13 @@ func (s *State) loadImm(rd u8, val i64) {
 	if lo >= 2048 { lo -= 4096 }
 	hi := u32(i32(v32)-lo) >> 12
 	s.lui(rd, hi)
-	if lo != 0 { s.addi(rd, rd, lo) }
+	if lo != 0 { s.emit32(encI(lo, rd, 0, rd, 0x13)) }
 }
 
 func (s const *State) offOf(v u32) i32 {
 	if v < s.ValBase { return 16 }
 	idx := usize(v - s.ValBase)
-	if idx >= 1024 { return 16 }
+	if idx >= 8192 { return 16 }
 	return i32(s.ValOff[idx])
 }
 
@@ -325,6 +351,31 @@ func (s *State) applyFuncRelocs(m const *ir.Module) bool {
 	return true
 }
 
+// loadArgWords puts the arguments Args[start..start+n) into a0..a7, one register per
+// 8-byte word (a 16-byte string or closure takes two). It fails above 8 words.
+func (s *State) loadArgWords(m const *ir.Module, start u32, n u32) bool {
+	var reg u8 = RA0
+	for k := u32(0); k < n; k++ {
+		av := m.Args[start+k]
+		for w := u32(0); w < s.slotBytes(m, av); w += 8 {
+			if reg > RA7 { return false }
+			s.ld(reg, RSP, s.offOf(av)+i32(w))
+			reg++
+		}
+	}
+	return true
+}
+
+// storeResultWords stores a0..a(n-1) into the words of dst after a call.
+func (s *State) storeResultWords(m const *ir.Module, dst u32) {
+	if dst == 0 { return }
+	var reg u8 = RA0
+	for w := u32(0); w < s.slotBytes(m, dst) && reg <= RA7; w += 8 {
+		s.sd(reg, RSP, s.offOf(dst)+i32(w))
+		reg++
+	}
+}
+
 func (s *State) emitTrap() {
 	s.addi(RA0, RZero, TrapCode)
 	s.addi(RA7, RZero, 93)
@@ -349,6 +400,22 @@ func (s *State) emitByteLoop(copyBytes bool) {
 	s.addi(RT2, RT2, -1)
 	s.jLbl(loop)
 	s.bindLabel(done)
+}
+
+// slotBytes is the frame slot size of v in the current function: the type size, or more
+// when v holds several words (see ValExtra).
+func (s const *State) slotBytes(m const *ir.Module, v u32) u32 {
+	n := valSlotBytes(m, v)
+	if v >= s.ValBase && usize(v-s.ValBase) < 8192 && s.ValExtra[usize(v-s.ValBase)] > n {
+		return s.ValExtra[usize(v-s.ValBase)]
+	}
+	return n
+}
+
+func (s *State) growSlot(v u32, n u32) {
+	if v >= s.ValBase && usize(v-s.ValBase) < 8192 && s.ValExtra[usize(v-s.ValBase)] < n {
+		s.ValExtra[usize(v-s.ValBase)] = (n + 7) & ^u32(7)
+	}
 }
 
 // valSlotBytes is the frame slot size of value v: its type size rounded up to 8 bytes
@@ -457,10 +524,10 @@ func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
 	}
 	// trap if size < 0 or size > capacity
 	s.slt(RT0, RT1, RZero)
-	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	s.bnezLbl(RT0, trap)
 	s.loadImm(RT2, i64(s.RegionBytes))
 	s.sltu(RT0, RT2, RT1)
-	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	s.bnezLbl(RT0, trap)
 	// RT1 = (RT1 + 15) & -16; RT1 += 16 * (RT1 == 0)
 	s.addi(RT1, RT1, 15)
 	s.addi(RT2, RZero, -16)
@@ -475,7 +542,7 @@ func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
 	s.add(RT5, RT4, RT1)
 	s.loadImm(RT2, i64(s.RegionBytes))
 	s.sltu(RT0, RT2, RT5)
-	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	s.bnezLbl(RT0, trap)
 	s.sd(RT5, RT3, 0)
 	// RT6 = RegionVaddr + 16 + used
 	s.addi(RT6, RT3, i32(RegionHdr))
@@ -486,7 +553,7 @@ func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
 	s.sd(RZero, RT6, 0)
 	s.addi(RT6, RT6, 8)
 	s.addi(RT1, RT1, -8)
-	s.addFix(FixBNE, zeroLoop, RT1); s.emit32(0x63)
+	s.bnezLbl(RT1, zeroLoop)
 	s.addFix(FixJAL, done, 0); s.emit32(0x6F)
 	s.bindLabel(trap)
 	s.addi(RA0, RZero, RegionTrapCode)
@@ -517,6 +584,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		fn := m.Funcs[fi]
 		s.FuncOff[fi] = s.CodeLen
+		s.CurFunc = fi
+		s.CurOp = 0
 		if fn.BlockCount == 0 { s.ret(); continue }
 
 		var minV u32 = m.ValCount
@@ -537,22 +606,35 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			}
 		}
 		if minV > maxV { minV = 1 }
-		if maxV >= minV && maxV-minV >= 1024 { return false }
+		if maxV >= minV && maxV-minV >= 8192 { return false }
 		s.ValBase = minV
+		for v := minV; v <= maxV && usize(v-minV) < 8192; v++ { s.ValExtra[usize(v-minV)] = 0 }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if (ins.Op == ir.OpCall || ins.Op == ir.OpCallIndirect) && ins.Aux > 1 { s.growSlot(ins.Dst, 64) }
+				if ins.Op == ir.OpExtractField { s.growSlot(ins.A, ins.B*8+valSlotBytes(m, ins.Dst)) }
+				if ins.Op == ir.OpInsertField {
+					s.growSlot(ins.Dst, ins.B*8+valSlotBytes(m, ins.C))
+					s.growSlot(ins.A, ins.B*8+valSlotBytes(m, ins.C))
+				}
+			}
+		}
 		// [SP+0] = saved RA, [SP+8] = closure environment (OpClosureEnv)
 		var curOff u32 = 16
-		for v := minV; v <= maxV && usize(v-minV) < 1024; v++ {
+		for v := minV; v <= maxV && usize(v-minV) < 8192; v++ {
 			s.ValOff[usize(v-minV)] = curOff
-			curOff += valSlotBytes(m, v)
+			curOff += s.slotBytes(m, v)
 		}
 		allocaOff := curOff
-		if allocaOff > 2032 { return false }
-		extra := frame.Bytes(m, fn, 8, 2032 - allocaOff)
+		if allocaOff > MaxFrame { return false }
+		extra := frame.Bytes(m, fn, 8, MaxFrame - allocaOff)
 		if extra < 0 { return false }
 		frameSz := i32((curOff + u32(extra) + 15) & ^u32(15))
 
-		var blkLbl [256]u32
-		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
+		var blkLbl [4096]u32
+		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 4096; rel++ {
 			blkLbl[rel] = s.newLabel()
 		}
 
@@ -560,21 +642,28 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		s.addi(RSP, RSP, -frameSz)
 		s.sd(RRA, RSP, 0)
 		s.sd(RENV, RSP, 8)
-		for pi := u32(0); pi < fn.ParamCount && pi < 8; pi++ {
-			s.sd(RA0+u8(pi), RSP, s.offOf(m.ParamVals[fn.ParamStart+pi]))
+		var preg u8 = RA0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			for w := u32(0); w < s.slotBytes(m, pv); w += 8 {
+				if preg > RA7 { return false }
+				s.sd(preg, RSP, s.offOf(pv)+i32(w))
+				preg++
+			}
 		}
 
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
-			if usize(rel) < 256 { s.bindLabel(blkLbl[rel]) }
+			if usize(rel) < 4096 { s.bindLabel(blkLbl[rel]) }
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
+				s.CurOp = op
 				if op == ir.OpConstInt {
 					s.loadImm(RT0, m.Const(ins.A))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
-					for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+					for w := u32(0); w < s.slotBytes(m, ins.Dst); w += 8 {
 						s.ld(RT0, RSP, s.offOf(ins.A)+i32(w))
 						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
 					}
@@ -589,7 +678,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 					s.ld(RT0, RSP, s.offOf(ins.B))
 					s.sd(RT0, RSP, s.offOf(ins.Dst)+8)
-					if ins.C != 0 && valSlotBytes(m, ins.Dst) >= 24 {
+					if ins.C != 0 && s.slotBytes(m, ins.Dst) >= 24 {
 						s.ld(RT0, RSP, s.offOf(ins.C))
 						s.sd(RT0, RSP, s.offOf(ins.Dst)+16)
 					}
@@ -602,26 +691,23 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.ld(RT0, RSP, s.offOf(ins.A)+moff)
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCallIndirect {
-					if ins.Aux > 1 { return false }
-					for k := u32(0); k < ins.C && k < 8; k++ {
-						s.ld(RA0+u8(k), RSP, s.offOf(m.Args[ins.B+k]))
-					}
+					if !s.loadArgWords(m, ins.B, ins.C) { return false }
 					// A closure is {fnPtr, envPtr}; a plain function pointer has no environment.
 					s.ld(RT0, RSP, s.offOf(ins.A))
-					if valSlotBytes(m, ins.A) >= 16 {
+					if s.slotBytes(m, ins.A) >= 16 {
 						s.ld(RENV, RSP, s.offOf(ins.A)+8)
 					} else {
 						s.mv(RENV, RZero)
 					}
 					s.jalr(RRA, RT0)
-					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+					s.storeResultWords(m, ins.Dst)
 				} else if op == ir.OpContStart {
 					if ins.Aux != 1 { return false }
 					s.ensureContRuntime()
 					s.ld(RA0, RSP, s.offOf(ins.A))
 					s.ld(RA1, RSP, s.offOf(ins.B))
 					s.ld(RA2, RSP, s.offOf(ins.C))
-					if valSlotBytes(m, ins.C) >= 16 { s.ld(RA3, RSP, s.offOf(ins.C)+8) } else { s.mv(RA3, RZero) }
+					if s.slotBytes(m, ins.C) >= 16 { s.ld(RA3, RSP, s.offOf(ins.C)+8) } else { s.mv(RA3, RZero) }
 					s.jalLbl(s.LblContStart)
 					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
 				} else if op == ir.OpContYield {
@@ -655,8 +741,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpLoad {
 					s.ld(RT1, RSP, s.offOf(ins.A))
-					if valSlotBytes(m, ins.Dst) > 8 {
-						for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+					if s.slotBytes(m, ins.Dst) > 8 {
+						for w := u32(0); w < s.slotBytes(m, ins.Dst); w += 8 {
 							s.ld(RT0, RT1, i32(ins.B)+i32(w))
 							s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
 						}
@@ -666,8 +752,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					}
 				} else if op == ir.OpStore {
 					s.ld(RT1, RSP, s.offOf(ins.A))
-					if valSlotBytes(m, ins.B) > 8 {
-						for w := u32(0); w < valSlotBytes(m, ins.B); w += 8 {
+					if s.slotBytes(m, ins.B) > 8 {
+						for w := u32(0); w < s.slotBytes(m, ins.B); w += 8 {
 							s.ld(RT0, RSP, s.offOf(ins.B)+i32(w))
 							s.sd(RT0, RT1, i32(ins.C)+i32(w))
 						}
@@ -675,6 +761,63 @@ func CompileModule(m const *ir.Module, s *State) bool {
 						s.ld(RT0, RSP, s.offOf(ins.B))
 						s.emitStoreTy(m, RT0, RT1, i32(ins.C), ins.TypeID)
 					}
+				} else if op == ir.OpExtractField {
+					for w := u32(0); w < s.slotBytes(m, ins.Dst); w += 8 {
+						s.ld(RT0, RSP, s.offOf(ins.A)+i32(ins.B*8+w))
+						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
+					}
+				} else if op == ir.OpInsertField {
+					for w := u32(0); w < s.slotBytes(m, ins.Dst); w += 8 {
+						s.ld(RT0, RSP, s.offOf(ins.A)+i32(w))
+						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
+					}
+					for w := u32(0); w < s.slotBytes(m, ins.C); w += 8 {
+						s.ld(RT0, RSP, s.offOf(ins.C)+i32(w))
+						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(ins.B*8+w))
+					}
+				} else if op == ir.OpFence {
+					s.fence()
+				} else if op == ir.OpAtomicLoad {
+					s.ld(RT1, RSP, s.offOf(ins.A))
+					s.fence()
+					s.emitLoadTy(m, RT0, RT1, 0, ins.TypeID)
+					s.fence()
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpAtomicStore {
+					s.ld(RT1, RSP, s.offOf(ins.A))
+					s.ld(RT0, RSP, s.offOf(ins.B))
+					s.fence()
+					s.emitStoreTy(m, RT0, RT1, 0, ins.TypeID)
+					s.fence()
+				} else if op == ir.OpAtomicRMW || op == ir.OpCmpXchg {
+					n, _ := tyInfo(m, ins.TypeID)
+					if n != 4 && n != 8 { return false }
+					var f3 u32 = 3
+					if n == 4 { f3 = 2 }
+					s.ld(RT1, RSP, s.offOf(ins.A))
+					if op == ir.OpCmpXchg {
+						retry := s.newLabel()
+						done := s.newLabel()
+						s.ld(RT2, RSP, s.offOf(ins.B)) // expected
+						s.ld(RT4, RSP, s.offOf(ins.C)) // desired
+						s.bindLabel(retry)
+						s.amo(0x02, f3, RT0, RT1, RZero) // lr
+						s.sub(RT3, RT0, RT2)
+						s.bnezLbl(RT3, done)
+						s.amo(0x03, f3, RT3, RT1, RT4) // sc
+						s.bnezLbl(RT3, retry)
+						s.bindLabel(done)
+					} else {
+						s.ld(RT2, RSP, s.offOf(ins.B))
+						var f5 u32 = 0
+						if ins.Aux == ir.AtXchg { f5 = 0x01 } else if ins.Aux == ir.AtAdd { f5 = 0x00 } else if ins.Aux == ir.AtSub {
+							s.sub(RT2, RZero, RT2)
+							f5 = 0x00
+						} else if ins.Aux == ir.AtAnd { f5 = 0x0C } else if ins.Aux == ir.AtOr { f5 = 0x08 } else if ins.Aux == ir.AtXor { f5 = 0x04 } else { return false }
+						s.amo(f5, f3, RT0, RT1, RT2)
+					}
+					s.normalize(m, RT0, ins.TypeID)
+					if ins.Dst != 0 { s.sd(RT0, RSP, s.offOf(ins.Dst)) }
 				} else if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary || op == ir.OpEndBorrow {
 					// no machine code
 				} else if op == ir.OpUnreachable {
@@ -698,7 +841,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 					s.loadImm(RT0, i64(len(str)))
 					s.sd(RT0, RSP, s.offOf(ins.Dst)+8)
-					if valSlotBytes(m, ins.Dst) >= 24 { s.sd(RT0, RSP, s.offOf(ins.Dst)+16) }
+					if s.slotBytes(m, ins.Dst) >= 24 { s.sd(RT0, RSP, s.offOf(ins.Dst)+16) }
 				} else if op == ir.OpIndexAddr {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					s.ld(RT1, RSP, s.offOf(ins.B))
@@ -742,7 +885,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sltu(RT0, RZero, RT0)
 					s.sub(RT0, RZero, RT0)
 					s.xori(RT3, RT0, -1)
-					for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+					for w := u32(0); w < s.slotBytes(m, ins.Dst); w += 8 {
 						s.ld(RT1, RSP, s.offOf(ins.B)+i32(w))
 						s.ld(RT2, RSP, s.offOf(ins.C)+i32(w))
 						s.and(RT1, RT1, RT0)
@@ -767,10 +910,10 @@ func CompileModule(m const *ir.Module, s *State) bool {
 						s.ld(RT1, RSP, s.offOf(caseVal))
 						s.sub(RT1, RT0, RT1)
 						s.sltiu(RT1, RT1, 1)
-						if usize(crel) < 256 { s.bnezLbl(RT1, blkLbl[crel]) }
+						if usize(crel) < 4096 { s.bnezLbl(RT1, blkLbl[crel]) }
 					}
 					drel := ins.B - fn.BlockStart
-					if usize(drel) < 256 { s.jLbl(blkLbl[drel]) }
+					if usize(drel) < 4096 { s.jLbl(blkLbl[drel]) }
 				} else if op == ir.OpBinary {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					s.ld(RT1, RSP, s.offOf(ins.B))
@@ -813,22 +956,28 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					}
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCall {
-					for k := u32(0); k < ins.C && k < 8; k++ {
-						s.ld(RA0+u8(k), RSP, s.offOf(m.Args[ins.B+k]))
-					}
+					if !s.loadArgWords(m, ins.B, ins.C) { return false }
 					s.addFix(FixCall, ins.A, 0); s.emit32(0x6F)
-					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
+					s.storeResultWords(m, ins.Dst)
 				} else if op == ir.OpBr {
 					trel := ins.A - fn.BlockStart
-					if usize(trel) < 256 { s.addFix(FixJAL, blkLbl[trel], 0); s.emit32(0x6F) }
+					if usize(trel) < 4096 { s.addFix(FixJAL, blkLbl[trel], 0); s.emit32(0x6F) }
 				} else if op == ir.OpCondBr {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					trel := ins.B - fn.BlockStart
 					frel := ins.C - fn.BlockStart
-					if usize(trel) < 256 { s.addFix(FixBNE, blkLbl[trel], RT0); s.emit32(0x63) }
-					if usize(frel) < 256 { s.addFix(FixJAL, blkLbl[frel], 0); s.emit32(0x6F) }
+					if usize(trel) < 4096 { s.bnezLbl(RT0, blkLbl[trel]) }
+					if usize(frel) < 4096 { s.addFix(FixJAL, blkLbl[frel], 0); s.emit32(0x6F) }
 				} else if op == ir.OpReturn {
-					if ins.Aux >= 1 && ins.A != 0 { s.ld(RA0, RSP, s.offOf(ins.A)) }
+					if ins.Aux == 1 && ins.A != 0 {
+						var rr u8 = RA0
+						for w := u32(0); w < s.slotBytes(m, ins.A) && rr <= RA7; w += 8 {
+							s.ld(rr, RSP, s.offOf(ins.A)+i32(w))
+							rr++
+						}
+					} else if ins.Aux >= 2 {
+						if !s.loadArgWords(m, ins.A, ins.B) { return false }
+					}
 					s.ld(RRA, RSP, 0)
 					s.addi(RSP, RSP, frameSz)
 					s.ret()
@@ -947,6 +1096,8 @@ type RV64VM struct {
 	RMem [VMRegionWindow]byte // region header + arena window at RegionVaddr
 	DMem [VMDataWindow]byte   // data segment window at DataVaddr
 	PC   u64
+	Out    [VMOutMax]byte // bytes the program wrote to stdout and stderr
+	OutLen u32
 }
 
 // readN reads n little-endian bytes at addr from the stack, region or data window.
@@ -993,6 +1144,7 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 		if i < usize(s.DataLen) { vm.DMem[i] = s.Data[i] } else { vm.DMem[i] = 0 }
 	}
 	vm.X[RSP] = 0x13F00
+	vm.OutLen = 0
 	vm.PC = CodeVaddr
 	for step := u32(0); step < maxSteps; step++ {
 		vm.X[0] = 0
@@ -1008,8 +1160,31 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 		rs2 := (w >> 20) & 31
 		f7 := (w >> 25) & 0x7F
 
-		if w == 0x00000073 { // ECALL
+		if w == 0x00000073 { // ECALL: _start's exit
 			if vm.X[RA7] == 93 { return i64(vm.X[RA0]), true }
+		} else if op == 0x0F { // FENCE: single hart, nothing to order
+		} else if op == 0x2F { // A extension (single hart: SC always succeeds)
+			var n u32 = 8
+			if f3 == 2 { n = 4 }
+			a := vm.X[rs1]
+			old := vm.readN(a, n)
+			if n == 4 { old = u64(signExt(u32(old), 32)) }
+			f5 := w >> 27
+			b := vm.X[rs2]
+			if f5 == 0x02 { // LR
+				vm.X[rd] = old
+			} else if f5 == 0x03 { // SC
+				vm.writeN(a, b, n)
+				vm.X[rd] = 0
+			} else {
+				nv := b
+				if f5 == 0x00 { nv = old + b }
+				if f5 == 0x04 { nv = old ^ b }
+				if f5 == 0x0C { nv = old & b }
+				if f5 == 0x08 { nv = old | b }
+				vm.writeN(a, nv, n)
+				vm.X[rd] = old
+			}
 		} else if op == 0x37 { // LUI
 			vm.X[rd] = u64(signExt(w&0xFFFFF000, 32))
 		} else if op == 0x17 { // AUIPC
@@ -1083,4 +1258,39 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 		}
 	}
 	return 0, false
+}
+
+func get8(b const []byte, o usize) u64 {
+	var v u64 = 0
+	for k := usize(0); k < 8; k++ { if o+k < len(b) { v |= u64(b[o+k]) << u64(k*8) } }
+	return v
+}
+
+// LoadELF fills s.Code and s.Data from an ELF file written by LinkELF64, so RV64VM
+// can run a binary that another tool (ZeroGo, finc) produced.
+func LoadELF(elf const []byte, s *State) bool {
+	if len(elf) < 64 || elf[0] != 0x7F || elf[1] != 'E' || elf[18] != 243 { return false }
+	phoff := usize(get8(elf, 32))
+	phnum := usize(u16(elf[56]) | (u16(elf[57]) << 8))
+	s.CodeLen = 0
+	s.DataLen = 0
+	for i := usize(0); i < phnum && i < 8; i++ {
+		ph := phoff + i*56
+		if ph+56 > len(elf) { return false }
+		if (u32(elf[ph]) | (u32(elf[ph+1]) << 8)) != 1 { continue }
+		off := usize(get8(elf, ph+8))
+		vaddr := get8(elf, ph+16)
+		fsz := usize(get8(elf, ph+32))
+		if off+fsz > len(elf) { return false }
+		if vaddr == CodeVaddr {
+			if fsz > MaxCode { return false }
+			for k := usize(0); k < fsz; k++ { s.Code[k] = elf[off+k] }
+			s.CodeLen = u32(fsz)
+		} else if vaddr == DataVaddr {
+			if fsz > MaxData { return false }
+			for k := usize(0); k < fsz; k++ { s.Data[k] = elf[off+k] }
+			s.DataLen = u32(fsz)
+		}
+	}
+	return s.CodeLen > 0
 }

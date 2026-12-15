@@ -82,17 +82,30 @@ func TestCompileFMIRToRISCV64ELF64AndExecuteInRV64VM(t *testing.T) {
 }
 
 func TestStackObjectLayout(t *testing.T) {
+	// A frame beyond the 12-bit load/store offset (over 2 KiB) is addressed through s10.
 	m.Reset("frame", ir.LayoutX64())
 	empty := [0]u32{}
-	fid := m.AddFunc("main", empty[:], ir.TyVoid)
+	fid := m.AddFunc("main", empty[:], ir.TyI64)
 	m.EntryFunc = i32(fid)
 	b := m.AddBlock(fid, ir.HintNone)
-	for i := u32(0); i < 129; i++ {
+	var first u32 = 0
+	var last u32 = 0
+	for i := u32(0); i < 300; i++ {
 		ptr := m.NewVal(ir.TyRawPtr)
-		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: ptr, TypeID: ir.TyU8})
+		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: ptr, TypeID: ir.TyI64})
+		if i == 0 { first = ptr }
+		last = ptr
 	}
-	m.Emit(b, ir.Inst{Op: ir.OpReturn})
-	if riscv64.CompileModule(&m, &st) { t.Error("unencodable frame accepted") }
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: first, B: m.EmitConstInt(b, ir.TyI64, 7)})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: last, B: m.EmitConstInt(b, ir.TyI64, 35)})
+	v1 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v1, TypeID: ir.TyI64, A: first})
+	v2 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v2, TypeID: ir.TyI64, A: last})
+	m.EmitRet(b, m.EmitBin(b, ir.BinAdd, ir.TyI64, v1, v2))
+	if !riscv64.CompileModule(&m, &st) { t.Error("a 4 KiB frame must compile") }
+	got, ok := rvm.ExecStart(&st, 100000)
+	if !ok || got != 42 { t.Error("first and last stack objects of a large frame must not overlap (expected 42)") }
 }
 
 // buildRegionModule builds main() that allocates two blocks in a region, rewinds it,
@@ -361,5 +374,68 @@ func TestStep12Ops(t *testing.T) {
 	got, ok := rvm.ExecStart(&st, 200000)
 	if !ok || got != 132542 {
 		t.Error("RV64VM step 1.2 checksum expected 132542")
+	}
+}
+
+// TestAtomicsAndMultiResult: atomics (A extension), a two-result function that takes
+// a string (two words), and OpExtractField on the call result.
+func TestAtomicsAndMultiResult(t *testing.T) {
+	m.Reset("atomics", ir.LayoutX64())
+	// pair(s string) (len(s), s[1])
+	sp := [1]u32{ir.TyStr}
+	pfn := m.AddFunc("pair", sp[:], ir.TyI64)
+	pb := m.AddBlock(pfn, ir.HintNone)
+	sv := m.FuncParamVal(pfn, 0)
+	sl := m.NewVal(ir.TyI64)
+	m.Emit(pb, ir.Inst{Op: ir.OpFatMeta, Dst: sl, TypeID: ir.TyI64, A: sv})
+	sd := m.NewVal(ir.TyRawPtr)
+	m.Emit(pb, ir.Inst{Op: ir.OpFatData, Dst: sd, TypeID: ir.TyRawPtr, A: sv})
+	s1 := m.NewVal(ir.TyU8)
+	m.Emit(pb, ir.Inst{Op: ir.OpLoad, Dst: s1, TypeID: ir.TyU8, A: sd, B: 1})
+	ra := m.ArgCount
+	m.AddArg(sl); m.AddArg(s1)
+	m.Emit(pb, ir.Inst{Op: ir.OpReturn, Aux: 2, A: ra, B: 2})
+
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	c := func(v i64) u32 { return m.EmitConstInt(b, ir.TyI64, v) }
+	cell := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: cell, TypeID: ir.TyI64})
+	m.Emit(b, ir.Inst{Op: ir.OpAtomicStore, TypeID: ir.TyI64, A: cell, B: c(5)})
+	old := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpAtomicRMW, Aux: ir.AtAdd, Dst: old, TypeID: ir.TyI64, A: cell, B: c(7)}) // 5, cell = 12
+	cx := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCmpXchg, Dst: cx, TypeID: ir.TyI64, A: cell, B: c(12), C: c(40)})        // 12, cell = 40
+	fail := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCmpXchg, Dst: fail, TypeID: ir.TyI64, A: cell, B: c(1), C: c(99)})       // 40, cell stays 40
+	al := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpAtomicLoad, Dst: al, TypeID: ir.TyI64, A: cell})                        // 40
+	m.Emit(b, ir.Inst{Op: ir.OpFence})
+	hello := m.NewVal(ir.TyStr)
+	m.Emit(b, ir.Inst{Op: ir.OpConstBytes, Dst: hello, TypeID: ir.TyStr, A: m.Strings.InternStr("hello")})
+	pr := m.NewVal(ir.TyI64)
+	pa := m.ArgCount
+	m.AddArg(hello)
+	m.Emit(b, ir.Inst{Op: ir.OpCall, Aux: 2, Dst: pr, TypeID: ir.TyI64, A: pfn, B: pa, C: 1})
+	r0 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpExtractField, Dst: r0, TypeID: ir.TyI64, A: pr, B: 0})              // 5
+	r1 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpExtractField, Dst: r1, TypeID: ir.TyI64, A: pr, B: 1})              // 'e' = 101
+	// 5 + 12 + 40 + 40 + 5 + 101 = 203
+	sum := m.EmitBin(b, ir.BinAdd, ir.TyI64, old, cx)
+	sum = m.EmitBin(b, ir.BinAdd, ir.TyI64, sum, fail)
+	sum = m.EmitBin(b, ir.BinAdd, ir.TyI64, sum, al)
+	sum = m.EmitBin(b, ir.BinAdd, ir.TyI64, sum, r0)
+	sum = m.EmitBin(b, ir.BinAdd, ir.TyI64, sum, r1)
+	m.EmitRet(b, sum)
+
+	if !riscv64.CompileModule(&m, &st) || !riscv64.LinkELF64(&st) {
+		t.Error("RV64 atomics compile/link failed")
+	}
+	got, ok := rvm.ExecStart(&st, 200000)
+	if !ok || got != 203 {
+		t.Error("RV64VM atomics and multi-result checksum expected 203")
 	}
 }

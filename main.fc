@@ -258,6 +258,27 @@ func main() error with Stdio, FS, Env {
 			}
 			return ErrIO
 		}
+		if ir.BytesEqStr(cb, "rv64-run") && argc >= 3 {
+			// Run a riscv64 ELF from ZeroGo or finc in RV64VM; print its output and exit status.
+			region r {
+				st := r.Alloc[riscv64.State]()
+				vm := r.Alloc[riscv64.RV64VM]()
+				elf := r.Bytes(262144)
+				n, err := FS.ReadFileInto(Env.Arg(2), elf)
+				if err != nil || !riscv64.LoadELF(elf[:n], st) {
+					_ = Stdio.WriteStderr(const []byte("rv64-run: cannot load the ELF file\n"))
+					return ErrIO
+				}
+				code, ok := vm.ExecStart(st, 2000000000)
+				_ = Stdio.WriteStdout(vm.Out[:vm.OutLen])
+				if !ok {
+					_ = Stdio.WriteStderr(r.Fmt("rv64-run: stopped at pc=0x%x without exit\n", vm.PC))
+					return ErrIO
+				}
+				_ = Stdio.WriteStderr(r.Fmt("rv64-run: exit status %d\n", code))
+			}
+			return nil
+		}
 		if ir.BytesEqStr(cb, "emit-riscv64") && argc >= 3 {
 			region r {
 				st := r.Alloc[riscv64.State]()
