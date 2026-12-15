@@ -342,7 +342,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
 				if op == ir.OpConstInt {
-					v := u16(m.Consts[ins.A])
+					v := u16(m.Const(ins.A))
 					s.ldi(24, u8(v&0xFF)); s.ldi(25, u8(v>>8))
 					s.store16(s.addrOf(ins.Dst), 24)
 				} else if op == ir.OpCopy {

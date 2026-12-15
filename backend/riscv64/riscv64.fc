@@ -297,7 +297,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
 				if op == ir.OpConstInt {
-					s.loadImm(RT0, m.Consts[ins.A])
+					s.loadImm(RT0, m.Const(ins.A))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
 					s.ld(RT0, RSP, s.offOf(ins.A))

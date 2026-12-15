@@ -380,7 +380,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
 				if op == ir.OpConstInt {
-					s.loadConst32(0, m.Consts[ins.A])
+					s.loadConst32(0, m.Const(ins.A))
 					s.thStrSP(0, s.slotOf(ins.Dst))
 				} else if op == ir.OpCopy {
 					s.thLdrSP(0, s.slotOf(ins.A))

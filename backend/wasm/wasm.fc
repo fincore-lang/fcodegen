@@ -245,7 +245,7 @@ func (w *State) emitInstsInBlock(m const *ir.Module, fn ir.Func, blk ir.Block, p
 			return false
 		} else if op == ir.OpConstInt {
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const)
-			appendSleb64(w.BodyBuf[:], &w.BodyLen, m.Consts[ins.A])
+			appendSleb64(w.BodyBuf[:], &w.BodyLen, m.Const(ins.A))
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet)
 			appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
 		} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {

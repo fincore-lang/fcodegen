@@ -145,7 +145,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					ir.BufAppendStr(s.OutBuf[:], &pos, " = ")
 					ir.BufAppendStr(s.OutBuf[:], &pos, wgslTy(m, ins.TypeID))
 					ir.BufAppendByte(s.OutBuf[:], &pos, '(')
-					ir.BufAppendI64(s.OutBuf[:], &pos, m.Consts[ins.A])
+					ir.BufAppendI64(s.OutBuf[:], &pos, m.Const(ins.A))
 					ir.BufAppendStr(s.OutBuf[:], &pos, ");\n")
 				} else if op == ir.OpConstFloat {
 					ir.BufAppendStr(s.OutBuf[:], &pos, "        ")

@@ -370,7 +370,7 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 				ins := m.Insts[idx]
 				if ins.Op == ir.OpConstInt && ins.Dst != 0 && ins.A < m.ConstCount {
 					st.IsConst[ins.Dst] = true
-					st.ConstVal[ins.Dst] = m.Consts[ins.A]
+					st.ConstVal[ins.Dst] = m.Const(ins.A)
 				} else if ins.Op == ir.OpCopy && ins.Dst != 0 && ins.A != 0 && m.Types.SizeOf(m.ValType[ins.Dst]) == m.Types.SizeOf(m.ValType[ins.A]) {
 					st.CopyOf[ins.Dst] = ins.A
 				} else if ins.Op == ir.OpAssert && (ins.ProofFlags&ir.PFDischarged) != 0 {
