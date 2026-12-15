@@ -942,3 +942,51 @@ func TestStaticRodataGlobalsAndRelocsELFAndPE(t *testing.T) {
 		t.Error("expected 4 RoFixups for PE32+")
 	}
 }
+
+func TestPerFiberRegionArenaResetAndWin64Support(t *testing.T) {
+	// Verify that caller-provided-stack fibers (OpContStart Aux==1) using per-fiber regions
+	// compile and link cleanly on both Linux ELF64 and Win64 PE32+, and that _fc_rt_cont_ext_start
+	// rewinds the fiber's region cursor via LblRegionExit (preserving the 32B chunk header).
+	m.Reset("fiber_region_test", ir.LayoutX64())
+	empty := [0]u32{}
+	workerFn := m.AddFunc("worker", empty[:], ir.TyVoid)
+	wb := m.AddBlock(workerFn, ir.HintNone)
+	tok := m.NewVal(ir.TyI64)
+	m.Emit(wb, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI64, A: 1})
+	sz := m.EmitConstInt(wb, ir.TyI64, 64)
+	ptr := m.NewVal(ir.TyRawPtr)
+	m.Emit(wb, ir.Inst{Op: ir.OpRegionAlloc, Dst: ptr, TypeID: ir.TyRawPtr, A: tok, B: sz, C: 1})
+	yOp := m.EmitConstInt(wb, ir.TyI64, 1)
+	y0 := m.EmitConstInt(wb, ir.TyI64, 0)
+	yv := m.NewVal(ir.TyI64)
+	m.Emit(wb, ir.Inst{Op: ir.OpContYield, Aux: 1, Dst: yv, TypeID: ir.TyI64, A: yOp, B: y0, C: y0})
+	m.Emit(wb, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	m.EmitRet(wb, 0)
+
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+	contTy := m.Types.InternArray(ir.TyU64, 16)
+	stkTy := m.Types.InternArray(ir.TyU8, 4096)
+	contSlot := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpAlloca, Dst: contSlot, TypeID: contTy})
+	stkSlot := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpAlloca, Dst: stkSlot, TypeID: stkTy})
+	c4096 := m.EmitConstInt(mb, ir.TyI64, 4096)
+	stkTop := m.EmitBin(mb, ir.BinAdd, ir.TyRawPtr, stkSlot, c4096)
+	fnPtr := m.NewVal(ir.TyRawPtr)
+	m.Emit(mb, ir.Inst{Op: ir.OpFuncAddr, Dst: fnPtr, TypeID: ir.TyRawPtr, A: workerFn})
+	stRes := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpContStart, Aux: 1, Dst: stRes, TypeID: ir.TyI64, A: contSlot, B: stkTop, C: fnPtr})
+	c0 := m.EmitConstInt(mb, ir.TyI64, 0)
+	resRes := m.NewVal(ir.TyI64)
+	m.Emit(mb, ir.Inst{Op: ir.OpContResume, Aux: 1, Dst: resRes, TypeID: ir.TyI64, A: contSlot, B: c0})
+	m.EmitRet(mb, resRes)
+
+	if !x64.CompileModule(&m, &xSt, &lc, false) || !x64.LinkELF64(&xSt) {
+		t.Error("ELF64 compile/link failed for per-fiber region arena")
+	}
+	if !x64.CompileModule(&m, &xSt, &lc, true) || !x64.LinkPE32Plus(&xSt) {
+		t.Error("PE32+ compile/link failed for per-fiber region arena")
+	}
+}

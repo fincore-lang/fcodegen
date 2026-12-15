@@ -144,11 +144,9 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RCX, SrcR: R10, Disp: 0})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 0})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regInited)})
-		if !win64 {
-			// Inside a fiber with no chunk yet: return 0 lazily (chunk demand-allocated on first OpRegionAlloc!)
-			s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R15, Imm: 0})
-			s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regInited)})
-		}
+		// Inside a fiber with no chunk yet: return 0 lazily (chunk demand-allocated on first OpRegionAlloc!)
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R15, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regInited)})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: R10})
 		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RCX, Imm: 32})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
@@ -193,11 +191,9 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: R8, SrcR: R10, Disp: 0})
 		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 0})
 		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regHasChunk)})
-		if !win64 {
-			// Fiber's first region alloc: demand-mmap its private reusable chunk (R8 == 0)!
-			s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R15, Imm: 0})
-			s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regSlowMmap)})
-		}
+		// Fiber's first region alloc: demand-allocate its private reusable chunk (R8 == 0)!
+		s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: R15, Imm: 0})
+		s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(regSlowMmap)})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R8, SrcR: R10})
 		s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: R8, Imm: 32})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RDX, Imm: 0})
@@ -718,9 +714,12 @@ func EmitZeroGCRuntime(s *State, rt const *RuntimeLabels, win64 bool) {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDX})
 		s.EmitM(MInst{Op: MOpCallReg, SrcK: MKReg, SrcR: RAX})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RBX, SrcR: RSP, Disp: extContDisp})
-		// Reset per-fiber region cursor regCur = regChunk so slot reuse starts with 0 bytes used
-		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RBX, Disp: 64})
-		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 72})
+		// Rewind per-fiber region arena to baseChunk + 32 (preserving cached overflow chunks) so slot reuse starts cleanly!
+		if rt.NeedRegion {
+			s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: R15, SrcR: RBX})
+			s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RDI})
+			s.EmitM(MInst{Op: MOpCallLbl, Imm: i64(rt.LblRegionExit)})
+		}
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 2})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RBX, SrcR: RAX, Disp: 16})
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
