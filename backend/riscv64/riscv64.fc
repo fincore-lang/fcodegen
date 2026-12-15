@@ -21,6 +21,13 @@ const (
 	RegionTrapCode    i32 = 134      // exit status for region overflow or a negative size
 	VMRegionWindow    usize = 65552  // VM maps RegionVaddr .. RegionVaddr+64 KiB+16
 
+	// Globals and static bytes (OpAddrGlobal, OpConstBytes): a RW segment at a fixed address.
+	DataVaddr    u64   = 0x18000000
+	MaxData      usize = 65536
+	VMDataWindow usize = 65536
+	CodeVaddr    u64   = 0x401000 // ELFBaseVaddr + ELFCodeOff: the VM runs code at the same addresses
+	TrapCode     i32   = 134      // exit status of OpUnreachable and a failed OpAssert
+
 	MaxCode   usize = 131072
 	MaxOut    usize = 262144
 	MaxLabels usize = 4096
@@ -70,6 +77,9 @@ type State struct {
 	ValBase    u32
 	NeedRegion  bool
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
+	Data          [MaxData]byte // initial bytes of the data segment at DataVaddr
+	DataLen       u32
+	GlobOff       [2048]u32 // offset of each global in Data
 	LblContStart  u32 // runtime routines for OpContStart/Yield/Resume with Aux == 1
 	LblContYield  u32
 	LblContResume u32
@@ -85,6 +95,7 @@ func (s *State) Reset() {
 	s.LblContStart = 0
 	s.LblContYield = 0
 	s.LblContResume = 0
+	s.DataLen = 0
 }
 
 func (s *State) emit32(w u32) {
@@ -167,6 +178,17 @@ func (s *State) xori(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 4, rd, 0x
 func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x13)) }
 func (s *State) ret() { s.emit32(encI(0, RRA, 0, RZero, 0x67)) } // JALR x0, 0(ra)
 func (s *State) ecall() { s.emit32(0x00000073) }
+func (s *State) load(f3 u32, rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, f3, rd, 0x03)) }
+func (s *State) store(f3 u32, rs2 u8, rs1 u8, imm i32) { s.emit32(encS(imm, rs2, rs1, f3, 0x23)) }
+func (s *State) sll(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 1, rd, 0x33)) }
+func (s *State) srl(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 5, rd, 0x33)) }
+func (s *State) sra(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 5, rd, 0x33)) }
+func (s *State) divu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 5, rd, 0x33)) }
+func (s *State) rem(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 6, rd, 0x33)) }
+func (s *State) remu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 7, rd, 0x33)) }
+func (s *State) slli(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(sh&63), rs1, 1, rd, 0x13)) }
+func (s *State) srli(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(sh&63), rs1, 5, rd, 0x13)) }
+func (s *State) srai(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(0x400|(sh&63)), rs1, 5, rd, 0x13)) }
 func (s *State) andi(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 7, rd, 0x13)) }
 func (s *State) jalr(rd u8, rs1 u8) { s.emit32(encI(0, rs1, 0, rd, 0x67)) }
 func (s *State) mv(rd u8, rs u8) { s.addi(rd, rs, 0) }
@@ -192,6 +214,141 @@ func (s const *State) offOf(v u32) i32 {
 	idx := usize(v - s.ValBase)
 	if idx >= 1024 { return 16 }
 	return i32(s.ValOff[idx])
+}
+
+// tyInfo returns the byte size of scalar type ty and whether it is a signed integer.
+func tyInfo(m const *ir.Module, ty u32) (u32, bool) {
+	n := m.Types.SizeOf(ty)
+	if n == 0 || n > 8 { n = 8 }
+	signed := false
+	if ty < m.Types.TypeCount {
+		t := m.Types.Types[ty]
+		signed = t.Kind == ir.TKInt && t.B == 1
+	}
+	return n, signed
+}
+
+// emitLoadTy loads a scalar of type ty from off(base) into rd, sign- or zero-extended to 64 bits.
+func (s *State) emitLoadTy(m const *ir.Module, rd u8, base u8, off i32, ty u32) {
+	n, signed := tyInfo(m, ty)
+	var f3 u32 = 3
+	if n == 1 { f3 = 4; if signed { f3 = 0 } }
+	if n == 2 { f3 = 5; if signed { f3 = 1 } }
+	if n == 4 { f3 = 6; if signed { f3 = 2 } }
+	s.load(f3, rd, base, off)
+}
+
+// emitStoreTy stores the low bytes of rs (the size of type ty) to off(base).
+func (s *State) emitStoreTy(m const *ir.Module, rs u8, base u8, off i32, ty u32) {
+	n, _ := tyInfo(m, ty)
+	var f3 u32 = 3
+	if n == 1 { f3 = 0 }
+	if n == 2 { f3 = 1 }
+	if n == 4 { f3 = 2 }
+	s.store(f3, rs, base, off)
+}
+
+// normalize keeps a value of type ty in its canonical 64-bit form: sign-extended for a
+// signed integer, zero-extended otherwise.
+func (s *State) normalize(m const *ir.Module, r u8, ty u32) {
+	n, signed := tyInfo(m, ty)
+	if n >= 8 { return }
+	sh := 64 - n*8
+	s.slli(r, r, sh)
+	if signed { s.srai(r, r, sh) } else { s.srli(r, r, sh) }
+}
+
+// addData appends bytes to the data segment (8-byte aligned) and returns their offset.
+func (s *State) addData(b const []byte, size u32) (u32, bool) {
+	off := (s.DataLen + 7) & ^u32(7)
+	if usize(off)+usize(size) > MaxData { return 0, false }
+	for i := u32(0); i < size; i++ {
+		var v byte = 0
+		if usize(i) < len(b) { v = b[i] }
+		s.Data[off+i] = v
+	}
+	s.DataLen = off + size
+	return off, true
+}
+
+func (s *State) putData64(off u32, v u64) {
+	for k := u32(0); k < 8; k++ {
+		if usize(off+k) < MaxData { s.Data[off+k] = byte(v >> u64(k*8)) }
+	}
+}
+
+// layoutGlobals places every global in the data segment with its initial bytes and
+// applies the static relocations that do not depend on code addresses.
+func (s *State) layoutGlobals(m const *ir.Module) bool {
+	var empty [0]byte
+	for gi := u32(0); gi < m.GlobalCount; gi++ {
+		if usize(gi) >= 2048 { return false }
+		g := m.Globals[gi]
+		sz := m.Types.SizeOf(g.TypeID)
+		if sz < 8 { sz = 8 }
+		var off u32 = 0
+		ok := false
+		if g.InitConst > 0 && g.InitConst-1 < m.Strings.StrCount {
+			off, ok = s.addData(m.Strings.Slice(g.InitConst-1), sz)
+		} else {
+			off, ok = s.addData(empty[:], sz)
+		}
+		if !ok { return false }
+		s.GlobOff[gi] = off
+	}
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		gr := m.GlobalRelocs[ri]
+		if gr.GlobalID >= m.GlobalCount { return false }
+		at := s.GlobOff[gr.GlobalID] + gr.Offset
+		if gr.Kind == ir.GRelocGlobal {
+			if gr.Target >= m.GlobalCount { return false }
+			s.putData64(at, u64(i64(DataVaddr) + i64(s.GlobOff[gr.Target]) + gr.Addend))
+		} else if gr.Kind == ir.GRelocStr {
+			if gr.Target >= m.Strings.StrCount { return false }
+			str := m.Strings.Slice(gr.Target)
+			so, ok := s.addData(str, u32(len(str)))
+			if !ok { return false }
+			s.putData64(at, u64(i64(DataVaddr) + i64(so) + gr.Addend))
+		}
+	}
+	return true
+}
+
+// applyFuncRelocs fills static function pointers once the code addresses are known.
+func (s *State) applyFuncRelocs(m const *ir.Module) bool {
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		gr := m.GlobalRelocs[ri]
+		if gr.Kind != ir.GRelocFunc { continue }
+		if usize(gr.Target) >= ir.MaxFuncs || gr.Target >= m.FuncCount { return false }
+		s.putData64(s.GlobOff[gr.GlobalID] + gr.Offset, u64(i64(CodeVaddr) + i64(s.FuncOff[gr.Target]) + gr.Addend))
+	}
+	return true
+}
+
+func (s *State) emitTrap() {
+	s.addi(RA0, RZero, TrapCode)
+	s.addi(RA7, RZero, 93)
+	s.ecall()
+}
+
+// emitByteLoop copies (src != 0) or zeroes RT2 bytes at RT0, reading from RT1.
+func (s *State) emitByteLoop(copyBytes bool) {
+	loop := s.newLabel()
+	done := s.newLabel()
+	s.bindLabel(loop)
+	s.sltiu(RT3, RT2, 1)
+	s.bnezLbl(RT3, done)
+	if copyBytes {
+		s.load(4, RT4, RT1, 0)
+		s.store(0, RT4, RT0, 0)
+		s.addi(RT1, RT1, 1)
+	} else {
+		s.store(0, RZero, RT0, 0)
+	}
+	s.addi(RT0, RT0, 1)
+	s.addi(RT2, RT2, -1)
+	s.jLbl(loop)
+	s.bindLabel(done)
 }
 
 // valSlotBytes is the frame slot size of value v: its type size rounded up to 8 bytes
@@ -347,6 +504,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		if s.RegionBytes == 0 { return false }
 	}
 
+	if !s.layoutGlobals(m) { return false }
+
 	// _start: JAL ra, entryFn; ADDI a7, x0, 93 (SYS_exit); ECALL (a0 holds exit code!)
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount { entryFn = u32(m.EntryFunc) }
@@ -496,12 +655,122 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpLoad {
 					s.ld(RT1, RSP, s.offOf(ins.A))
-					s.ld(RT0, RT1, i32(ins.B))
-					s.sd(RT0, RSP, s.offOf(ins.Dst))
+					if valSlotBytes(m, ins.Dst) > 8 {
+						for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+							s.ld(RT0, RT1, i32(ins.B)+i32(w))
+							s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
+						}
+					} else {
+						s.emitLoadTy(m, RT0, RT1, i32(ins.B), ins.TypeID)
+						s.sd(RT0, RSP, s.offOf(ins.Dst))
+					}
 				} else if op == ir.OpStore {
 					s.ld(RT1, RSP, s.offOf(ins.A))
-					s.ld(RT0, RSP, s.offOf(ins.B))
-					s.sd(RT0, RT1, i32(ins.C))
+					if valSlotBytes(m, ins.B) > 8 {
+						for w := u32(0); w < valSlotBytes(m, ins.B); w += 8 {
+							s.ld(RT0, RSP, s.offOf(ins.B)+i32(w))
+							s.sd(RT0, RT1, i32(ins.C)+i32(w))
+						}
+					} else {
+						s.ld(RT0, RSP, s.offOf(ins.B))
+						s.emitStoreTy(m, RT0, RT1, i32(ins.C), ins.TypeID)
+					}
+				} else if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary || op == ir.OpEndBorrow {
+					// no machine code
+				} else if op == ir.OpUnreachable {
+					s.emitTrap()
+				} else if op == ir.OpAssert {
+					ok := s.newLabel()
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.bnezLbl(RT0, ok)
+					s.emitTrap()
+					s.bindLabel(ok)
+				} else if op == ir.OpAddrGlobal {
+					if ins.A >= m.GlobalCount || usize(ins.A) >= 2048 { return false }
+					s.loadImm(RT0, i64(DataVaddr) + i64(s.GlobOff[ins.A]))
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpConstBytes {
+					if ins.A >= m.Strings.StrCount { return false }
+					str := m.Strings.Slice(ins.A)
+					so, okD := s.addData(str, u32(len(str)))
+					if !okD { return false }
+					s.loadImm(RT0, i64(DataVaddr) + i64(so))
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+					s.loadImm(RT0, i64(len(str)))
+					s.sd(RT0, RSP, s.offOf(ins.Dst)+8)
+					if valSlotBytes(m, ins.Dst) >= 24 { s.sd(RT0, RSP, s.offOf(ins.Dst)+16) }
+				} else if op == ir.OpIndexAddr {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.ld(RT1, RSP, s.offOf(ins.B))
+					s.loadImm(RT2, i64(ins.C))
+					s.mul(RT1, RT1, RT2)
+					s.add(RT0, RT0, RT1)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpUnary {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					if ins.Aux == ir.UnNeg {
+						s.sub(RT0, RZero, RT0)
+					} else if ins.Aux == ir.UnNot {
+						s.sltiu(RT0, RT0, 1)
+					} else if ins.Aux == ir.UnBitNot {
+						s.xori(RT0, RT0, -1)
+					} else {
+						return false
+					}
+					s.normalize(m, RT0, ins.TypeID)
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpCast {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					if ins.Aux == ir.CastTrunc {
+						s.normalize(m, RT0, ins.TypeID)
+					} else if ins.Aux == ir.CastZExt || ins.Aux == ir.CastSExt {
+						n, _ := tyInfo(m, m.ValType[ins.A])
+						if n < 8 {
+							sh := 64 - n*8
+							s.slli(RT0, RT0, sh)
+							if ins.Aux == ir.CastSExt { s.srai(RT0, RT0, sh) } else { s.srli(RT0, RT0, sh) }
+						}
+					} else if ins.Aux == ir.CastPtrToInt || ins.Aux == ir.CastIntToPtr || ins.Aux == ir.CastBitcast {
+						// same 64-bit register value
+					} else {
+						return false // floating point casts come with the FP step
+					}
+					s.sd(RT0, RSP, s.offOf(ins.Dst))
+				} else if op == ir.OpSelect {
+					// mask = -(cond != 0); dst = (b & mask) | (c & ~mask), word by word
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.sltu(RT0, RZero, RT0)
+					s.sub(RT0, RZero, RT0)
+					s.xori(RT3, RT0, -1)
+					for w := u32(0); w < valSlotBytes(m, ins.Dst); w += 8 {
+						s.ld(RT1, RSP, s.offOf(ins.B)+i32(w))
+						s.ld(RT2, RSP, s.offOf(ins.C)+i32(w))
+						s.and(RT1, RT1, RT0)
+						s.and(RT2, RT2, RT3)
+						s.or(RT1, RT1, RT2)
+						s.sd(RT1, RSP, s.offOf(ins.Dst)+i32(w))
+					}
+				} else if op == ir.OpMemCopy {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.ld(RT1, RSP, s.offOf(ins.B))
+					if ins.Aux == 1 { s.loadImm(RT2, i64(ins.C)) } else { s.ld(RT2, RSP, s.offOf(ins.C)) }
+					s.emitByteLoop(true)
+				} else if op == ir.OpZeroInit {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.loadImm(RT2, i64(ins.B))
+					s.emitByteLoop(false)
+				} else if op == ir.OpSwitch {
+					s.ld(RT0, RSP, s.offOf(ins.A))
+					for ci := u32(0); ci < u32(ins.Aux); ci++ {
+						caseVal := m.Args[ins.C+ci*2]
+						crel := m.Args[ins.C+ci*2+1] - fn.BlockStart
+						s.ld(RT1, RSP, s.offOf(caseVal))
+						s.sub(RT1, RT0, RT1)
+						s.sltiu(RT1, RT1, 1)
+						if usize(crel) < 256 { s.bnezLbl(RT1, blkLbl[crel]) }
+					}
+					drel := ins.B - fn.BlockStart
+					if usize(drel) < 256 { s.jLbl(blkLbl[drel]) }
 				} else if op == ir.OpBinary {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					s.ld(RT1, RSP, s.offOf(ins.B))
@@ -512,6 +781,15 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					if ins.Aux == ir.BinAnd { s.and(RT0, RT0, RT1) }
 					if ins.Aux == ir.BinOr { s.or(RT0, RT0, RT1) }
 					if ins.Aux == ir.BinXor { s.xor(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinUDiv { s.divu(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinSRem { s.rem(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinURem { s.remu(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinShl { s.sll(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinLShr { s.srl(RT0, RT0, RT1) }
+					if ins.Aux == ir.BinAShr { s.sra(RT0, RT0, RT1) }
+					if ins.Aux >= ir.BinFAdd && ins.Aux <= ir.BinFDiv { return false }
+					if ins.Aux == ir.BinFMin || ins.Aux == ir.BinFMax { return false }
+					s.normalize(m, RT0, ins.TypeID)
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCmp {
 					s.ld(RT0, RSP, s.offOf(ins.A))
@@ -526,6 +804,12 @@ func CompileModule(m const *ir.Module, s *State) bool {
 						s.sub(RT0, RT0, RT1); s.sltu(RT0, RZero, RT0)
 					} else if ins.Aux == ir.CmpULt { s.sltu(RT0, RT0, RT1) } else if ins.Aux == ir.CmpULe {
 						s.sltu(RT0, RT1, RT0); s.xori(RT0, RT0, 1)
+					} else if ins.Aux == ir.CmpUGt {
+						s.sltu(RT0, RT1, RT0)
+					} else if ins.Aux == ir.CmpUGe {
+						s.sltu(RT0, RT0, RT1); s.xori(RT0, RT0, 1)
+					} else {
+						return false
 					}
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCall {
@@ -568,6 +852,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 	}
 
 	if s.LblContStart != 0 { s.emitContRuntime() }
+	if !s.applyFuncRelocs(m) { return false }
 
 	// Patch JAL / BNE / Call fixups
 	for i := u32(0); i < s.FixCount; i++ {
@@ -611,6 +896,8 @@ func put8(b []byte, o usize, v u64) { put4(b, o, u32(v)); put4(b, o+4, u32(v>>32
 // LinkELF64 emits a static Linux RISC-V 64 ELF64 binary (EM_RISCV = 243).
 func LinkELF64(s *State) bool {
 	total := usize(ELFCodeOff) + usize(s.CodeLen)
+	dataOff := (total + 0xFFF) & ^usize(0xFFF)
+	if s.DataLen > 0 { total = dataOff + usize(s.DataLen) }
 	if total > MaxOut { return false }
 	for i := usize(0); i < total; i++ { s.OutBuf[i] = 0 }
 	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
@@ -621,7 +908,8 @@ func LinkELF64(s *State) bool {
 	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff)
 	put8(s.OutBuf[:], 32, 64)
 	var phnum u16 = 2
-	if s.NeedRegion { phnum = 3 }
+	if s.NeedRegion { phnum++ }
+	if s.DataLen > 0 { phnum++ }
 	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, phnum); put2(s.OutBuf[:], 58, 64)
 
 	put4(s.OutBuf[:], 64+0, 1); put4(s.OutBuf[:], 64+4, 5)
@@ -636,6 +924,15 @@ func LinkELF64(s *State) bool {
 		put8(s.OutBuf[:], 176+8, 0); put8(s.OutBuf[:], 176+16, RegionVaddr); put8(s.OutBuf[:], 176+24, RegionVaddr)
 		put8(s.OutBuf[:], 176+32, 0); put8(s.OutBuf[:], 176+40, u64(RegionHdr)+u64(s.RegionBytes)); put8(s.OutBuf[:], 176+48, 0x1000)
 	}
+	if s.DataLen > 0 {
+		// PT_LOAD RW: globals and static bytes, loaded from the file at DataVaddr
+		ph := usize(176)
+		if s.NeedRegion { ph = 232 }
+		put4(s.OutBuf[:], ph+0, 1); put4(s.OutBuf[:], ph+4, 6)
+		put8(s.OutBuf[:], ph+8, u64(dataOff)); put8(s.OutBuf[:], ph+16, DataVaddr); put8(s.OutBuf[:], ph+24, DataVaddr)
+		put8(s.OutBuf[:], ph+32, u64(s.DataLen)); put8(s.OutBuf[:], ph+40, u64(s.DataLen)); put8(s.OutBuf[:], ph+48, 0x1000)
+		for i := usize(0); i < usize(s.DataLen); i++ { s.OutBuf[dataOff+i] = s.Data[i] }
+	}
 
 	for i := usize(0); i < usize(s.CodeLen); i++ { s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i] }
 	s.OutLen = total
@@ -643,37 +940,45 @@ func LinkELF64(s *State) bool {
 }
 
 // Built-in 64-bit RV64IM ISA VM for Triple-Oracle Verification!
+// Code runs at CodeVaddr (the ELF address), so absolute code pointers match the binary.
 type RV64VM struct {
 	X    [32]u64
-	Mem  [16384]byte
+	Mem  [16384]byte          // stack window at 0x10000
 	RMem [VMRegionWindow]byte // region header + arena window at RegionVaddr
-	PC  u32
+	DMem [VMDataWindow]byte   // data segment window at DataVaddr
+	PC   u64
 }
 
-func (vm *RV64VM) read64(addr u64) u64 {
-	if addr >= RegionVaddr && usize(addr-RegionVaddr)+8 <= VMRegionWindow {
-		ro := usize(addr - RegionVaddr)
-		var rv u64 = 0
-		for k := usize(0); k < 8; k++ { rv |= u64(vm.RMem[ro+k]) << u64(k*8) }
-		return rv
-	}
-	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return 0 }
-	o := usize(addr - 0x10000)
+// readN reads n little-endian bytes at addr from the stack, region or data window.
+func (vm *RV64VM) readN(addr u64, n u32) u64 {
 	var v u64 = 0
-	for k := usize(0); k < 8; k++ { v |= u64(vm.Mem[o+k]) << u64(k*8) }
+	for k := u32(0); k < n; k++ { v |= u64(vm.readByte(addr+u64(k))) << u64(k*8) }
 	return v
 }
 
-func (vm *RV64VM) write64(addr u64, v u64) {
-	if addr >= RegionVaddr && usize(addr-RegionVaddr)+8 <= VMRegionWindow {
-		ro := usize(addr - RegionVaddr)
-		for k := usize(0); k < 8; k++ { vm.RMem[ro+k] = byte(v >> u64(k*8)) }
-		return
-	}
-	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return }
-	o := usize(addr - 0x10000)
-	for k := usize(0); k < 8; k++ { vm.Mem[o+k] = byte(v >> u64(k*8)) }
+func (vm *RV64VM) readByte(a u64) byte {
+	if a >= RegionVaddr && usize(a-RegionVaddr) < VMRegionWindow { return vm.RMem[usize(a-RegionVaddr)] }
+	if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow { return vm.DMem[usize(a-DataVaddr)] }
+	if a >= 0x10000 && usize(a-0x10000) < 16384 { return vm.Mem[usize(a-0x10000)] }
+	return 0
 }
+
+func (vm *RV64VM) writeN(addr u64, v u64, n u32) {
+	for k := u32(0); k < n; k++ {
+		a := addr + u64(k)
+		b := byte(v >> u64(k*8))
+		if a >= RegionVaddr && usize(a-RegionVaddr) < VMRegionWindow {
+			vm.RMem[usize(a-RegionVaddr)] = b
+		} else if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow {
+			vm.DMem[usize(a-DataVaddr)] = b
+		} else if a >= 0x10000 && usize(a-0x10000) < 16384 {
+			vm.Mem[usize(a-0x10000)] = b
+		}
+	}
+}
+
+func (vm *RV64VM) read64(addr u64) u64 { return vm.readN(addr, 8) }
+func (vm *RV64VM) write64(addr u64, v u64) { vm.writeN(addr, v, 8) }
 
 func signExt(v u32, bits u32) i64 {
 	shift := u64(64 - bits)
@@ -684,12 +989,16 @@ func signExt(v u32, bits u32) i64 {
 func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 	for i := usize(0); i < 32; i++ { vm.X[i] = 0 }
 	for i := usize(0); i < VMRegionWindow; i++ { vm.RMem[i] = 0 }
+	for i := usize(0); i < VMDataWindow; i++ {
+		if i < usize(s.DataLen) { vm.DMem[i] = s.Data[i] } else { vm.DMem[i] = 0 }
+	}
 	vm.X[RSP] = 0x13F00
-	vm.PC = 0
+	vm.PC = CodeVaddr
 	for step := u32(0); step < maxSteps; step++ {
 		vm.X[0] = 0
-		if usize(vm.PC)+4 > MaxCode { return 0, false }
-		w := u32(s.Code[vm.PC]) | (u32(s.Code[vm.PC+1]) << 8) | (u32(s.Code[vm.PC+2]) << 16) | (u32(s.Code[vm.PC+3]) << 24)
+		if vm.PC < CodeVaddr || usize(vm.PC-CodeVaddr)+4 > MaxCode { return 0, false }
+		ci := usize(vm.PC - CodeVaddr)
+		w := u32(s.Code[ci]) | (u32(s.Code[ci+1]) << 8) | (u32(s.Code[ci+2]) << 16) | (u32(s.Code[ci+3]) << 24)
 		curPC := vm.PC
 		vm.PC += 4
 		op := w & 0x7F
@@ -708,6 +1017,13 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 		} else if op == 0x13 { // OP-IMM
 			imm := signExt(w>>20, 12)
 			if f3 == 0 { vm.X[rd] = u64(i64(vm.X[rs1]) + imm) }
+			if f3 == 1 { vm.X[rd] = vm.X[rs1] << u64((w>>20)&63) }
+			if f3 == 5 {
+				sh := u64((w >> 20) & 63)
+				if (w & 0x40000000) != 0 { vm.X[rd] = u64(i64(vm.X[rs1]) >> sh) } else { vm.X[rd] = vm.X[rs1] >> sh }
+			}
+			if f3 == 2 { if i64(vm.X[rs1]) < imm { vm.X[rd] = 1 } else { vm.X[rd] = 0 } }
+			if f3 == 6 { vm.X[rd] = vm.X[rs1] | u64(imm) }
 			if f3 == 3 { if vm.X[rs1] < u64(imm) { vm.X[rd] = 1 } else { vm.X[rd] = 0 } }
 			if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ u64(imm) }
 			if f3 == 7 { vm.X[rd] = vm.X[rs1] & u64(imm) }
@@ -715,28 +1031,47 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 			if f7 == 0x01 {
 				if f3 == 0 { vm.X[rd] = vm.X[rs1] * vm.X[rs2] }
 				if f3 == 4 { d := i64(vm.X[rs2]); if d != 0 { vm.X[rd] = u64(i64(vm.X[rs1]) / d) } }
+				if f3 == 5 { d := vm.X[rs2]; if d != 0 { vm.X[rd] = vm.X[rs1] / d } }
+				if f3 == 6 { d := i64(vm.X[rs2]); if d != 0 { vm.X[rd] = u64(i64(vm.X[rs1]) % d) } }
+				if f3 == 7 { d := vm.X[rs2]; if d != 0 { vm.X[rd] = vm.X[rs1] % d } }
 			} else if f3 == 0 {
 				if f7 == 0x20 { vm.X[rd] = vm.X[rs1] - vm.X[rs2] } else { vm.X[rd] = vm.X[rs1] + vm.X[rs2] }
 			} else if f3 == 2 {
 				if i64(vm.X[rs1]) < i64(vm.X[rs2]) { vm.X[rd] = 1 } else { vm.X[rd] = 0 }
 			} else if f3 == 3 {
 				if vm.X[rs1] < vm.X[rs2] { vm.X[rd] = 1 } else { vm.X[rd] = 0 }
-			} else if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ vm.X[rs2] } else if f3 == 6 { vm.X[rd] = vm.X[rs1] | vm.X[rs2] } else if f3 == 7 { vm.X[rd] = vm.X[rs1] & vm.X[rs2] }
-		} else if op == 0x03 && f3 == 3 { // LD
+			} else if f3 == 4 { vm.X[rd] = vm.X[rs1] ^ vm.X[rs2] } else if f3 == 6 { vm.X[rd] = vm.X[rs1] | vm.X[rs2] } else if f3 == 7 { vm.X[rd] = vm.X[rs1] & vm.X[rs2] } else if f3 == 1 {
+				vm.X[rd] = vm.X[rs1] << (vm.X[rs2] & 63)
+			} else if f3 == 5 {
+				if f7 == 0x20 { vm.X[rd] = u64(i64(vm.X[rs1]) >> (vm.X[rs2] & 63)) } else { vm.X[rd] = vm.X[rs1] >> (vm.X[rs2] & 63) }
+			}
+		} else if op == 0x03 { // LB LH LW LD LBU LHU LWU
 			imm := signExt(w>>20, 12)
-			vm.X[rd] = vm.read64(u64(i64(vm.X[rs1]) + imm))
-		} else if op == 0x23 && f3 == 3 { // SD
+			a := u64(i64(vm.X[rs1]) + imm)
+			var n u32 = 1
+			if (f3 & 3) == 1 { n = 2 }
+			if (f3 & 3) == 2 { n = 4 }
+			if (f3 & 3) == 3 { n = 8 }
+			v := vm.readN(a, n)
+			if f3 < 3 { v = u64(signExt(u32(v), n*8)) }
+			if f3 == 3 { v = vm.readN(a, 8) }
+			vm.X[rd] = v
+		} else if op == 0x23 { // SB SH SW SD
 			imm := signExt(((w>>25)<<5)|((w>>7)&31), 12)
-			vm.write64(u64(i64(vm.X[rs1])+imm), vm.X[rs2])
+			var n u32 = 1
+			if f3 == 1 { n = 2 }
+			if f3 == 2 { n = 4 }
+			if f3 == 3 { n = 8 }
+			vm.writeN(u64(i64(vm.X[rs1])+imm), vm.X[rs2], n)
 		} else if op == 0x6F { // JAL
 			b20 := (w >> 31) & 1; b10_1 := (w >> 21) & 0x3FF; b11 := (w >> 20) & 1; b19_12 := (w >> 12) & 0xFF
 			imm := signExt((b20<<20)|(b19_12<<12)|(b11<<11)|(b10_1<<1), 21)
-			if rd != 0 { vm.X[rd] = u64(curPC + 4) }
-			vm.PC = u32(i64(curPC) + imm)
+			if rd != 0 { vm.X[rd] = curPC + 4 }
+			vm.PC = u64(i64(curPC) + imm)
 		} else if op == 0x67 { // JALR
 			imm := signExt(w>>20, 12)
-			target := u32(i64(vm.X[rs1])+imm) & ^u32(1)
-			if rd != 0 { vm.X[rd] = u64(curPC + 4) }
+			target := u64(i64(vm.X[rs1])+imm) & ^u64(1)
+			if rd != 0 { vm.X[rd] = curPC + 4 }
 			vm.PC = target
 		} else if op == 0x63 { // BRANCH
 			b12 := (w >> 31) & 1; b10_5 := (w >> 25) & 0x3F; b4_1 := (w >> 8) & 0xF; b11 := (w >> 7) & 1
@@ -744,7 +1079,7 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 			take := false
 			if f3 == 0 { take = (vm.X[rs1] == vm.X[rs2]) }
 			if f3 == 1 { take = (vm.X[rs1] != vm.X[rs2]) }
-			if take { vm.PC = u32(i64(curPC) + imm) }
+			if take { vm.PC = u64(i64(curPC) + imm) }
 		}
 	}
 	return 0, false

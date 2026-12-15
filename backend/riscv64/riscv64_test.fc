@@ -247,3 +247,119 @@ func TestFiberPingPong(t *testing.T) {
 		t.Error("RV64VM fiber ping-pong expected 347")
 	}
 }
+
+// TestStep12Ops exercises globals with initial bytes and a pointer relocation,
+// OpConstBytes, 8/16-bit loads and stores, OpUnary, OpCast, OpSelect, OpMemCopy,
+// OpZeroInit, OpSwitch, shifts, udiv/rem and unsigned compares. Each term is listed
+// with its expected value; the sum is 132542.
+func TestStep12Ops(t *testing.T) {
+	m.Reset("step12", ir.LayoutX64())
+	empty := [0]u32{}
+	arr4 := m.Types.InternArray(ir.TyU8, 4)
+	g0 := m.AddGlobal("g0", arr4, ir.AddrGeneric, true, false)
+	init0 := [4]byte{1, 2, 3, 250}
+	_ = m.SetGlobalInitBytes(g0, init0[:])
+	g1 := m.AddGlobal("g1", ir.TyRawPtr, ir.AddrGeneric, true, false)
+	_ = m.AddGlobalReloc(g1, 0, ir.GRelocGlobal, g0, 2)
+	fid := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	bA := m.AddBlock(fid, ir.HintNone)
+	bB := m.AddBlock(fid, ir.HintNone)
+	bC := m.AddBlock(fid, ir.HintNone)
+	bJ := m.AddBlock(fid, ir.HintNone)
+	var terms [32]u32
+	n := 0
+	ld := func(blk u32, ty u32, p u32, off u32) u32 {
+		v := m.NewVal(ty)
+		m.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ty, A: p, B: off})
+		return v
+	}
+	c := func(v i64) u32 { return m.EmitConstInt(b, ir.TyI64, v) }
+
+	pg0 := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: pg0, TypeID: ir.TyRawPtr, A: g0})
+	terms[n] = ld(b, ir.TyU8, pg0, 3); n++                       // 250
+	pg1 := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: pg1, TypeID: ir.TyRawPtr, A: g1})
+	terms[n] = ld(b, ir.TyU8, ld(b, ir.TyRawPtr, pg1, 0), 0); n++ // 3
+	cell := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: cell, TypeID: ir.TyI64})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: cell, B: c(-5)})
+	s16 := ld(b, ir.TyI16, cell, 0)
+	terms[n] = s16; n++                                             // -5
+	terms[n] = ld(b, ir.TyU16, cell, 0); n++                        // 65531
+	neg := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNeg, Dst: neg, TypeID: ir.TyI64, A: terms[0]})
+	terms[n] = neg; n++                                             // -250
+	not := m.NewVal(ir.TyBool)
+	m.Emit(b, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, Dst: not, TypeID: ir.TyBool, A: c(0)})
+	terms[n] = not; n++                                             // 1
+	bn := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpUnary, Aux: ir.UnBitNot, Dst: bn, TypeID: ir.TyI64, A: c(0)})
+	terms[n] = bn; n++                                              // -1
+	tr := m.NewVal(ir.TyU8)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: tr, TypeID: ir.TyU8, A: c(300)})
+	terms[n] = tr; n++                                              // 44
+	zx := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: zx, TypeID: ir.TyI64, A: s16})
+	terms[n] = zx; n++                                              // 65531
+	sx := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastSExt, Dst: sx, TypeID: ir.TyI64, A: s16})
+	terms[n] = sx; n++                                              // -5
+	s1 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpSelect, Dst: s1, TypeID: ir.TyI64, A: c(1), B: c(7), C: c(9)})
+	terms[n] = s1; n++                                              // 7
+	s2 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpSelect, Dst: s2, TypeID: ir.TyI64, A: c(0), B: c(7), C: c(9)})
+	terms[n] = s2; n++                                              // 9
+	arr16 := m.Types.InternArray(ir.TyU8, 16)
+	buf := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: arr16})
+	m.Emit(b, ir.Inst{Op: ir.OpMemCopy, Aux: 1, A: buf, B: pg0, C: 4})
+	terms[n] = ld(b, ir.TyU8, buf, 3); n++                          // 250
+	m.Emit(b, ir.Inst{Op: ir.OpZeroInit, A: buf, B: 16})
+	terms[n] = ld(b, ir.TyU8, buf, 3); n++                          // 0
+	mark := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: mark, TypeID: ir.TyI64})
+	cs := m.ArgCount
+	m.AddArg(c(1)); m.AddArg(bA)
+	m.AddArg(c(2)); m.AddArg(bB)
+	m.Emit(b, ir.Inst{Op: ir.OpSwitch, Aux: 2, A: c(2), B: bC, C: cs})
+	m.Emit(bA, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: mark, B: m.EmitConstInt(bA, ir.TyI64, 10)})
+	m.Emit(bA, ir.Inst{Op: ir.OpBr, A: bJ})
+	m.Emit(bB, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: mark, B: m.EmitConstInt(bB, ir.TyI64, 20)})
+	m.Emit(bB, ir.Inst{Op: ir.OpBr, A: bJ})
+	m.Emit(bC, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: mark, B: m.EmitConstInt(bC, ir.TyI64, 30)})
+	m.Emit(bC, ir.Inst{Op: ir.OpBr, A: bJ})
+	terms[n] = ld(bJ, ir.TyI64, mark, 0); n++                       // 20
+	cj := func(v i64) u32 { return m.EmitConstInt(bJ, ir.TyI64, v) }
+	terms[n] = m.EmitBin(bJ, ir.BinShl, ir.TyI64, cj(1), cj(10)); n++    // 1024
+	terms[n] = m.EmitBin(bJ, ir.BinLShr, ir.TyI64, cj(256), cj(4)); n++  // 16
+	terms[n] = m.EmitBin(bJ, ir.BinAShr, ir.TyI64, cj(-16), cj(2)); n++  // -4
+	terms[n] = m.EmitBin(bJ, ir.BinUDiv, ir.TyI64, cj(100), cj(7)); n++  // 14
+	terms[n] = m.EmitBin(bJ, ir.BinSRem, ir.TyI64, cj(-7), cj(3)); n++   // -1
+	terms[n] = m.EmitBin(bJ, ir.BinURem, ir.TyI64, cj(100), cj(7)); n++  // 2
+	terms[n] = m.EmitCmp(bJ, ir.CmpUGt, cj(-1), cj(1)); n++             // 1
+	terms[n] = m.EmitCmp(bJ, ir.CmpUGe, cj(1), cj(1)); n++              // 1
+	strTy := ir.TyStr
+	hs := m.NewVal(strTy)
+	m.Emit(bJ, ir.Inst{Op: ir.OpConstBytes, Dst: hs, TypeID: strTy, A: m.Strings.InternStr("hey")})
+	hp := m.NewVal(ir.TyRawPtr)
+	m.Emit(bJ, ir.Inst{Op: ir.OpFatData, Dst: hp, TypeID: ir.TyRawPtr, A: hs})
+	terms[n] = ld(bJ, ir.TyU8, hp, 1); n++                          // 'e' = 101
+	hl := m.NewVal(ir.TyI64)
+	m.Emit(bJ, ir.Inst{Op: ir.OpFatMeta, Dst: hl, TypeID: ir.TyI64, A: hs})
+	terms[n] = hl; n++                                              // 3
+	sum := terms[0]
+	for k := 1; k < n; k++ { sum = m.EmitBin(bJ, ir.BinAdd, ir.TyI64, sum, terms[k]) }
+	m.EmitRet(bJ, sum)
+
+	if !riscv64.CompileModule(&m, &st) || !riscv64.LinkELF64(&st) {
+		t.Error("RV64 step 1.2 compile/link failed")
+	}
+	got, ok := rvm.ExecStart(&st, 200000)
+	if !ok || got != 132542 {
+		t.Error("RV64VM step 1.2 checksum expected 132542")
+	}
+}
