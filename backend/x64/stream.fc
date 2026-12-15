@@ -107,9 +107,10 @@ func StreamCompileFunc(m const *ir.Module, s *State, lc *LowerCtx, ss *StreamSta
 func StreamFinish(m const *ir.Module, s *State, ss *StreamState) bool {
 	s.FuncCount = m.FuncCount
 	if ss.RT.NeedRegion {
+		ss.RT.RegionInitBytes = u32(effectiveRegionInitBytes(s.RegionInitBytes))
 		s.BssLen = (s.BssLen + 15) & ^u32(15)
 		ss.RT.RegionBss = s.BssLen
-		s.BssLen += u32(32 + RegionInitBytes)
+		s.BssLen += u32(32) + ss.RT.RegionInitBytes
 	}
 	if ss.RT.NeedWinArgs {
 		s.BssLen = (s.BssLen + 15) & ^u32(15)

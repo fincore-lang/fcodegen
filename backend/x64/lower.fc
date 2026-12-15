@@ -671,9 +671,10 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		scanBlockRuntimeNeeds(m, &rt, bi, win64)
 	}
 	if rt.NeedRegion {
+		rt.RegionInitBytes = u32(effectiveRegionInitBytes(s.RegionInitBytes))
 		s.BssLen = (s.BssLen + 15) & ^u32(15)
 		rt.RegionBss = s.BssLen
-		s.BssLen += u32(32 + RegionInitBytes)
+		s.BssLen += u32(32) + rt.RegionInitBytes
 		rt.LblRegionEnter = s.NewLabel()
 		rt.LblRegionAlloc = s.NewLabel()
 		rt.LblRegionExit = s.NewLabel()

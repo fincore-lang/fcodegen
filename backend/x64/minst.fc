@@ -222,9 +222,10 @@ type State struct {
 	ExtBlobHas    [256]bool
 	ExtBlobCount  u32
 	ExtRoLen      u32
-	BssLen      u32
-	BssRetBuf    u32
-	BssProcArgs  u32
+	BssLen          u32
+	BssRetBuf       u32
+	BssProcArgs     u32
+	RegionInitBytes u32 // optional caller-configured initial Tier 1 region chunk size (0 => 256 KiB default)
 	GlobOff      [2048]u32
 	GlobInRodata [2048]bool
 	RoFixups     [MaxRoFixups]RoFixup

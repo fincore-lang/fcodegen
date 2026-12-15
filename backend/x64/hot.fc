@@ -223,7 +223,7 @@ func resolveLiveBssAddr(s const *State, m const *ir.Module, ss const *StreamStat
 			return base + u64(off-s.BssProcArgs), true
 		}
 	}
-	if ss.RT.NeedRegion && off >= ss.RT.RegionBss && off < ss.RT.RegionBss+u32(32+RegionInitBytes) {
+	if ss.RT.NeedRegion && off >= ss.RT.RegionBss && off < ss.RT.RegionBss+u32(32)+u32(effectiveRegionInitBytes(ss.RT.RegionInitBytes)) {
 		if base, ok := hm.Lookup(hotFnv64Tag("__rt_bss", 2), 3); ok {
 			return base + u64(off-ss.RT.RegionBss), true
 		}
