@@ -15,6 +15,16 @@ const (
 	MaxFixups usize = 2048
 
 	SramFrame u16 = 0x0200 // base of local 16-bit slots in SRAM
+	SramTop   u32 = 2560   // end of the SRAM used by frames and the region arena
+
+	// Tier 1 region arena at the top of SRAM, below SramTop; frames must stay below it.
+	// [base+0..1] = used byte count, [base+2..3] = RegionMagic once initialized, arena at base+16.
+	// SRAM is not zeroed at reset, so OpRegionEnter checks the magic.
+	RegionHdr      u32 = 16
+	RegionMagic    u16 = 0x4752 // "RG"
+	RegionDefault  u32 = 256
+	RegionMax      u32 = 1024
+	RegionTrapCode u8  = 134    // R24 = 134, then BREAK, on region overflow or a negative size
 	BitC      u8  = 0
 	BitZ      u8  = 1
 	BitN      u8  = 2
@@ -42,6 +52,9 @@ type State struct {
 	FuncOff    [ir.MaxFuncs]u32
 	ValOff     [256]u16
 	ValBase    u32
+	NeedRegion  bool
+	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
+	RegionBase  u16 // SRAM address of the region header
 }
 
 func (s *State) Reset() {
@@ -49,6 +62,9 @@ func (s *State) Reset() {
 	s.HexLen = 0
 	s.LabelCount = 1
 	s.FixCount = 0
+	s.NeedRegion = false
+	s.RegionBytes = 0
+	s.RegionBase = 0
 }
 
 func (s *State) emit16(w u16) {
@@ -103,6 +119,9 @@ func (s *State) lddZ1(rd u8) { s.emit16(0x8001 | (u16(rd&31) << 4)) }        // 
 func (s *State) stZ(rr u8) { s.emit16(0x8200 | (u16(rr&31) << 4)) }          // ST Z, Rr
 func (s *State) stdZ1(rr u8) { s.emit16(0x8201 | (u16(rr&31) << 4)) }        // STD Z+1, Rr
 func (s *State) ret() { s.emit16(0x9508) }
+func (s *State) andi(rd u8, k u8) { s.emit16(0x7000 | ((u16(k)&0xF0) << 4) | (u16(rd-16) << 4) | (u16(k) & 0x0F)) }
+func (s *State) stZInc(rr u8) { s.emit16(0x9201 | (u16(rr&31) << 4)) } // ST Z+, Rr
+func (s *State) brk() { s.emit16(0x9598) }                               // BREAK
 func (s *State) rjmp(lbl u32) { s.addFix(FixRjmp, lbl, 0); s.emit16(0xC000) }
 func (s *State) brbs(bit u8, lbl u32) { s.addFix(FixBrbs, lbl, bit); s.emit16(0xF000 | u16(bit&7)) }
 func (s *State) brbc(bit u8, lbl u32) { s.addFix(FixBrbc, lbl, bit); s.emit16(0xF400 | u16(bit&7)) }
@@ -112,6 +131,84 @@ func (s const *State) addrOf(v u32) u16 {
 	idx := usize(v - s.ValBase)
 	if idx >= 256 { return SramFrame }
 	return s.ValOff[idx]
+}
+
+// emitRegionEnter lowers OpRegionEnter: initialize the header on first use, then token = used.
+func (s *State) emitRegionEnter(ins ir.Inst) {
+	ready := s.newLabel()
+	base := s.RegionBase
+	s.load16(24, base+2)
+	s.ldi(22, u8(RegionMagic&0xFF)); s.ldi(23, u8(RegionMagic>>8))
+	s.cp(24, 22); s.cpc(25, 23)
+	s.brbs(BitZ, ready)
+	s.store16(base+2, 22)
+	s.ldi(24, 0); s.ldi(25, 0)
+	s.store16(base, 24)
+	s.bindLabel(ready)
+	s.load16(24, base)
+	if ins.Dst != 0 { s.store16(s.addrOf(ins.Dst), 24) }
+}
+
+// emitRegionAlloc lowers OpRegionAlloc: a zeroed, 16-byte aligned bump allocation from
+// the bounded arena. A negative size or an exhausted arena sets R24 = 134 and executes BREAK.
+func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
+	trap := s.newLabel()
+	start := s.newLabel()
+	sizeOk := s.newLabel()
+	zeroLoop := s.newLabel()
+	done := s.newLabel()
+	base := s.RegionBase
+	capLo := u8(s.RegionBytes & 0xFF)
+	capHi := u8((s.RegionBytes >> 8) & 0xFF)
+	// The trap block comes first so that every branch to it is a short backward branch.
+	s.rjmp(start)
+	s.bindLabel(trap)
+	s.ldi(24, RegionTrapCode); s.ldi(25, 0)
+	s.brk()
+	s.bindLabel(start)
+	if ins.B != 0 {
+		s.load16(24, s.addrOf(ins.B))
+	} else {
+		sz := frame.RegionAllocSize(m, ins.TypeID, 16)
+		s.ldi(24, u8(sz&0xFF)); s.ldi(25, u8((sz>>8)&0xFF))
+	}
+	// trap if size < 0 or capacity < size (signed 16-bit)
+	s.ldi(22, 0); s.ldi(23, 0)
+	s.cp(24, 22); s.cpc(25, 23)
+	s.brbs(BitS, trap)
+	s.ldi(22, capLo); s.ldi(23, capHi)
+	s.cp(22, 24); s.cpc(23, 25)
+	s.brbs(BitS, trap)
+	// r24:25 = max(16, (size + 15) & -16)
+	s.ldi(22, 15); s.ldi(23, 0)
+	s.add(24, 22); s.adc(25, 23)
+	s.andi(24, 0xF0)
+	s.ldi(22, 0); s.ldi(23, 0)
+	s.cp(24, 22); s.cpc(25, 23)
+	s.brbc(BitZ, sizeOk)
+	s.ldi(24, 16); s.ldi(25, 0)
+	s.bindLabel(sizeOk)
+	// r20:21 = used; r18:19 = used + size; trap if capacity < r18:19
+	s.load16(20, base)
+	s.load16(18, base)
+	s.add(18, 24); s.adc(19, 25)
+	s.ldi(22, capLo); s.ldi(23, capHi)
+	s.cp(22, 18); s.cpc(23, 19)
+	s.brbs(BitS, trap)
+	s.store16(base, 18)
+	// Z = base + 16 + used
+	arena := u32(base) + RegionHdr
+	s.ldi(30, u8(arena&0xFF)); s.ldi(31, u8((arena>>8)&0xFF))
+	s.add(30, 20); s.adc(31, 21)
+	if ins.Dst != 0 { s.store16(s.addrOf(ins.Dst), 30) }
+	// Zero the block byte by byte: SRAM is reused after OpRegionExit.
+	s.ldi(16, 0); s.ldi(22, 1); s.ldi(23, 0)
+	s.bindLabel(zeroLoop)
+	s.stZInc(16)
+	s.sub(24, 22); s.sbc(25, 23)
+	s.brbc(BitZ, zeroLoop)
+	s.rjmp(done)
+	s.bindLabel(done)
 }
 
 func (s *State) load16(rLo u8, addr u16) { s.lds(rLo, addr); s.lds(rLo+1, addr+1) }
@@ -185,6 +282,14 @@ func (s *State) patchFixups() bool {
 // CompileModule compiles an fMIR Module into 16-bit AVR ATmega32U4 machine code + Intel HEX!
 func CompileModule(m const *ir.Module, s *State) bool {
 	s.Reset()
+	frameTop := SramTop
+	if frame.UsesRegion(m) {
+		s.NeedRegion = true
+		s.RegionBytes = frame.RegionBytes(m.RegionInitBytes, RegionDefault, 16, RegionMax)
+		if s.RegionBytes == 0 { return false }
+		frameTop = SramTop - RegionHdr - s.RegionBytes
+		s.RegionBase = u16(frameTop)
+	}
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		fn := m.Funcs[fi]
 		s.FuncOff[fi] = s.Pos
@@ -216,8 +321,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			curAddr += 2
 		}
 		allocaOff := u32(curAddr)
-		if allocaOff > 2560 { return false }
-		extra := frame.Bytes(m, fn, 2, 2560 - allocaOff)
+		if allocaOff > frameTop { return false }
+		extra := frame.Bytes(m, fn, 2, frameTop - allocaOff)
 		if extra < 0 { return false }
 
 		var blkLbl [128]u32
@@ -324,7 +429,15 @@ func CompileModule(m const *ir.Module, s *State) bool {
 				} else if op == ir.OpReturn {
 					if ins.Aux >= 1 && ins.A != 0 { s.load16(24, s.addrOf(ins.A)) }
 					s.ret()
-				} else if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+				} else if op == ir.OpRegionEnter {
+					s.emitRegionEnter(ins)
+				} else if op == ir.OpRegionAlloc {
+					s.emitRegionAlloc(m, ins)
+				} else if op == ir.OpRegionExit {
+					// used = token (O(1) bulk rewind)
+					if ins.A != 0 { s.load16(24, s.addrOf(ins.A)) } else { s.ldi(24, 0); s.ldi(25, 0) }
+					s.store16(s.RegionBase, 24)
+				} else if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					return false
 				}
 			}
@@ -341,6 +454,7 @@ type AVRVM struct {
 	Sram [2560]byte
 	PC   u32 // byte offset
 	SREG u8
+	Trap bool // true after BREAK (R24:R25 holds the trap code)
 }
 
 func (vm *AVRVM) setFlag(bit u8, on bool) {
@@ -368,6 +482,7 @@ func (vm *AVRVM) ExecFunc(s const *State, funcOff u32, arg16 u16, maxSteps u32) 
 	vm.R[25] = u8(arg16 >> 8)
 	vm.PC = funcOff
 	vm.SREG = 0
+	vm.Trap = false
 
 	for step := u32(0); step < maxSteps; step++ {
 		if usize(vm.PC)+2 > MaxFlash { return 0, false }
@@ -376,6 +491,21 @@ func (vm *AVRVM) ExecFunc(s const *State, funcOff u32, arg16 u16, maxSteps u32) 
 
 		if w == 0x9508 { // RET
 			return u16(vm.R[24]) | (u16(vm.R[25]) << 8), true
+		} else if w == 0x9598 { // BREAK
+			vm.Trap = true
+			return u16(vm.R[24]) | (u16(vm.R[25]) << 8), false
+		} else if (w & 0xF000) == 0x7000 { // ANDI
+			rd := 16 + u8((w>>4)&15)
+			k := u8(((w >> 4) & 0xF0) | (w & 0x0F))
+			vm.R[rd] &= k
+			vm.setFlag(BitZ, vm.R[rd] == 0); vm.setFlag(BitN, (vm.R[rd]&0x80) != 0); vm.setFlag(BitV, false)
+			vm.setFlag(BitS, (vm.R[rd]&0x80) != 0)
+		} else if (w & 0xFE0F) == 0x9201 { // ST Z+, Rr
+			rr := u8((w >> 4) & 31)
+			z := u16(vm.R[30]) | (u16(vm.R[31]) << 8)
+			if usize(z) < 2560 { vm.Sram[z] = vm.R[rr] }
+			z++
+			vm.R[30] = u8(z & 0xFF); vm.R[31] = u8(z >> 8)
 		} else if (w & 0xF000) == 0xE000 { // LDI
 			rd := 16 + u8((w>>4)&15)
 			k := u8(((w >> 4) & 0xF0) | (w & 0x0F))

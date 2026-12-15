@@ -12,6 +12,15 @@ const (
 	ELFBaseVaddr u64 = 0x400000
 	ELFCodeOff   u64 = 0x1000
 
+	// Tier 1 region arena: a bounded BSS segment at a fixed address.
+	// [RegionVaddr+0] holds the used byte count; the arena starts at RegionVaddr+16.
+	RegionVaddr       u64 = 0x10000000
+	RegionHdr         u32 = 16
+	RegionDefault     u32 = 262144   // 256 KiB, the same default as x64
+	RegionMax         u32 = 0x7FFF0000
+	RegionTrapCode    i32 = 134      // exit status for region overflow or a negative size
+	VMRegionWindow    usize = 65552  // VM maps RegionVaddr .. RegionVaddr+64 KiB+16
+
 	MaxCode   usize = 131072
 	MaxOut    usize = 262144
 	MaxLabels usize = 4096
@@ -26,6 +35,10 @@ const (
 	RT2   u8 = 7
 	RA0   u8 = 10
 	RA7   u8 = 17
+	RT3   u8 = 28
+	RT4   u8 = 29
+	RT5   u8 = 30
+	RT6   u8 = 31
 
 	FixJAL   u8 = 1 // JAL x0, lbl (unconditional jump)
 	FixBNE   u8 = 2 // BNE rs1, x0, lbl
@@ -48,6 +61,8 @@ type State struct {
 	FuncOff    [ir.MaxFuncs]u32
 	ValOff     [1024]u32
 	ValBase    u32
+	NeedRegion  bool
+	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 }
 
 func (s *State) Reset() {
@@ -55,6 +70,8 @@ func (s *State) Reset() {
 	s.OutLen = 0
 	s.LabelCount = 1
 	s.FixCount = 0
+	s.NeedRegion = false
+	s.RegionBytes = 0
 }
 
 func (s *State) emit32(w u32) {
@@ -158,9 +175,65 @@ func (s const *State) offOf(v u32) i32 {
 	return i32(s.ValOff[idx])
 }
 
+// emitRegionAlloc lowers OpRegionAlloc: a zeroed, 16-byte aligned bump allocation
+// from the bounded arena. A negative size or an exhausted arena exits with status 134.
+func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
+	trap := s.newLabel()
+	zeroLoop := s.newLabel()
+	done := s.newLabel()
+	if ins.B != 0 {
+		s.ld(RT1, RSP, s.offOf(ins.B))
+	} else {
+		s.loadImm(RT1, i64(frame.RegionAllocSize(m, ins.TypeID, 16)))
+	}
+	// trap if size < 0 or size > capacity
+	s.slt(RT0, RT1, RZero)
+	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	s.loadImm(RT2, i64(s.RegionBytes))
+	s.sltu(RT0, RT2, RT1)
+	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	// RT1 = (RT1 + 15) & -16; RT1 += 16 * (RT1 == 0)
+	s.addi(RT1, RT1, 15)
+	s.addi(RT2, RZero, -16)
+	s.and(RT1, RT1, RT2)
+	s.sltiu(RT0, RT1, 1)
+	s.addi(RT2, RZero, 16)
+	s.mul(RT0, RT0, RT2)
+	s.add(RT1, RT1, RT0)
+	// RT4 = used; RT5 = used + size; trap if RT5 > capacity
+	s.loadImm(RT3, i64(RegionVaddr))
+	s.ld(RT4, RT3, 0)
+	s.add(RT5, RT4, RT1)
+	s.loadImm(RT2, i64(s.RegionBytes))
+	s.sltu(RT0, RT2, RT5)
+	s.addFix(FixBNE, trap, RT0); s.emit32(0x63)
+	s.sd(RT5, RT3, 0)
+	// RT6 = RegionVaddr + 16 + used
+	s.addi(RT6, RT3, i32(RegionHdr))
+	s.add(RT6, RT6, RT4)
+	if ins.Dst != 0 { s.sd(RT6, RSP, s.offOf(ins.Dst)) }
+	// Zero the block: the arena is reused after OpRegionExit.
+	s.bindLabel(zeroLoop)
+	s.sd(RZero, RT6, 0)
+	s.addi(RT6, RT6, 8)
+	s.addi(RT1, RT1, -8)
+	s.addFix(FixBNE, zeroLoop, RT1); s.emit32(0x63)
+	s.addFix(FixJAL, done, 0); s.emit32(0x6F)
+	s.bindLabel(trap)
+	s.addi(RA0, RZero, RegionTrapCode)
+	s.addi(RA7, RZero, 93)
+	s.ecall()
+	s.bindLabel(done)
+}
+
 // CompileModule compiles an fMIR Module into native 64-bit RISC-V (RV64IM) machine code!
 func CompileModule(m const *ir.Module, s *State) bool {
 	s.Reset()
+	if frame.UsesRegion(m) {
+		s.NeedRegion = true
+		s.RegionBytes = frame.RegionBytes(m.RegionInitBytes, RegionDefault, 4096, RegionMax)
+		if s.RegionBytes == 0 { return false }
+	}
 
 	// _start: JAL ra, entryFn; ADDI a7, x0, 93 (SYS_exit); ECALL (a0 holds exit code!)
 	entryFn := u32(0)
@@ -291,7 +364,19 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.ld(RRA, RSP, 0)
 					s.addi(RSP, RSP, frameSz)
 					s.ret()
-				} else if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+				} else if op == ir.OpRegionEnter {
+					// token = used byte count
+					s.loadImm(RT0, i64(RegionVaddr))
+					s.ld(RT0, RT0, 0)
+					if ins.Dst != 0 { s.sd(RT0, RSP, s.offOf(ins.Dst)) }
+				} else if op == ir.OpRegionAlloc {
+					s.emitRegionAlloc(m, ins)
+				} else if op == ir.OpRegionExit {
+					// used = token (O(1) bulk rewind)
+					if ins.A != 0 { s.ld(RT0, RSP, s.offOf(ins.A)) } else { s.addi(RT0, RZero, 0) }
+					s.loadImm(RT1, i64(RegionVaddr))
+					s.sd(RT0, RT1, 0)
+				} else if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					return false
 				}
 			}
@@ -336,13 +421,22 @@ func LinkELF64(s *State) bool {
 	put4(s.OutBuf[:], 20, 1)
 	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff)
 	put8(s.OutBuf[:], 32, 64)
-	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, 2); put2(s.OutBuf[:], 58, 64)
+	var phnum u16 = 2
+	if s.NeedRegion { phnum = 3 }
+	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, phnum); put2(s.OutBuf[:], 58, 64)
 
 	put4(s.OutBuf[:], 64+0, 1); put4(s.OutBuf[:], 64+4, 5)
 	put8(s.OutBuf[:], 64+8, ELFCodeOff); put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff); put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
 	put8(s.OutBuf[:], 64+32, u64(s.CodeLen)); put8(s.OutBuf[:], 64+40, u64(s.CodeLen)); put8(s.OutBuf[:], 64+48, 0x1000)
 
 	put4(s.OutBuf[:], 120+0, 0x6474E551); put4(s.OutBuf[:], 120+4, 6); put8(s.OutBuf[:], 120+48, 16)
+
+	if s.NeedRegion {
+		// PT_LOAD RW, zero-filled: region header + arena (0 bytes on disk)
+		put4(s.OutBuf[:], 176+0, 1); put4(s.OutBuf[:], 176+4, 6)
+		put8(s.OutBuf[:], 176+8, 0); put8(s.OutBuf[:], 176+16, RegionVaddr); put8(s.OutBuf[:], 176+24, RegionVaddr)
+		put8(s.OutBuf[:], 176+32, 0); put8(s.OutBuf[:], 176+40, u64(RegionHdr)+u64(s.RegionBytes)); put8(s.OutBuf[:], 176+48, 0x1000)
+	}
 
 	for i := usize(0); i < usize(s.CodeLen); i++ { s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i] }
 	s.OutLen = total
@@ -351,12 +445,19 @@ func LinkELF64(s *State) bool {
 
 // Built-in 64-bit RV64IM ISA VM for Triple-Oracle Verification!
 type RV64VM struct {
-	X   [32]u64
-	Mem [16384]byte
+	X    [32]u64
+	Mem  [16384]byte
+	RMem [VMRegionWindow]byte // region header + arena window at RegionVaddr
 	PC  u32
 }
 
 func (vm *RV64VM) read64(addr u64) u64 {
+	if addr >= RegionVaddr && usize(addr-RegionVaddr)+8 <= VMRegionWindow {
+		ro := usize(addr - RegionVaddr)
+		var rv u64 = 0
+		for k := usize(0); k < 8; k++ { rv |= u64(vm.RMem[ro+k]) << u64(k*8) }
+		return rv
+	}
 	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return 0 }
 	o := usize(addr - 0x10000)
 	var v u64 = 0
@@ -365,6 +466,11 @@ func (vm *RV64VM) read64(addr u64) u64 {
 }
 
 func (vm *RV64VM) write64(addr u64, v u64) {
+	if addr >= RegionVaddr && usize(addr-RegionVaddr)+8 <= VMRegionWindow {
+		ro := usize(addr - RegionVaddr)
+		for k := usize(0); k < 8; k++ { vm.RMem[ro+k] = byte(v >> u64(k*8)) }
+		return
+	}
 	if addr < 0x10000 || usize(addr-0x10000)+8 > 16384 { return }
 	o := usize(addr - 0x10000)
 	for k := usize(0); k < 8; k++ { vm.Mem[o+k] = byte(v >> u64(k*8)) }
@@ -378,6 +484,7 @@ func signExt(v u32, bits u32) i64 {
 // ExecStart executes the compiled RV64IM binary from `_start` until ECALL (SYS_exit=93) and returns a0!
 func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 	for i := usize(0); i < 32; i++ { vm.X[i] = 0 }
+	for i := usize(0); i < VMRegionWindow; i++ { vm.RMem[i] = 0 }
 	vm.X[RSP] = 0x13F00
 	vm.PC = 0
 	for step := u32(0); step < maxSteps; step++ {

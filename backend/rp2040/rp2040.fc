@@ -15,6 +15,16 @@ const (
 	Boot2Size u32 = 0x100
 	CodeBase  u32 = 0x100 // code starts right after 256B boot2
 
+	// Tier 1 region arena at the bottom of SRAM (the stack grows down from the top).
+	// [RegionBase+0] = used byte count, [RegionBase+4] = RegionMagic once initialized,
+	// arena at RegionBase+16. SRAM is not zeroed at reset, so OpRegionEnter checks the magic.
+	RegionBase     u32 = 0x20000000
+	RegionHdr      u32 = 16
+	RegionMagic    u32 = 0x52474E31 // "RGN1"
+	RegionDefault  u32 = 16384      // 16 KiB of the 264 KiB SRAM
+	RegionMax      u32 = 131072     // at most half of SRAM
+	RegionTrapCode u8  = 134        // UDF #134 on region overflow or a negative size
+
 	MaxFlash  usize = 32768
 	MaxUF2    usize = 131072
 	MaxLabels usize = 2048
@@ -48,6 +58,8 @@ type State struct {
 	FuncOff    [ir.MaxFuncs]u32
 	ValOff     [512]u32
 	ValBase    u32
+	NeedRegion  bool
+	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 }
 
 func (s *State) Reset() {
@@ -55,6 +67,8 @@ func (s *State) Reset() {
 	s.UF2Len = 0
 	s.LabelCount = 1
 	s.FixCount = 0
+	s.NeedRegion = false
+	s.RegionBytes = 0
 	for i := usize(0); i < 512; i++ { s.Flash[i] = 0 }
 }
 
@@ -131,6 +145,84 @@ func (s *State) loadConst32(rd u8, val i64) {
 	s.thMovImm(rd, u8((v>>8)&0xFF))
 	s.emit16(0x0200 | (u16(rd&7) << 3) | u16(rd&7)) // lsls rd, rd, #8
 	if (v & 0xFF) != 0 { s.thAddImm8(rd, u8(v&0xFF)) }
+}
+
+// loadImm32 loads any 32-bit constant with MOVS/LSLS/ADDS (ARMv6-M has no MOVW/MOVT).
+func (s *State) loadImm32(rd u8, v u32) {
+	s.thMovImm(rd, u8(v>>24))
+	for sh := 16; sh >= 0; sh -= 8 {
+		s.emit16(0x0200 | (u16(rd&7) << 3) | u16(rd&7)) // lsls rd, rd, #8
+		b := u8((v >> u32(sh)) & 0xFF)
+		if b != 0 { s.thAddImm8(rd, b) }
+	}
+}
+
+// emitRegionEnter lowers OpRegionEnter: initialize the header on first use, then r0 = used.
+func (s *State) emitRegionEnter(ins ir.Inst) {
+	ready := s.newLabel()
+	s.loadImm32(3, RegionBase)
+	s.loadImm32(4, RegionBase+4)
+	s.thLdrReg(5, 4)
+	s.loadImm32(6, RegionMagic)
+	s.thCmpReg(5, 6)
+	s.thBcc(CondEQ, ready)
+	s.thStrReg(6, 4)
+	s.thMovImm(5, 0)
+	s.thStrReg(5, 3)
+	s.bindLabel(ready)
+	s.thLdrReg(0, 3)
+	if ins.Dst != 0 { s.thStrSP(0, s.slotOf(ins.Dst)) }
+}
+
+// emitRegionAlloc lowers OpRegionAlloc: a zeroed, 16-byte aligned bump allocation
+// from the bounded arena. A negative size or an exhausted arena executes UDF #134.
+func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
+	trap := s.newLabel()
+	sizeOk := s.newLabel()
+	zeroLoop := s.newLabel()
+	done := s.newLabel()
+	if ins.B != 0 {
+		s.thLdrSP(1, s.slotOf(ins.B))
+	} else {
+		s.loadImm32(1, frame.RegionAllocSize(m, ins.TypeID, 16))
+	}
+	s.thCmpImm(1, 0)
+	s.thBcc(CondLT, trap)
+	s.loadImm32(2, s.RegionBytes)
+	s.thCmpReg(2, 1)
+	s.thBcc(CondLT, trap)
+	// r1 = max(16, (r1 + 15) & -16)
+	s.thAddImm8(1, 15)
+	s.loadImm32(2, 0xFFFFFFF0)
+	s.thAnd(1, 2)
+	s.thCmpImm(1, 0)
+	s.thBcc(CondNE, sizeOk)
+	s.thMovImm(1, 16)
+	s.bindLabel(sizeOk)
+	// r4 = used; r5 = used + size; trap if r5 > capacity
+	s.loadImm32(3, RegionBase)
+	s.thLdrReg(4, 3)
+	s.thAddReg(5, 4, 1)
+	s.loadImm32(2, s.RegionBytes)
+	s.thCmpReg(2, 5)
+	s.thBcc(CondLT, trap)
+	s.thStrReg(5, 3)
+	// r6 = RegionBase + 16 + used
+	s.loadImm32(6, RegionBase+RegionHdr)
+	s.thAddReg(6, 6, 4)
+	if ins.Dst != 0 { s.thStrSP(6, s.slotOf(ins.Dst)) }
+	// Zero the block: SRAM is reused after OpRegionExit.
+	s.thMovImm(7, 0)
+	s.bindLabel(zeroLoop)
+	s.thStrReg(7, 6)
+	s.thAddImm8(6, 4)
+	s.thSubImm8(1, 4)
+	s.thCmpImm(1, 0)
+	s.thBcc(CondNE, zeroLoop)
+	s.thB(done)
+	s.bindLabel(trap)
+	s.emit16(0xDE00 | u16(RegionTrapCode)) // udf #134
+	s.bindLabel(done)
 }
 
 func (s const *State) slotOf(v u32) u8 {
@@ -223,6 +315,11 @@ func (s *State) PackageUF2() bool {
 // CompileModule compiles an fMIR Module to ARMv6-M Thumb-16 machine code + RP2040 UF2!
 func CompileModule(m const *ir.Module, s *State) bool {
 	s.Reset()
+	if frame.UsesRegion(m) {
+		s.NeedRegion = true
+		s.RegionBytes = frame.RegionBytes(m.RegionInitBytes, RegionDefault, 16, RegionMax)
+		if s.RegionBytes == 0 { return false }
+	}
 	s.emitBoot2()
 
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
@@ -363,7 +460,16 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					if ins.Aux >= 1 && ins.A != 0 { s.thLdrSP(0, s.slotOf(ins.A)) }
 					if frameWords > 0 { s.thAddSP(frameWords) }
 					s.thPopPC()
-				} else if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
+				} else if op == ir.OpRegionEnter {
+					s.emitRegionEnter(ins)
+				} else if op == ir.OpRegionAlloc {
+					s.emitRegionAlloc(m, ins)
+				} else if op == ir.OpRegionExit {
+					// used = token (O(1) bulk rewind)
+					if ins.A != 0 { s.thLdrSP(0, s.slotOf(ins.A)) } else { s.thMovImm(0, 0) }
+					s.loadImm32(3, RegionBase)
+					s.thStrReg(0, 3)
+				} else if op == ir.OpAllocLinear || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					return false
 				}
 			}
@@ -378,6 +484,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 type ThumbVM struct {
 	R    [16]u32 // R13=SP, R14=LR, R15=PC
 	Sram [16384]byte
+	Trap u32 // UDF immediate of the last trap (0 = none)
 	N    bool
 	Z    bool
 	C    bool
@@ -412,6 +519,7 @@ func (vm *ThumbVM) condTrue(c u8) bool {
 // ExecFunc executes a compiled Thumb-16 function in `s.Flash` and returns R0!
 func (vm *ThumbVM) ExecFunc(s const *State, funcOff u32, r0 u32, maxSteps u32) (u32, bool) {
 	for i := usize(0); i < 16; i++ { vm.R[i] = 0 }
+	vm.Trap = 0
 	vm.R[0] = r0
 	vm.R[13] = SramTop - 16
 	vm.R[14] = 0xFFFFFFFE // sentinel return address
@@ -436,6 +544,12 @@ func (vm *ThumbVM) ExecFunc(s const *State, funcOff u32, r0 u32, maxSteps u32) (
 			rd := (hw >> 8) & 7; vm.R[rd] = u32(hw & 0xFF); vm.setNZ(vm.R[rd])
 		} else if (hw & 0xF800) == 0x3000 { // adds rd, #imm8
 			rd := (hw >> 8) & 7; vm.R[rd] += u32(hw & 0xFF); vm.setNZ(vm.R[rd])
+		} else if (hw & 0xF800) == 0x3800 { // subs rd, #imm8
+			rd := (hw >> 8) & 7; a := vm.R[rd]; b := u32(hw & 0xFF); r := a - b
+			vm.R[rd] = r; vm.setNZ(r); vm.C = a >= b; vm.V = ((i32(a) < 0) != (i32(b) < 0)) && ((i32(r) < 0) != (i32(a) < 0))
+		} else if (hw & 0xFF00) == 0xDE00 { // udf #imm8: permanently undefined (trap)
+			vm.Trap = u32(hw & 0xFF)
+			return 0, false
 		} else if (hw & 0xF800) == 0x2800 { // cmp rn, #imm8
 			rn := (hw >> 8) & 7; a := vm.R[rn]; b := u32(hw & 0xFF); r := a - b
 			vm.setNZ(r); vm.C = a >= b; vm.V = ((i32(a) < 0) != (i32(b) < 0)) && ((i32(r) < 0) != (i32(a) < 0))

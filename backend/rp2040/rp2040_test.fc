@@ -85,3 +85,74 @@ func TestStackObjectLayout(t *testing.T) {
 	m.Emit(b, ir.Inst{Op: ir.OpReturn})
 	if rp2040.CompileModule(&m, &st) { t.Error("unencodable frame accepted") }
 }
+
+// buildRegionModule builds main() that allocates two blocks in a region, rewinds it,
+// allocates again and returns load(p1)+load(p2)+(p3-p1)+load(p3) (42 when correct).
+// With overflow=true it requests more bytes than the 4 KiB arena holds.
+func buildRegionModule(overflow bool) {
+	m.Reset("region", ir.LayoutRP2040())
+	m.RegionInitBytes = 4096
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyI32)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	ptrTy := m.Types.InternPtr(ir.TyI32, ir.AddrRegion, true)
+	tok := m.NewVal(ir.TyI32)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI32, A: 1})
+	var n1 i64 = 24
+	if overflow { n1 = 8192 }
+	s1 := m.EmitConstInt(b, ir.TyI32, n1)
+	p1 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p1, TypeID: ptrTy, A: tok, B: s1, C: 1})
+	s2 := m.EmitConstInt(b, ir.TyI32, 8)
+	p2 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p2, TypeID: ptrTy, A: tok, B: s2, C: 2})
+	c40 := m.EmitConstInt(b, ir.TyI32, 40)
+	c2 := m.EmitConstInt(b, ir.TyI32, 2)
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI32, A: p1, B: c40})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI32, A: p2, B: c2})
+	v1 := m.NewVal(ir.TyI32)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v1, TypeID: ir.TyI32, A: p1})
+	v2 := m.NewVal(ir.TyI32)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v2, TypeID: ir.TyI32, A: p2})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	tok2 := m.NewVal(ir.TyI32)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok2, TypeID: ir.TyI32, A: 1})
+	p3 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p3, TypeID: ptrTy, A: tok2, B: s2, C: 3})
+	v3 := m.NewVal(ir.TyI32)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v3, TypeID: ir.TyI32, A: p3})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok2})
+	sum := m.EmitBin(b, ir.BinAdd, ir.TyI32, v1, v2)
+	d := m.EmitBin(b, ir.BinSub, ir.TyI32, p3, p1)
+	sum2 := m.EmitBin(b, ir.BinAdd, ir.TyI32, sum, d)
+	res := m.EmitBin(b, ir.BinAdd, ir.TyI32, sum2, v3)
+	m.EmitRet(b, res)
+}
+
+func TestRegionArenaBumpRewindAndZero(t *testing.T) {
+	buildRegionModule(false)
+	if !rp2040.CompileModule(&m, &st) {
+		t.Error("RP2040 region compile failed")
+	}
+	if !st.NeedRegion || st.RegionBytes != 4096 {
+		t.Error("expected a 4 KiB region arena from Module.RegionInitBytes")
+	}
+	// SRAM is not zeroed at reset: the first OpRegionEnter must initialize the header.
+	for i := usize(0); i < 16384; i++ { tvm.Sram[i] = 0xAA }
+	r0, ok := tvm.ExecFunc(&st, st.FuncOff[0], 0, 100000)
+	if !ok || r0 != 42 {
+		t.Error("ThumbVM region program expected 42 (bump, rewind, zeroed reuse)")
+	}
+}
+
+func TestRegionArenaOverflowTraps(t *testing.T) {
+	buildRegionModule(true)
+	if !rp2040.CompileModule(&m, &st) {
+		t.Error("RP2040 region compile failed")
+	}
+	_, ok := tvm.ExecFunc(&st, st.FuncOff[0], 0, 100000)
+	if ok || tvm.Trap != 134 {
+		t.Error("ThumbVM region overflow expected UDF #134")
+	}
+}

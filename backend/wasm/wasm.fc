@@ -86,13 +86,22 @@ type State struct {
 	FrameOff u32
 	ValLocal [4096]u32
 	ValBase  u32
+	RegionBytes u32 // Tier 1 region arena capacity at RegionBase (a multiple of the 64 KiB page)
 }
+
+const (
+	RegionBase    u32 = 0x10000     // the arena starts after the 64 KiB stack page
+	RegionDefault u32 = 262144      // 256 KiB, the same default as x64
+	RegionMax     u32 = 0x40000000  // 1 GiB of the 4 GiB wasm32 address space
+	WasmPage      u32 = 65536
+)
 
 func (w *State) Reset() {
 	w.OutLen = 0
 	w.SecLen = 0
 	w.BodyLen = 0
 	w.CodeLen = 0
+	w.RegionBytes = RegionDefault
 }
 
 func appendU8(buf []byte, ln *usize, v u8) {
@@ -167,14 +176,14 @@ func (w *State) emitInstsInBlock(m const *ir.Module, fn ir.Func, blk ir.Block, p
 				appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(sz))
 			}
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpSzLoc)
-			// Guard negative or > 256 KiB overflow: if tmpSz < 0 || tmpSz > 0x40000 { unreachable }
+			// Guard negative or oversized requests: if tmpSz < 0 || tmpSz > RegionBytes { unreachable }
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpSzLoc)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64LtS)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpIf); appendU8(w.BodyBuf[:], &w.BodyLen, WVoid)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpUnreachable); appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpSzLoc)
-			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0x40000)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(w.RegionBytes))
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64GtS)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpIf); appendU8(w.BodyBuf[:], &w.BodyLen, WVoid)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpUnreachable); appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd)
@@ -191,13 +200,13 @@ func (w *State) emitInstsInBlock(m const *ir.Module, fn ir.Func, blk ir.Block, p
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 8)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpSzLoc)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd)
-			// tmpPtrLoc = global.get 1; check tmpPtrLoc + tmpSzLoc <= 0x50000
+			// tmpPtrLoc = global.get 1; check tmpPtrLoc + tmpSzLoc <= RegionBase + RegionBytes
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpGlobalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, 1)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpPtrLoc)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpPtrLoc)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, tmpSzLoc)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Add)
-			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0x50000)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(RegionBase)+i64(w.RegionBytes))
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64GtU)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpIf); appendU8(w.BodyBuf[:], &w.BodyLen, WVoid)
 			appendU8(w.BodyBuf[:], &w.BodyLen, WOpUnreachable); appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd)
@@ -354,6 +363,8 @@ func (w *State) emitInstsInBlock(m const *ir.Module, fn ir.Func, blk ir.Block, p
 // module exporting all functions + linear memory into `w.OutBuf[:w.OutLen]`.
 func CompileModule(m const *ir.Module, w *State) bool {
 	w.Reset()
+	w.RegionBytes = frame.RegionBytes(m.RegionInitBytes, RegionDefault, WasmPage, RegionMax)
+	if w.RegionBytes == 0 { return false }
 
 	// Magic `\0asm` + version 1
 	appendU8(w.OutBuf[:], &w.OutLen, 0x00); appendU8(w.OutBuf[:], &w.OutLen, 'a')
@@ -389,12 +400,13 @@ func CompileModule(m const *ir.Module, w *State) bool {
 	// Section 5: Memory section (1 page = 64 KiB)
 	appendUleb(w.SecBuf[:], &w.SecLen, 1)
 	appendU8(w.SecBuf[:], &w.SecLen, 0x00) // min only
-	appendUleb(w.SecBuf[:], &w.SecLen, 5)  // 5 pages (320 KiB): 0x0000..0xF000 stack, 0x10000..0x50000 region arena
+	// page 0: stack (0x0000..0xF000); then the region arena RegionBase .. RegionBase+RegionBytes
+	appendUleb(w.SecBuf[:], &w.SecLen, 1+w.RegionBytes/WasmPage)
 	w.flushSection(WSecMemory)
 
 	// Two private mutable i64 globals:
 	//   global 0 = __stack_pointer  (0xF000, grows down)
-	//   global 1 = __region_pointer (0x10000..0x50000, grows up, O(1) bulk rewind)
+	//   global 1 = __region_pointer (RegionBase .. RegionBase+RegionBytes, grows up, O(1) bulk rewind)
 	appendUleb(w.SecBuf[:], &w.SecLen, 2)
 	appendU8(w.SecBuf[:], &w.SecLen, WValI64)
 	appendU8(w.SecBuf[:], &w.SecLen, 1)

@@ -29,3 +29,34 @@ func Bytes(m const *ir.Module, fn ir.Func, word u32, limit u32) i32 {
 	}
 	return i32(total)
 }
+
+// UsesRegion reports whether the module contains any Tier 1 region instruction.
+func UsesRegion(m const *ir.Module) bool {
+	for i := u32(0); i < m.InstCount; i++ {
+		op := m.Insts[i].Op
+		if op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit {
+			return true
+		}
+	}
+	return false
+}
+
+// RegionBytes returns the size of the bounded Tier 1 region arena for a target.
+// req is Module.RegionInitBytes (0 means the target default def). The size is
+// rounded up to align (a power of two). It returns 0 when the size exceeds max.
+func RegionBytes(req u32, def u32, align u32, max u32) u32 {
+	n := req
+	if n == 0 { n = def }
+	if n < align { n = align }
+	if n > max { return 0 }
+	n = (n + align - 1) & ^(align - 1)
+	if n > max { return 0 }
+	return n
+}
+
+// RegionAllocSize returns the byte size that OpRegionAlloc requests when its size operand is a constant type size.
+func RegionAllocSize(m const *ir.Module, ty u32, word u32) u32 {
+	n := Size(m, ty, word)
+	if n == 0 { return word }
+	return n
+}

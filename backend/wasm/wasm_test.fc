@@ -119,3 +119,58 @@ func TestWasmRegionAndHeapRejection(t *testing.T) {
 		t.Error("Wasm32 must explicitly reject unsupported OpAllocLinear")
 	}
 }
+
+// readUleb reads a ULEB128 value at out[*pos] (at most 5 bytes).
+func readUleb(out const []byte, pos *usize) u32 {
+	var v u32 = 0
+	for k := u32(0); k < 5; k++ {
+		if *pos >= len(out) { return v }
+		b := out[*pos]
+		*pos = *pos + 1
+		v |= u32(b&0x7F) << (7 * k)
+		if (b & 0x80) == 0 { return v }
+	}
+	return v
+}
+
+// memoryPages returns the minimum page count of the memory section (id 5), or 0.
+func memoryPages(out const []byte) u32 {
+	pos := usize(8)
+	for sec := 0; sec < 16; sec++ {
+		if pos >= len(out) { return 0 }
+		id := out[pos]
+		pos++
+		size := readUleb(out, &pos)
+		if id == 5 {
+			pos += 2 // count, flags
+			return readUleb(out, &pos)
+		}
+		pos += usize(size)
+	}
+	return 0
+}
+
+func TestRegionArenaSizeFollowsRegionInitBytes(t *testing.T) {
+	m.Reset("wasm_region_size", ir.LayoutWasm32())
+	empty := [0]u32{}
+	fid := m.AddFunc("use_region", empty[:], ir.TyI64)
+	b := m.AddBlock(fid, ir.HintNone)
+	tok := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI64, A: 1})
+	sz := m.EmitConstInt(b, ir.TyI64, 128)
+	ptr := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: ptr, TypeID: ir.TyRawPtr, A: tok, B: sz, C: 1})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	m.EmitRet(b, sz)
+	if !wasm.CompileModule(&m, &wst) || memoryPages(wst.OutBuf[:wst.OutLen]) != 5 {
+		t.Error("default region arena (256 KiB) expected 1 stack page + 4 arena pages")
+	}
+	m.RegionInitBytes = 1048576
+	if !wasm.CompileModule(&m, &wst) || wst.RegionBytes != 1048576 || memoryPages(wst.OutBuf[:wst.OutLen]) != 17 {
+		t.Error("RegionInitBytes = 1 MiB expected 1 stack page + 16 arena pages")
+	}
+	m.RegionInitBytes = 70000
+	if !wasm.CompileModule(&m, &wst) || wst.RegionBytes != 131072 {
+		t.Error("RegionInitBytes must round up to whole 64 KiB pages")
+	}
+}

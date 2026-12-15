@@ -106,3 +106,75 @@ func TestStackObjectLayout(t *testing.T) {
 	result, ok := avm.ExecStart(&st, 10000)
 	if !ok || result != 1 { t.Error("last two stack objects overlap") }
 }
+
+// buildRegionModule builds main() that allocates two blocks in a region, rewinds it,
+// allocates again and returns load(p1)+load(p2)+(p3-p1)+load(p3) (42 when correct).
+// With overflow=true it requests more bytes than the 4 KiB arena holds.
+func buildRegionModule(overflow bool) {
+	m.Reset("region", ir.LayoutX64())
+	m.RegionInitBytes = 4096
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrRegion, true)
+	tok := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI64, A: 1})
+	var n1 i64 = 24
+	if overflow { n1 = 8192 }
+	s1 := m.EmitConstInt(b, ir.TyI64, n1)
+	p1 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p1, TypeID: ptrTy, A: tok, B: s1, C: 1})
+	s2 := m.EmitConstInt(b, ir.TyI64, 8)
+	p2 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p2, TypeID: ptrTy, A: tok, B: s2, C: 2})
+	c40 := m.EmitConstInt(b, ir.TyI64, 40)
+	c2 := m.EmitConstInt(b, ir.TyI64, 2)
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p1, B: c40})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p2, B: c2})
+	v1 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v1, TypeID: ir.TyI64, A: p1})
+	v2 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v2, TypeID: ir.TyI64, A: p2})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	tok2 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok2, TypeID: ir.TyI64, A: 1})
+	p3 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p3, TypeID: ptrTy, A: tok2, B: s2, C: 3})
+	v3 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v3, TypeID: ir.TyI64, A: p3})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok2})
+	sum := m.EmitBin(b, ir.BinAdd, ir.TyI64, v1, v2)
+	d := m.EmitBin(b, ir.BinSub, ir.TyI64, p3, p1)
+	sum2 := m.EmitBin(b, ir.BinAdd, ir.TyI64, sum, d)
+	res := m.EmitBin(b, ir.BinAdd, ir.TyI64, sum2, v3)
+	m.EmitRet(b, res)
+}
+
+func TestRegionArenaBumpRewindAndZero(t *testing.T) {
+	buildRegionModule(false)
+	if !aarch64.CompileModule(&m, &st) || !aarch64.LinkELF64(&st) {
+		t.Error("AArch64 region compile/link failed")
+	}
+	if !st.NeedRegion || st.RegionBytes != 4096 {
+		t.Error("expected a 4 KiB region arena from Module.RegionInitBytes")
+	}
+	if st.OutBuf[56] != 3 {
+		t.Error("expected a third PT_LOAD for the region arena")
+	}
+	got, ok := avm.ExecStart(&st, 100000)
+	if !ok || got != 42 {
+		t.Error("AArch64VM region program expected 42 (bump, rewind, zeroed reuse)")
+	}
+}
+
+func TestRegionArenaOverflowTraps(t *testing.T) {
+	buildRegionModule(true)
+	if !aarch64.CompileModule(&m, &st) || !aarch64.LinkELF64(&st) {
+		t.Error("AArch64 region compile/link failed")
+	}
+	got, ok := avm.ExecStart(&st, 100000)
+	if !ok || got != 134 {
+		t.Error("AArch64VM region overflow expected exit status 134")
+	}
+}

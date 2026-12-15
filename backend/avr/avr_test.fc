@@ -97,3 +97,82 @@ func TestStackObjectLayout(t *testing.T) {
 	result, ok := avm.ExecFunc(&st, st.FuncOff[fid], 0, 10000)
 	if !ok || result != 1 { t.Error("last two stack objects overlap") }
 }
+
+// buildRegionModule builds main() that allocates two blocks in a region, rewinds it,
+// allocates again and returns load(p1)+load(p2)+(p3-p1)+load(p3) (42 when correct).
+// With overflow=true it requests more bytes than the 256-byte arena holds.
+func buildRegionModule(overflow bool) {
+	m.Reset("region", ir.LayoutAVR())
+	m.RegionInitBytes = 256
+	empty := [0]u32{}
+	fid := m.AddFunc("main", empty[:], ir.TyI16)
+	m.EntryFunc = i32(fid)
+	b := m.AddBlock(fid, ir.HintNone)
+	ptrTy := m.Types.InternPtr(ir.TyI16, ir.AddrRegion, true)
+	tok := m.NewVal(ir.TyI16)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyI16, A: 1})
+	var n1 i64 = 24
+	if overflow { n1 = 512 }
+	s1 := m.EmitConstInt(b, ir.TyI16, n1)
+	p1 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p1, TypeID: ptrTy, A: tok, B: s1, C: 1})
+	s2 := m.EmitConstInt(b, ir.TyI16, 8)
+	p2 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p2, TypeID: ptrTy, A: tok, B: s2, C: 2})
+	c40 := m.EmitConstInt(b, ir.TyI16, 40)
+	c2 := m.EmitConstInt(b, ir.TyI16, 2)
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: p1, B: c40})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: p2, B: c2})
+	v1 := m.NewVal(ir.TyI16)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v1, TypeID: ir.TyI16, A: p1})
+	v2 := m.NewVal(ir.TyI16)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v2, TypeID: ir.TyI16, A: p2})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	tok2 := m.NewVal(ir.TyI16)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionEnter, Dst: tok2, TypeID: ir.TyI16, A: 1})
+	p3 := m.NewVal(ptrTy)
+	m.Emit(b, ir.Inst{Op: ir.OpRegionAlloc, Dst: p3, TypeID: ptrTy, A: tok2, B: s2, C: 3})
+	v3 := m.NewVal(ir.TyI16)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v3, TypeID: ir.TyI16, A: p3})
+	m.Emit(b, ir.Inst{Op: ir.OpRegionExit, A: tok2})
+	sum := m.EmitBin(b, ir.BinAdd, ir.TyI16, v1, v2)
+	d := m.EmitBin(b, ir.BinSub, ir.TyI16, p3, p1)
+	sum2 := m.EmitBin(b, ir.BinAdd, ir.TyI16, sum, d)
+	res := m.EmitBin(b, ir.BinAdd, ir.TyI16, sum2, v3)
+	m.EmitRet(b, res)
+}
+
+func TestRegionArenaBumpRewindAndZero(t *testing.T) {
+	buildRegionModule(false)
+	if !avr.CompileModule(&m, &st) {
+		t.Error("AVR region compile failed")
+	}
+	if !st.NeedRegion || st.RegionBytes != 256 || u32(st.RegionBase) != 2560-16-256 {
+		t.Error("expected a 256-byte region arena at the top of SRAM")
+	}
+	// SRAM is not zeroed at reset: the first OpRegionEnter must initialize the header.
+	for i := usize(0); i < 2560; i++ { avm.Sram[i] = 0xAA }
+	got, ok := avm.ExecFunc(&st, st.FuncOff[0], 0, 100000)
+	if !ok || got != 42 {
+		t.Error("AVRVM region program expected 42 (bump, rewind, zeroed reuse)")
+	}
+}
+
+func TestRegionArenaOverflowTraps(t *testing.T) {
+	buildRegionModule(true)
+	if !avr.CompileModule(&m, &st) {
+		t.Error("AVR region compile failed")
+	}
+	got, ok := avm.ExecFunc(&st, st.FuncOff[0], 0, 100000)
+	if ok || !avm.Trap || got != 134 {
+		t.Error("AVRVM region overflow expected BREAK with R24 = 134")
+	}
+}
+
+func TestRegionArenaTooLargeForSram(t *testing.T) {
+	buildRegionModule(false)
+	m.RegionInitBytes = 4096
+	if avr.CompileModule(&m, &st) {
+		t.Error("a 4 KiB region arena does not fit the ATmega32U4 SRAM and must be rejected")
+	}
+}
