@@ -38,10 +38,10 @@ func (x *Terms) Float(op i64, wide bool, a u32, b u32) u32 {
 	if op >= FpSame && op <= FpLe { n = 1 } else if op == FpToI32 { n = 32 } else if op == FpToI64 { n = 64 } else if op == FpSize { n = 96 - n }
 	if wide { op = op | FpWide }
 	if b == 0 { b = x.Num(0) }
-	if ((op & 15) == FpSame || (op & 15) == FpNone) && a > b { c := a; a = b; b = c }
 	return x.put(Term{Op: TmFloat, Bits: n, A: a, B: b, K: op})
 }
 
+// floatEq keeps the order of its operands: both backends compare them in the order of Low-MIR.
 func (x *Terms) floatEq(wide bool, a u32, b u32) u32 { return x.Bin(TmAnd, x.Float(FpSame, wide, a, b), x.Not(x.Float(FpNone, wide, a, b))) }
 
 func floatRule(ins const *ir.Inst) bool {
@@ -75,10 +75,10 @@ func (w *Checker) lowHalf(t u32) u32 { return w.X.Bin(TmAnd, t, w.X.Num(0xFFFFFF
 // xFloat runs one SSE2 instruction. A binary32 result keeps the upper half of its register.
 func (w *Checker) xFloat(in const *x64.MInst) {
 	op := in.Op
-	if op == x64.MOpMovToXmm { w.fpr[in.DstR] = w.reg[in.SrcR]; return }
+	if op == x64.MOpMovToXmm { w.fpr[in.DstR] = w.reg[in.SrcR]; w.fprLow[in.DstR] = 0; return }
 	if op == x64.MOpMovFromXmm {
 		t := w.fpr[in.SrcR]
-		if in.Aux == 4 { t = w.lowHalf(t) }
+		if in.Aux == 4 { t = w.xLow(in.SrcR) }
 		w.xSet(in.DstR, t)
 		return
 	}
@@ -86,7 +86,7 @@ func (w *Checker) xFloat(in const *x64.MInst) {
 	if op == x64.MOpCvtSI2SD || op == x64.MOpCvtSI2SS { w.xPut(wide, in.DstR, w.X.Float(FpOfI, wide, w.reg[in.SrcR], 0)); return }
 	a := w.fpr[in.DstR]
 	b := w.fpr[in.SrcR]
-	if !wide { b = w.lowHalf(b); a = w.lowHalf(a) }
+	if !wide { b = w.xLow(in.SrcR); a = w.xLow(in.DstR) }
 	if op == x64.MOpUcomiSD || op == x64.MOpUcomiSS {
 		w.cmpA = a
 		w.cmpB = b
@@ -107,8 +107,12 @@ func (w *Checker) xFloat(in const *x64.MInst) {
 	w.xPut(wide, in.DstR, w.X.Float(how, wide, a, b))
 }
 
+// xLow is the binary32 pattern in a register: the result of the last operation, or its lower half.
+func (w *Checker) xLow(r u8) u32 { if w.fprLow[r] != 0 { return w.fprLow[r] }; return w.lowHalf(w.fpr[r]) }
+
 func (w *Checker) xPut(wide bool, r u8, t u32) {
-	if !wide { t = w.X.Bin(TmOr, w.X.Bin(TmAnd, w.fpr[r], w.X.Num(-4294967296)), t) }
+	w.fprLow[r] = 0
+	if !wide { w.fprLow[r] = t; t = w.X.Bin(TmOr, w.X.Bin(TmAnd, w.fpr[r], w.X.Num(-4294967296)), t) }
 	w.fpr[r] = t
 }
 

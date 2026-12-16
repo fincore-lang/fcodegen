@@ -208,6 +208,8 @@ func (x *Terms) Bin(op u8, a u32, b u32) u32 {
 			// A mask of the low bits does nothing to a value that has no higher ones.
 			if (u64(k)&(u64(k)+1)) == 0 && p.Bits <= q.Bits { return a }
 			if p.Op == TmAnd && x.isNum(p.B) { return x.Bin2(TmAnd, p.A, x.Num(x.T[p.B].K&k)) }
+			// The sign is above the bits that stay.
+			if p.Op == TmSext && i64(q.Bits) <= p.K { return x.Bin2(TmAnd, p.A, b) }
 		}
 	}
 	if op == TmOr || op == TmXor {
@@ -269,6 +271,7 @@ func (x *Terms) Bin2(op u8, a u32, b u32) u32 {
 		if a > b { c := a; a = b; b = c }
 		return x.put(Term{Op: TmEq, Bits: 1, A: a, B: b})
 	}
+	if op == TmAnd && q.Op == TmConst && p.Op == TmSext && i64(q.Bits) <= p.K { a = p.A; p = x.T[a] } // the sign is above the bits that stay
 	if op == TmAnd && q.Op == TmConst && (u64(q.K)&(u64(q.K)+1)) == 0 && p.Bits <= q.Bits { return a }
 	if op == TmXor && q.Op == TmConst && p.Op == TmXor && x.isNum(p.B) {
 		c := x.Num(x.T[p.B].K ^ q.K)

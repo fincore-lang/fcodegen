@@ -191,6 +191,7 @@ type Checker struct {
 	cmpAnd  bool
 	cmpF    u8 // the flags come from ucomiss (4) or ucomisd (8)
 	fpr     [32]u32 // xmm registers, or f0..f31
+	fprLow  [32]u32 // x64: the binary32 pattern in the lower half, 0 = not known apart
 	boxed   [32]bool // RV64: the register has a binary32 pattern
 	labelBlk [x64.MaxLabels]u32
 	lost    bool
@@ -699,7 +700,7 @@ func (w *Checker) start(b u32) {
 	w.lost = false
 	w.cmpA = 0
 	w.cmpF = 0
-	for i := usize(0); i < 32; i++ { w.reg[i] = w.X.Var(); w.low8[i] = 0; w.fpr[i] = w.X.Var(); w.boxed[i] = false }
+	for i := usize(0); i < 32; i++ { w.reg[i] = w.X.Var(); w.low8[i] = 0; w.fpr[i] = w.X.Var(); w.fprLow[i] = 0; w.boxed[i] = false }
 }
 
 // slotAt reads a frame slot of the machine.
@@ -796,7 +797,7 @@ func (w *Checker) forget(m const *ir.Module, i u32, direct bool) {
 	}
 	r, mem := w.unknown(i)
 	w.mem[1] = mem
-	for k := usize(0); k < 32; k++ { w.fpr[k] = w.X.Var(); w.boxed[k] = false; if !w.keeps(u8(k)) { w.reg[k] = w.X.Var(); w.low8[k] = 0 } }
+	for k := usize(0); k < 32; k++ { w.fpr[k] = w.X.Var(); w.fprLow[k] = 0; w.boxed[k] = false; if !w.keeps(u8(k)) { w.reg[k] = w.X.Var(); w.low8[k] = 0 } }
 	w.cmpA = 0
 	if ins.Dst == 0 || wide(m, ins.Dst) { return }
 	if w.has[ins.Dst] { w.slotSet(w.slot[ins.Dst], r) }

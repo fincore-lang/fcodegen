@@ -8,7 +8,7 @@ import (
 func (x const *Terms) Show(t u32, depth u32, out []byte, n *usize) decreases(depth) {
 	if *n+64 > len(out) || t >= x.N { return }
 	q := x.T[t]
-	names := [25]string{"none", "v", "", "sym", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "fill"}
+	names := [26]string{"none", "v", "", "sym", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "fill", "float"}
 	names[usize(TmAdd)] = "add"; names[usize(TmSub)] = "sub"; names[usize(TmMul)] = "mul"
 	names[usize(TmDivU)] = "divu"; names[usize(TmDivS)] = "divs"; names[usize(TmRemU)] = "remu"; names[usize(TmRemS)] = "rems"
 	names[usize(TmAnd)] = "and"; names[usize(TmOr)] = "or"; names[usize(TmXor)] = "xor"
