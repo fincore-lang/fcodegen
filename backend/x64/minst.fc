@@ -139,12 +139,12 @@ const (
 	PEImpGetEnvironmentStringsA         i64 = 23
 	PEImpCount                          usize = 24
 
-	MaxMInsts   usize = 1048576
+	MaxMInsts   usize = 4194304
 	MaxCodeBuf  usize = 16 * 1024 * 1024
 	MaxRoBuf    usize = 2 * 1024 * 1024
 	MaxOutBuf   usize = 20 * 1024 * 1024
-	MaxLabels   usize = 262144
-	MaxFixups   usize = 524288
+	MaxLabels   usize = 1048576
+	MaxFixups   usize = 2097152
 	MaxFuncs    usize = 4096
 	MaxLines    usize = 65536
 

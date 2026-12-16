@@ -12,6 +12,7 @@ import (
 
 // OptState holds BSS-friendly scratch arenas so stack usage stays < 4 KiB.
 type OptState struct {
+	Plain bool // no path of fingerprints: the caller compares every step itself
 	IsConst  [ir.MaxVals]bool
 	ConstVal [ir.MaxVals]i64
 	CopyOf   [ir.MaxVals]u32
@@ -352,6 +353,8 @@ func runLocalAllocElide(m *ir.Module, st *OptState) u32 {
 	return totalOps
 }
 
+func (st const *OptState) hash(m const *ir.Module) u64 { if st.Plain { return 0 }; return m.Fingerprint() }
+
 // OptimizeModule runs bounded fixpoint optimization passes over `m`, recording
 // each transformation as a composable HoTT equivalence path step `Id[IR](a, b)`.
 func OptimizeModule(m *ir.Module, st *OptState) { _ = OptimizeSteps(m, st, 0) }
@@ -362,7 +365,7 @@ func OptimizeModule(m *ir.Module, st *OptState) { _ = OptimizeSteps(m, st, 0) }
 func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 	anyRecorded := false
 	var steps u32 = 0
-	h := m.Fingerprint()
+	h := st.hash(m)
 	for round := u32(0); round < 4; round++ {
 		st.reset(m.ValCount)
 		changed := false
@@ -389,8 +392,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 			}
 		}
 		if elidedCnt > 0 {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassOptAssertElide, ir.ProofDischarge, h, hNext, elidedCnt, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassOptAssertElide, ir.ProofDischarge, h, hNext, elidedCnt, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -439,8 +442,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 			}
 		}
 		if cpCnt > 0 {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassOptCopyProp, ir.ProofRewrite, h, hNext, cpCnt, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassOptCopyProp, ir.ProofRewrite, h, hNext, cpCnt, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -495,8 +498,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 		}
 
 		if m.OptFolded > preFold {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRewrite, h, hNext, m.OptFolded-preFold, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassOptFold, ir.ProofRewrite, h, hNext, m.OptFolded-preFold, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -506,8 +509,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 		// 4. Bounded E-Graph algebraic rewrites
 		egCnt := RunEGraphRewrites(m, st.IsConst[:m.ValCount], st.ConstVal[:m.ValCount])
 		if egCnt > 0 {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h, hNext, egCnt, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h, hNext, egCnt, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -518,8 +521,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 		// 4b. Universal Local Non-Escaping Heap-to-Stack & Dead-Alloc DCE
 		allocElideCnt := runLocalAllocElide(m, st)
 		if allocElideCnt > 0 {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, allocElideCnt, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, allocElideCnt, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -593,8 +596,8 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 			}
 		}
 		if dceCnt > 0 {
-			hNext := m.Fingerprint()
-			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, dceCnt, 0)
+			hNext := st.hash(m)
+			if !st.Plain { _ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, dceCnt, 0) }
 			h = hNext
 			anyRecorded = true
 			steps++
@@ -606,7 +609,7 @@ func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 		}
 	}
 	if !anyRecorded {
-		_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRefl, h, h, 0, 0)
+		if !st.Plain { _ = m.RecordProofStep(ir.PassOptFold, ir.ProofRefl, h, h, 0, 0) }
 	}
 	return steps
 }

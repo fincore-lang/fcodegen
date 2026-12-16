@@ -7,38 +7,35 @@ import (
 	"github.com/fincore-lang/fmir/ir"
 )
 
-const (
-	// MaxSlotBackEdges bounds the CFG back edges tracked for slot reuse; a
-	// function with more back edges keeps one stack slot per value.
-	MaxSlotBackEdges = 16384
-	// MaxSlotPool bounds the reusable 8-byte stack slots per function.
-	MaxSlotPool = 2048
-	// maxSlotLivePasses bounds the back-edge live-range extension; a function
-	// that does not converge keeps one stack slot per value.
-	maxSlotLivePasses = 64
-)
-
 type LowerCtx struct {
 	ValOff     [ir.MaxVals]i32
 	ValExtraSz [ir.MaxVals]i32
 	ValIsConst [ir.MaxVals]bool
 	ValConst   [ir.MaxVals]i64
-	ValFlags   [ir.MaxVals]u8 // 1:def1, 2:def>1/param, 4:use1, 8:use>1, 16:pinned/nonFold, 32:crossBlk
+	ValFlags   [ir.MaxVals]u8 // 1:def1, 2:def>1/param, 4:use1, 8:use>1, 16:pinned/nonFold, 32:crossBlk, 64:address of a stack object at rbp+ValConst, without a slot
 	ValDefIdx  [ir.MaxVals]u32
 	ValDefBlk  [ir.MaxVals]u32
-	ValLastUse [ir.MaxVals]u32
 	BlkLbl     [ir.MaxBlocks]u32
-	// Scratch for live-range stack slot reuse in functions of any size.
-	BlkStart [ir.MaxBlocks]u32
-	BlkEnd   [ir.MaxBlocks]u32
-	BeSrc    [MaxSlotBackEdges]u32
-	BeDst    [MaxSlotBackEdges]u32
-	PoolOff  [MaxSlotPool]i32
-	PoolEnd  [MaxSlotPool]u32
+	Slots    frame.Slots
 	FrameSz    i32
 	EnvOff     i32
 	SretOff    i32
 	Win64      bool
+}
+
+// slotKind tells the slot allocator what value `v` needs.
+func (lc *LowerCtx) slotKind(m const *ir.Module, v u32, kind u8) {
+	n := valByteSize(m, v)
+	if lc.ValExtraSz[v] > n { n = lc.ValExtraSz[v] }
+	lc.Slots.Kind[v] = kind
+	lc.Slots.Size[v] = (u32(n) + 7) & ^u32(7)
+}
+
+// takeSlot places the area of the slots below `top`.
+func (lc *LowerCtx) takeSlot(v u32, top i32) {
+	if lc.Slots.Kind[v] == frame.None { return }
+	lc.ValFlags[v] &= ^u8(64)
+	lc.ValOff[v] = top - i32(lc.Slots.Off[v]+lc.Slots.Size[v])
 }
 
 func (lc const *LowerCtx) slotOf(v u32) i32 {
@@ -51,6 +48,8 @@ func (lc const *LowerCtx) slotOf(v u32) i32 {
 func (lc const *LowerCtx) emitLoadVal(s *State, dstR u8, v u32) {
 	if usize(v) < ir.MaxVals && lc.ValIsConst[v] {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: dstR, Imm: lc.ValConst[v]})
+	} else if usize(v) < ir.MaxVals && (lc.ValFlags[v]&64) != 0 {
+		s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: dstR, Disp: i32(lc.ValConst[v])})
 	} else {
 		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: dstR, Disp: lc.slotOf(v)})
 	}
@@ -81,9 +80,6 @@ func (lc *LowerCtx) markUse(v u32, idx u32, rel u32, nonFold bool) {
 	}
 	if lc.ValDefBlk[v] != rel {
 		lc.ValFlags[v] |= 32
-	}
-	if idx > lc.ValLastUse[v] {
-		lc.ValLastUse[v] = idx
 	}
 }
 
@@ -256,8 +252,8 @@ func emitCallArgs(m const *ir.Module, s *State, lc *LowerCtx, argStart u32, argC
 		baseOff := lc.slotOf(av)
 		for wi := u32(0); wi < nw; wi++ {
 			if wIdx >= regLim {
-				if nw == 1 && usize(av) < ir.MaxVals && lc.ValIsConst[av] {
-					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: lc.ValConst[av]})
+				if nw == 1 {
+					lc.emitLoadVal(s, RAX, av)
 				} else {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: baseOff + i32(wi*8)})
 				}
@@ -275,8 +271,8 @@ func emitCallArgs(m const *ir.Module, s *State, lc *LowerCtx, argStart u32, argC
 			if wIdx < regLim {
 				var reg u8 = RDI
 				if win64 { reg = winArgs[wIdx] } else { reg = sysvArgs[wIdx] }
-				if nw == 1 && usize(av) < ir.MaxVals && lc.ValIsConst[av] {
-					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: reg, Imm: lc.ValConst[av]})
+				if nw == 1 {
+					lc.emitLoadVal(s, reg, av)
 				} else {
 					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: reg, Disp: baseOff + i32(wi*8)})
 				}
@@ -809,7 +805,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				lc.ValFlags[pv] = 2 | 16 // param: dedicated non-reusable slot
 				lc.ValDefIdx[pv] = 0
 				lc.ValDefBlk[pv] = 0
-				lc.ValLastUse[pv] = 0
 			}
 		}
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
@@ -823,7 +818,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					lc.ValFlags[ins.Dst] = 0
 					lc.ValDefIdx[ins.Dst] = 0
 					lc.ValDefBlk[ins.Dst] = 0
-					lc.ValLastUse[ins.Dst] = 0
 				}
 			}
 		}
@@ -835,12 +829,9 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 			}
 		}
 
-		blkStart := lc.BlkStart[:]
-		blkEnd := lc.BlkEnd[:]
 		var instIdx u32 = 0
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
-			if usize(rel) < len(blkStart) { blkStart[rel] = instIdx + 1 }
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				instIdx++
 				ins := m.Insts[blk.InstStart+ii]
@@ -884,7 +875,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						lc.ValFlags[v] |= 1
 						lc.ValDefIdx[v] = instIdx
 						lc.ValDefBlk[v] = rel
-						lc.ValLastUse[v] = instIdx
 						if op == ir.OpConstInt && ins.A < m.ConstCount {
 							lc.ValIsConst[v] = true
 							lc.ValConst[v] = narrowConstI64(m.Const(ins.A), ins.TypeID)
@@ -892,14 +882,9 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 				}
 			}
-			if usize(rel) < len(blkEnd) { blkEnd[rel] = instIdx }
 		}
 
-		// Pass 2: Scan all operand uses & collect CFG backedges for sound live-range slot reuse
-		beSrc := lc.BeSrc[:]
-		beDst := lc.BeDst[:]
-		var beCnt u32 = 0
-		beOver := false
+		// Pass 2: Scan all operand uses & mark how they are used
 		instIdx = 0
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
@@ -909,7 +894,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				op := ins.Op
 				if op == ir.OpNop || op == ir.OpAssume || op == ir.OpTrustBoundary || op == ir.OpEndBorrow || op == ir.OpLoc ||
 					op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpFuncAddr ||
-					op == ir.OpClosureEnv || op == ir.OpAlloca || op == ir.OpAddrGlobal || op == ir.OpRegionEnter || op == ir.OpUnreachable {
+					op == ir.OpClosureEnv || op == ir.OpAlloca || op == ir.OpAddrGlobal || op == ir.OpRegionEnter || op == ir.OpUnreachable || op == ir.OpBr {
 					continue
 				} else if op == ir.OpRegionAlloc || op == ir.OpAllocLinear {
 					if ins.B != 0 { lc.markUse(ins.B, instIdx, rel, false) }
@@ -952,21 +937,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				} else if op == ir.OpFieldAddr || op == ir.OpUnary || op == ir.OpCast || op == ir.OpAssert ||
 					op == ir.OpCondBr || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique {
 					lc.markUse(ins.A, instIdx, rel, false)
-					if op == ir.OpCondBr {
-						tRel := ins.B - fn.BlockStart
-						fRel := ins.C - fn.BlockStart
-						if tRel <= rel {
-							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
-						}
-						if fRel <= rel {
-							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = fRel; beCnt++ } else { beOver = true }
-						}
-					}
-				} else if op == ir.OpBr {
-					tRel := ins.A - fn.BlockStart
-					if tRel <= rel {
-						if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = tRel; beCnt++ } else { beOver = true }
-					}
 				} else if op == ir.OpIndexAddr || op == ir.OpBinary || op == ir.OpCmp {
 					lc.markUse(ins.A, instIdx, rel, false)
 					lc.markUse(ins.B, instIdx, rel, false)
@@ -997,14 +967,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					lc.markUse(ins.A, instIdx, rel, false)
 					for ci := u32(0); ci < u32(ins.Aux); ci++ {
 						lc.markUse(m.Args[ins.C+ci*2], instIdx, rel, false)
-						cRel := m.Args[ins.C+ci*2+1] - fn.BlockStart
-						if cRel <= rel {
-							if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = cRel; beCnt++ } else { beOver = true }
-						}
-					}
-					dRel := ins.B - fn.BlockStart
-					if dRel <= rel {
-						if usize(beCnt) < len(beSrc) { beSrc[beCnt] = rel; beDst[beCnt] = dRel; beCnt++ } else { beOver = true }
 					}
 				} else if op == ir.OpReturn {
 					if ins.Aux == 1 && ins.A != 0 {
@@ -1049,7 +1011,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 		}
 
 		// Finalize ValueID flags & extend cross-block live ranges over backedges
-		canReuseSlots := !hasSetJmp && usize(fn.BlockCount) <= len(blkStart) && !beOver
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -1064,39 +1025,6 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 				}
 			}
 		}
-		if canReuseSlots && beCnt > 0 {
-			converged := false
-			for pass := u32(0); pass < maxSlotLivePasses; pass++ {
-				changed := false
-				for rel := u32(0); rel < fn.BlockCount; rel++ {
-					blk := m.Blocks[fn.BlockStart+rel]
-					for ii := u32(0); ii < blk.InstCount; ii++ {
-						v := m.Insts[blk.InstStart+ii].Dst
-						if v > 0 && usize(v) < ir.MaxVals && (lc.ValFlags[v]&(1|2|16|32)) == (1|32) {
-							dIdx := lc.ValDefIdx[v]
-							lIdx := lc.ValLastUse[v]
-							for bi := u32(0); bi < beCnt; bi++ {
-								sEnd := blkEnd[beSrc[bi]]
-								dStart := blkStart[beDst[bi]]
-								if dIdx < sEnd && lIdx >= dStart && lIdx < sEnd {
-									lIdx = sEnd
-									changed = true
-								}
-							}
-							lc.ValLastUse[v] = lIdx
-						}
-					}
-				}
-				if !changed {
-					converged = true
-					break
-				}
-			}
-			if !converged {
-				canReuseSlots = false
-			}
-		}
-
 		lc.EnvOff = 0
 		if hasClosureEnv {
 			curOff -= 8
@@ -1107,67 +1035,54 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 			curOff -= 8
 			lc.SretOff = curOff
 		}
+		// Slots: parameters and pinned values keep their own; the others share them.
 		for pi := u32(0); pi < fn.ParamCount; pi++ {
 			pv := m.ParamVals[fn.ParamStart+pi]
-			if pv > 0 && usize(pv) < ir.MaxVals && lc.ValOff[pv] == 0 {
-				vsz := valByteSize(m, pv)
-				if lc.ValExtraSz[pv] > vsz { vsz = lc.ValExtraSz[pv] }
-				curOff -= vsz
-				lc.ValOff[pv] = curOff
-			}
+			if usize(pv) >= ir.MaxVals { return false }
+			lc.slotKind(m, pv, frame.Own)
 		}
-		poolOff := lc.PoolOff[:]
-		poolEnd := lc.PoolEnd[:]
-		var poolCnt u32 = 0
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				v := ins.Dst
-				if v > 0 && usize(v) < ir.MaxVals && lc.ValOff[v] == 0 {
-					// Pure-folded OpConstInt needs no stack slot at all!
-					if lc.ValIsConst[v] && (lc.ValFlags[v]&16) == 0 {
-						continue
-					}
-					// Dead pure SSA instruction needs no stack slot at all!
-					if (lc.ValFlags[v]&(1|2|4|8)) == 1 && isPureEliminableOp(ins.Op) {
-						continue
-					}
-					vsz := valByteSize(m, v)
-					if lc.ValExtraSz[v] > vsz { vsz = lc.ValExtraSz[v] }
-					if canReuseSlots && vsz == 8 && (lc.ValFlags[v]&(1|2|16)) == 1 {
-						dIdx := lc.ValDefIdx[v]
-						lIdx := lc.ValLastUse[v]
-						reused := false
-						for pi := u32(0); pi < poolCnt; pi++ {
-							if poolEnd[pi] < dIdx {
-								lc.ValOff[v] = poolOff[pi]
-								poolEnd[pi] = lIdx
-								reused = true
-								break
-							}
-						}
-						if !reused {
-							curOff -= 8
-							lc.ValOff[v] = curOff
-							if usize(poolCnt) < len(poolOff) {
-								poolOff[poolCnt] = curOff
-								poolEnd[poolCnt] = lIdx
-								poolCnt++
-							}
-						}
-					} else {
-						curOff -= vsz
-						lc.ValOff[v] = curOff
-					}
-				}
+				if v == 0 || usize(v) >= ir.MaxVals || (lc.ValFlags[v]&2) != 0 && (lc.ValFlags[v]&1) == 0 { continue } // a parameter
+				flags := lc.ValFlags[v]
+				kind := frame.Own
+				if lc.ValIsConst[v] && (flags&16) == 0 {
+					kind = frame.None // the constant is in its instruction
+				} else if ins.Op == ir.OpAlloca && !hasSetJmp && (flags&(1|2|16)) == 1 && valByteSize(m, v) == 8 && lc.ValExtraSz[v] <= 8 {
+					lc.ValFlags[v] |= 64
+					kind = frame.None
+				} else if (flags&(1|2|4|8)) == 1 && isPureEliminableOp(ins.Op) {
+					kind = frame.None // nothing uses it
+				} else if (flags&(1|2|16)) == 1 { kind = frame.Shared }
+				lc.slotKind(m, v, kind)
 			}
 		}
+		if !lc.Slots.Assign(m, fi, !hasSetJmp) { return false }
+		if lc.Slots.Bytes > 0x7F000000 { return false }
+		for pi := u32(0); pi < fn.ParamCount; pi++ { lc.takeSlot(m.ParamVals[fn.ParamStart+pi], curOff) }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ { if v := m.Insts[blk.InstStart+ii].Dst; v > 0 && usize(v) < ir.MaxVals { lc.takeSlot(v, curOff) } }
+		}
+		curOff -= i32(lc.Slots.Bytes)
 		// Reserve extra stack storage for OpAlloca
 		allocaOff := curOff
 		if curOff > 0 || curOff < -2147483584 { return false }
 		extra := frame.Bytes(m, fn, 8, u32(2147483584 + curOff))
 		if extra < 0 { return false }
+		var objOff i32 = allocaOff
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op != ir.OpAlloca { continue }
+				objOff -= i32(frame.Size(m, ins.TypeID, 8))
+				if ins.Dst > 0 && usize(ins.Dst) < ir.MaxVals && (lc.ValFlags[ins.Dst]&64) != 0 { lc.ValConst[ins.Dst] = i64(objOff) }
+			}
+		}
 		curOff -= extra
 		frameSz := (-curOff + 15) & ^i32(15)
 		if win64 { frameSz += 32 } // shadow space
@@ -1451,6 +1366,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 					}
 				} else if op == ir.OpAlloca {
 					allocaOff -= i32(frame.Size(m, ins.TypeID, 8))
+					if usize(ins.Dst) < ir.MaxVals && (lc.ValFlags[ins.Dst]&64) != 0 { continue }
 					s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: allocaOff})
 					lc.emitStoreVal(s, RAX, ins.Dst)
 				} else if op == ir.OpFieldAddr {

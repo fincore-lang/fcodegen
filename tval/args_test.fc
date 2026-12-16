@@ -6,6 +6,8 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
 	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/tval"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/tasks"
 	"github.com/fincore-lang/fmir/ir"
 	"std/testing"
 )
@@ -61,4 +63,38 @@ func TestCallsWithManyArguments(t *testing.T) {
 	found = 0
 	for i := u32(0); i < xs.MInstCount && found == 0; i++ { if p := &xs.MInsts[i]; xs.MSrc[i] != 0 && m.Insts[xs.MSrc[i]-1].Op == ir.OpCall && p.DstK == x64.MKMem && p.DstR == x64.RSP && p.Disp == 8 { p.Disp = 16; found = 1 } }
 	if r := tv.CheckX64(&m, &xs, &xl); found == 0 || r.OK || r.Bad != tval.BadCall { say(t, "x64 stack argument", &r) }
+}
+
+// A program larger than 1 MiB has far jumps and calls: two instructions for one place.
+func TestFarJumps(t *testing.T) {
+	lw.StackBytes = 3072
+	rv.AlwaysFar = true
+	var pairs u32 = 0
+	for i := u32(0); i < samples.Count+tasks.Count; i++ {
+		name := "task"
+		if i < samples.Count {
+			s := samples.Get(i)
+			name = s.Name
+			if !withMain(s.Text, s.Name, 1, 1) { t.Error(name); return }
+		} else if !lowered(t, tasks.Text(i-samples.Count)) { return }
+		if !riscv64.CompileModule(&m, &rv) || !riscv64.LinkELF64(&rv) { t.Error("compile"); return }
+		r := tv.CheckRV64(&m, &rv)
+		if !r.OK { say(t, name, &r); return }
+		if b := tval.CheckBytesRV64(&rv); !b.OK { t.Error(tval.ByteName(b.Why)); return }
+		for k := u32(0); k < rv.CodeLen/4; k++ {
+			q := rv.Sel[k]
+			if q.Op == 0x6F { t.Error("a near jump") }
+			if q.Op == 0x67 && q.Fix != 0 { pairs++ }
+		}
+		if i < samples.Count { if want := evalResult(); rvResult() != want { t.Error(name); t.Error("the far code runs to another result"); return } }
+	}
+	if pairs < 200 { t.Error("too few far jumps") }
+	// The second half of a far jump is checked in the file.
+	for k := u32(0); k < rv.CodeLen/4; k++ {
+		if rv.Sel[k].Op != 0x67 || rv.Sel[k].Fix == 0 { continue }
+		rv.OutBuf[usize(riscv64.ELFCodeOff)+usize(k)*4+3] ^= 0x10
+		if b := tval.CheckBytesRV64(&rv); b.OK { t.Error("a damaged distance") }
+		break
+	}
+	rv.AlwaysFar = false
 }

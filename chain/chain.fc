@@ -193,7 +193,7 @@ type Work struct {
 	Depth  memplan.DepthWork
 	Rep    Report
 	Program bool // the function has no parameters and no result; see RunProgram
-	Text    [65536]byte // what the program writes
+	Text    [1048576]byte // what the program writes
 	TextN   usize
 	// Break changes the result of one transition; the tests use it. 0 = none.
 	Break  u8
@@ -270,6 +270,7 @@ func (w *Work) start(target u8) {
 	r := &w.Rep
 	r.Target = target
 	w.lay = LayoutOf(target)
+	w.Opt.Plain = true
 	r.Passes = 0
 	r.Stack = 0
 	r.Used = 0
@@ -558,6 +559,34 @@ func (w const *Work) RenderLine(i usize, name string, buf []byte, n *usize) {
 
 func (w const *Work) Render(name string, buf []byte, n *usize) {
 	for i := usize(0); i < Lines; i++ { w.RenderLine(i, name, buf, n) }
+}
+
+// Size is the largest function of the module in the file.
+type Size struct {
+	Func   u32
+	Insts  u32
+	Values u32
+	Blocks u32
+	Code   u32 // bytes of the whole program
+	Nodes  u32 // High-MIR nodes of the whole program
+}
+
+func (w const *Work) Largest(g const *highmir.Graph) Size {
+	var out Size
+	m := &w.M
+	for f := u32(0); f < m.FuncCount; f++ {
+		fn := m.Funcs[f]
+		q := Size{Func: f, Blocks: fn.BlockCount, Values: fn.ParamCount}
+		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ {
+			blk := m.Blocks[b]
+			q.Insts += blk.InstCount
+			for k := u32(0); k < blk.InstCount; k++ { if m.Insts[blk.InstStart+k].Dst != 0 { q.Values++ } }
+		}
+		if q.Insts > out.Insts { out = q }
+	}
+	out.Nodes = g.NodeCount
+	if w.Rep.Target == RV64 { out.Code = w.Rv.CodeLen } else { out.Code = w.X.CodeLen }
+	return out
 }
 
 // Totals joins reports. The three kinds of evidence never share a number.

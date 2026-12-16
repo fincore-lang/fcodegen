@@ -16,7 +16,7 @@ const (
 	StopUnknown u8 = 3 // an instruction or an address that the model does not have
 	StopSteps   u8 = 4
 
-	VMOutMax usize = 65536
+	VMOutMax usize = 1048576
 )
 
 type X64VM struct {

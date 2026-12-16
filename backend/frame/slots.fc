@@ -1,0 +1,184 @@
+// Frame slots with reuse (`frame/slots.fc`).
+//
+// Two values share a slot when they are not needed at the same time. The time of a value is an
+// interval in the order of the instructions: from its definition to its last use. A jump to an
+// earlier place makes it longer: a value from before that place, which is still needed behind
+// it, is needed up to the jump. Any wrong answer here is found by tval, which compares the
+// content of the slots.
+package frame pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const levels usize = 18 // for 2^17 blocks
+
+const (
+	Shared u8 = 0 // the slot can serve other values too
+	None   u8 = 1 // the value needs no slot
+	Own    u8 = 2 // its slot serves no other value
+)
+
+type Slots struct {
+	Kind  [ir.MaxVals]u8  // the caller sets kind and size of every value of the function
+	Size  [ir.MaxVals]u32 // bytes, a multiple of 8
+	Off   [ir.MaxVals]u32 // offset of the value from the start of the area
+	Bytes u32             // size of the area of the last function
+	Count u32             // values with their own or a shared slot
+	from  [ir.MaxVals]u32
+	to    [ir.MaxVals]u32
+	start [ir.MaxBlocks]u32 // first position of each block
+	end   [ir.MaxBlocks]u32
+	far   [levels][ir.MaxBlocks]u32 // far[k][b]: last jump back to one of 2^k blocks from b on
+	first [ir.MaxInsts]u32 // values by their first position, and by their last one
+	next  [ir.MaxVals]u32
+	last  [ir.MaxInsts]u32
+	after [ir.MaxVals]u32
+	free  [ir.MaxVals]u32
+	many  [ir.MaxVals]bool // a definition was seen
+}
+
+func (w *Slots) at(m const *ir.Module, v u32, pos u32) {
+	if v == 0 || v >= m.ValCount { return }
+	if w.from[v] == 0 || pos < w.from[v] { w.from[v] = pos }
+	if pos > w.to[v] { w.to[v] = pos }
+}
+
+func (w *Slots) uses(m const *ir.Module, ins const *ir.Inst, pos u32) {
+	k := ir.OperandKindsOf(ins.Op, ins.Aux)
+	if k.A == ir.OKVal || k.A == ir.OKOptVal || k.A == ir.OKRegion { w.at(m, ins.A, pos) }
+	if k.B == ir.OKVal || k.B == ir.OKOptVal { w.at(m, ins.B, pos) }
+	if k.C == ir.OKVal || k.C == ir.OKOptVal { w.at(m, ins.C, pos) }
+	start, n, ok := m.InstArgs(*ins)
+	if !ok { return }
+	for i := u32(0); i < n; i++ { if k.Args != ir.ArgsSwitch || i%2 == 0 { w.at(m, m.Args[start+i], pos) } }
+}
+
+// back records a jump from block `rel` to block `to`.
+func (w *Slots) back(rel u32, to u32) { if to <= rel && w.end[rel] > w.far[0][to] { w.far[0][to] = w.end[rel] } }
+
+// blockOf finds the block of a position.
+func (w const *Slots) blockOf(n u32, pos u32) u32 {
+	var lo u32 = 0
+	hi := n - 1
+	for step := u32(0); step < 32 && lo < hi; step++ {
+		mid := lo + (hi-lo+1)/2
+		if w.start[mid] <= pos { lo = mid } else { hi = mid - 1 }
+	}
+	return lo
+}
+
+// farthest is the last jump back to a block of a..b.
+func (w const *Slots) farthest(a u32, b u32) u32 {
+	if a > b { return 0 }
+	var k usize = 0
+	for j := usize(1); j < levels; j++ { if (u32(1)<<u32(j)) <= b-a+1 { k = j } }
+	x := w.far[k][a]
+	y := w.far[k][b+1-(u32(1)<<u32(k))]
+	if y > x { return y }
+	return x
+}
+
+// Assign gives every value of function `f` a slot. It returns false when the function does not
+// fit. A value with more than one definition gets its own slot, also when its kind is None. With `reuse` false each value has its own slot: a long jump can come back to any place.
+func (w *Slots) Assign(m const *ir.Module, f u32, reuse bool) bool {
+	fn := m.Funcs[f]
+	w.Bytes = 0
+	w.Count = 0
+	if fn.BlockCount == 0 { return true }
+	if usize(fn.BlockCount) > ir.MaxBlocks { return false }
+	var pos u32 = 1 // the parameters
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		w.start[rel] = pos + 1
+		w.far[0][rel] = 0
+		for i := u32(0); i < blk.InstCount; i++ {
+			pos++
+			d := m.Insts[blk.InstStart+i].Dst
+			if d != 0 && d < m.ValCount { w.from[d] = 0; w.to[d] = 0; w.many[d] = false }
+			if usize(pos) < ir.MaxInsts { w.first[pos] = 0; w.last[pos] = 0 }
+		}
+		w.end[rel] = pos
+	}
+	total := pos
+	if usize(total) >= ir.MaxInsts { return false }
+	w.first[1] = 0
+	w.last[1] = 0
+	for k := u32(0); k < fn.ParamCount; k++ {
+		v := m.ParamVals[fn.ParamStart+k]
+		if v >= m.ValCount { return false }
+		w.from[v] = 1
+		w.to[v] = 1
+		w.many[v] = true
+	}
+	pos = 1
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for i := u32(0); i < blk.InstCount; i++ {
+			pos++
+			ins := m.Insts[blk.InstStart+i]
+			if d := ins.Dst; d != 0 && d < m.ValCount {
+				if w.many[d] { w.Kind[d] = Own }
+				w.many[d] = true
+				w.at(m, d, pos)
+			}
+			w.uses(m, &ins, pos)
+			if ins.Op == ir.OpBr { w.back(rel, ins.A-fn.BlockStart) } else if ins.Op == ir.OpCondBr { w.back(rel, ins.B-fn.BlockStart); w.back(rel, ins.C-fn.BlockStart) } else if ins.Op == ir.OpSwitch {
+				w.back(rel, ins.B-fn.BlockStart)
+				for c := u32(0); c < u32(ins.Aux); c++ { w.back(rel, m.Args[ins.C+c*2+1]-fn.BlockStart) }
+			}
+		}
+	}
+	for k := usize(1); k < levels; k++ {
+		half := u32(1) << u32(k-1)
+		for b := u32(0); b < fn.BlockCount; b++ {
+			x := w.far[k-1][b]
+			if b+half < fn.BlockCount && w.far[k-1][b+half] > x { x = w.far[k-1][b+half] }
+			w.far[k][b] = x
+		}
+	}
+	for k := u32(0); k < fn.ParamCount; k++ { w.many[m.ParamVals[fn.ParamStart+k]] = false; if w.Kind[m.ParamVals[fn.ParamStart+k]] != None { w.place(fn.BlockCount, m.ParamVals[fn.ParamStart+k]) } }
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for i := u32(0); i < blk.InstCount; i++ { if d := m.Insts[blk.InstStart+i].Dst; d != 0 && d < m.ValCount && w.many[d] { w.many[d] = false; if w.Kind[d] != None { w.place(fn.BlockCount, d) } } }
+	}
+	// A slot is free again after the instruction that needs it last.
+	var freeN u32 = 0
+	for p := u32(1); p <= total; p++ {
+		v := w.first[p]
+		for step := u32(0); step < m.ValCount && v != 0; step++ {
+			size := w.Size[v]
+			w.Count++
+			if reuse && size == 8 && freeN > 0 { freeN--; w.Off[v] = w.free[freeN] } else {
+				w.Off[v] = w.Bytes
+				if w.Bytes > 0x40000000 { return false }
+				w.Bytes += size
+			}
+			v = w.next[v]
+		}
+		v = w.last[p]
+		for step := u32(0); step < m.ValCount && v != 0; step++ {
+			if w.Size[v] == 8 { w.free[freeN] = w.Off[v]; freeN++ }
+			v = w.after[v]
+		}
+	}
+	return true
+}
+
+// place closes the interval of a value and files it.
+func (w *Slots) place(blocks u32, v u32) {
+	if w.Kind[v] == Own { w.from[v] = 1; w.to[v] = w.end[blocks-1] }
+	for step := u32(0); step < blocks+1; step++ {
+		a := w.blockOf(blocks, w.from[v])
+		b := w.blockOf(blocks, w.to[v])
+		// The block of the definition starts before it.
+		if w.start[a] <= w.from[v] { a++ }
+		e := w.farthest(a, b)
+		if e <= w.to[v] { break }
+		w.to[v] = e
+	}
+	w.next[v] = w.first[w.from[v]]
+	w.first[w.from[v]] = v
+	w.after[v] = w.last[w.to[v]]
+	w.last[w.to[v]] = v
+}

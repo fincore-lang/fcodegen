@@ -11,6 +11,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/x64"
 )
 
+var gas x64.GasEmitter
 var satSolver sat.Solver
 var bmcCtx bv.BMCCtx
 
@@ -348,6 +349,7 @@ func TestStackObjectLayout(t *testing.T) {
 	for i := u32(0); i < 520; i++ {
 		ptr := m.NewVal(ir.TyRawPtr)
 		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: ptr, TypeID: ir.TyU8})
+		m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: ptr, B: m.EmitConstInt(b, ir.TyU8, 1)})
 	}
 	m.Emit(b, ir.Inst{Op: ir.OpReturn})
 	if !x64.CompileModule(&m, &xSt, &lc, false) { t.Error("large frame rejected") }
@@ -646,7 +648,7 @@ func TestX64DynamicCFFIELF64AndWin64PE(t *testing.T) {
 	}
 
 	// 3. Self-contained streaming GAS emitter (`--emit-asm` / rolling seed)
-	var ge x64.GasEmitter
+	ge := &gas
 	ge.Init(&xSt)
 	var chunk [1024]byte
 	var totalAsm usize = 0

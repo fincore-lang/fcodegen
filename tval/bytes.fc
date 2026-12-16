@@ -96,6 +96,12 @@ func CheckBytesRV64(s const *riscv64.State) ByteReport {
 				low, okL := DecodeRV(word(out, base+usize(at)+4))
 				if !okL || got.Imm+low.Imm != i64(s.FuncOff[want.Target])-i64(at) { why = ByteNumber }
 			}
+		} else if want.Fix != 0 && want.Op != 0x6F {
+			// A far jump: AUIPC and JALR give one place, relative to the first one.
+			if want.Op == 0x17 {
+				low, okL := DecodeRV(word(out, base+usize(at)+4))
+				if !okL || got.Imm+low.Imm != i64(rvTarget(s, &want))-i64(at) { why = ByteNumber }
+			}
 		} else if want.Op == 0x6F { if got.Imm != i64(rvTarget(s, &want))-i64(at) { why = ByteNumber } } else if got.Imm != want.Imm { why = ByteNumber }
 		if why != ByteOk {
 			rep.OK = false

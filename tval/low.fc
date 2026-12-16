@@ -21,6 +21,7 @@ package tval pure
 
 import (
 	"github.com/fincore-lang/fcodegen/backend/frame"
+	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -32,13 +33,16 @@ const (
 	maxNest u32 = 3000 // of an expression over several blocks; a deeper value is unknown
 	Pass u8 = 3 // Low-MIR before and after a pass
 
-	maxFnVals   usize = 65536
-	maxFnBlocks usize = 8192
+	maxFnVals   usize = ir.MaxVals
+	maxFnBlocks usize = ir.MaxBlocks
+	maxLive     usize = 4194304 // pairs of a block and a value that it needs
+	maxUses     usize = 2097152
+	cutLevel    u32   = 16 // see prepare
 	maxEvents   usize = 8192
 	maxArgs     usize = 8192
-	maxEdges    usize = 65536
-	maxSlots    usize = 32768
-	slotHash    usize = 65536
+	maxEdges    usize = 524288
+	maxSlots    usize = 131072
+	slotHash    usize = 262144
 
 	EvTrap  u8 = 1 // A = condition that avoids the trap
 	EvCall  u8 = 2 // K = function or sysCall, A = memory, args
@@ -108,14 +112,13 @@ func BadName(b u8) string {
 
 type slotVal struct {
 	disp i32
-	t    u32
+	t    u32 // 0 = not read yet: the value `v` from an earlier block
+	v    u32
 }
 
 type Checker struct {
 	slotPos   [slotHash]u32 // last slot with this hash, plus 1
 	slotPrev  [maxSlots]u32
-	ownHead   [slotHash]u32 // values by the hash of their slot, plus 1
-	ownNext   [maxFnVals]u32
 	before    [maxFnBlocks]u32 // list of edges into a block, plus 1
 	edgeFrom  [maxEdges]u32
 	edgeNext  [maxEdges]u32
@@ -141,8 +144,22 @@ type Checker struct {
 	found   [maxFnVals]u32
 	env     [ir.MaxVals]u32
 	envAt   [ir.MaxVals]u32 // block and side
-	liveIn  [maxFnBlocks][maxFnVals / 64]u64 // for each block the values that it needs at its start
-	liveEnd [maxFnVals / 64]u64 // see ends
+	crossN  u32 // values that another block than their own needs
+	crossOf [ir.MaxVals]u32 // their numbers, from 1 on
+	crossed [maxFnVals]u32
+	useHead [maxFnVals]u32 // by this number: list of the blocks that use the value
+	useBlk  [maxUses]u32
+	useNext [maxUses]u32
+	liveHead [maxFnBlocks]u32 // list of the values that a block needs at its start
+	liveVal [maxLive]u32
+	liveNext [maxLive]u32
+	liveN   u32
+	seen    [maxFnBlocks]u32 // last value that reached the block
+	todo    [maxFnBlocks]u32
+	endVals [maxFnVals]u32 // see ends
+	endN    usize
+	endAt   [ir.MaxVals]u32
+	level   [ir.MaxVals]u8
 	alloc   [ir.MaxInsts]i32
 	result  [ir.MaxInsts]u32 // unknown result and memory after an instruction
 	after   [ir.MaxInsts]u32
@@ -153,7 +170,11 @@ type Checker struct {
 	oldBase u32
 	closure u32
 	fiber   u32
-	globals [ir.MaxGlobals]u32
+	globKind [ir.MaxGlobals]u32 // address of a global: a symbol, or 0 = a number
+	globOff  [ir.MaxGlobals]i64
+	epoch   u32 // number of the block that has the terms now
+	termAt  [2][ir.MaxVals]u32 // epoch of term and of plain
+	plainAt [ir.MaxVals]u32
 	envSlot i32
 	frameLo i32 // stack objects are in frameLo..frameHi
 	frameHi i32
@@ -168,6 +189,7 @@ type Checker struct {
 	cmpA    u32
 	cmpB    u32
 	cmpAnd  bool
+	labelBlk [x64.MaxLabels]u32
 	lost    bool
 }
 
@@ -207,8 +229,8 @@ func (w *Checker) arg(side usize, t u32) {
 
 // unknown gives both sides the same result and memory for instruction `i`.
 func (w *Checker) unknown(i u32) (u32, u32) {
-	if w.stampOf[i] != w.fn+1 {
-		w.stampOf[i] = w.fn + 1
+	if w.stampOf[i] != w.epoch {
+		w.stampOf[i] = w.epoch
 		w.result[i] = w.X.Var()
 		w.after[i] = w.X.Var()
 	}
@@ -330,23 +352,24 @@ func isPure(op u8, aux u8) bool {
 		op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFieldAddr || op == ir.OpUnary || op == ir.OpCast || op == ir.OpIndexAddr || op == ir.OpCmp || op == ir.OpBinary
 }
 
-func (w *Checker) global(g u32) u32 { return w.globals[g] }
+func (w *Checker) global(g u32) u32 { if w.globKind[g] == 0 { return w.X.Num(w.globOff[g]) }; return w.X.Sym(w.globKind[g], w.globOff[g]) }
 
 // outside is the term of `v` at the start of every block that it reaches.
 func (w *Checker) outside(m const *ir.Module, v u32, depth u32) u32 decreases(depth) {
 	if v == 0 { return w.X.Num(0) }
-	if w.term[w.side][v] != 0 { return w.term[w.side][v] }
+	if w.termAt[w.side][v] == w.epoch { return w.term[w.side][v] }
 	var t u32 = 0
 	d := w.def[v]
 	if d != 0 && depth > 1 {
 		ins := m.Insts[d-1]
-		if isPure(ins.Op, ins.Aux) && hasRule(m, &ins) { t = w.pure(m, d-1, &ins, depth-1) }
+		if w.level[v] < u8(cutLevel) && isPure(ins.Op, ins.Aux) && hasRule(m, &ins) { t = w.pure(m, d-1, &ins, depth-1) }
 	}
 	if t == 0 {
-		if w.plain[v] == 0 { w.plain[v] = w.X.Var() }
+		if w.plainAt[v] != w.epoch { w.plain[v] = w.X.Var(); w.plainAt[v] = w.epoch }
 		t = w.plain[v]
 	}
 	w.term[w.side][v] = t
+	w.termAt[w.side][v] = w.epoch
 	return t
 }
 
@@ -423,8 +446,6 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 	}
 }
 
-func (w const *Checker) liveAt(v u32, rel u32) bool { i := w.index[v] - 1; return (w.liveIn[rel][i/64] & (u64(1) << u64(i%64))) != 0 }
-
 // uses calls mark for each operand; `k` selects the operand, 0xFFFFFFFF = no more.
 func operand(m const *ir.Module, ins const *ir.Inst, k u32) u32 {
 	op := ins.Op
@@ -452,17 +473,12 @@ func operand(m const *ir.Module, ins const *ir.Inst, k u32) u32 {
 // prepare computes definitions, stack objects and live values of function `f`.
 func (w *Checker) prepare(m const *ir.Module, f u32) bool {
 	w.fn = f
-	w.X.Reset()
 	fn := m.Funcs[f]
 	if usize(fn.BlockCount) > maxFnBlocks || !w.edges(m, fn) { return false }
-	for r := usize(0); r < maxFnBlocks && u32(r) < fn.BlockCount; r++ { for q := usize(0); q < maxFnVals/64; q++ { w.liveIn[r][q] = 0 } }
+	// Only the values of the last function: a module can have many of both.
+	for i := usize(0); i < w.valN; i++ { w.forgetValue(w.vals[i]) }
 	w.valN = 0
-	for i := usize(0); i < ir.MaxVals && u32(i) < m.ValCount; i++ { w.index[i] = 0; w.envAt[i] = 0; w.term[0][i] = 0; w.term[1][i] = 0; w.plain[i] = 0 }
-	w.base = w.X.Var()
-	w.ra = w.X.Var()
-	w.oldBase = w.X.Var()
-	w.closure = w.X.Var()
-	w.fiber = w.X.Var()
+	w.crossN = 0
 	ok := true
 	for k := u32(0); k < fn.ParamCount; k++ { ok = w.value(m.ParamVals[fn.ParamStart+k], 0) && ok }
 	for rel := u32(0); rel < fn.BlockCount; rel++ {
@@ -473,7 +489,30 @@ func (w *Checker) prepare(m const *ir.Module, f u32) bool {
 		}
 	}
 	if !ok { return false }
+	// A value from an earlier block is its expression, so a pass may write it in another way. A
+	// long chain of such expressions is cut: every 16th value of the chain is only itself. That
+	// is safe, because each value that crosses a block is compared at the end of its block.
+	for i := usize(0); i < w.valN; i++ {
+		v := w.vals[i]
+		d := w.def[v]
+		w.level[v] = 0
+		if d == 0 { continue }
+		ins := m.Insts[d-1]
+		if !isPure(ins.Op, ins.Aux) { continue }
+		var most u8 = 0
+		for q := u32(0); q < 3; q++ {
+			x := operand(m, &ins, q)
+			if x == 0xFFFFFFFF { break }
+			if x != 0 && x < m.ValCount && w.index[x] != 0 && w.level[x] < u8(cutLevel) && w.level[x] > most { most = w.level[x] }
+		}
+		w.level[v] = most
+		if ins.Op != ir.OpCopy { w.level[v] = most + 1 }
+	}
+	// The blocks that use a value of another block, then all blocks on the way.
+	var uses u32 = 1
 	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		w.liveHead[rel] = 0
+		w.seen[rel] = 0
 		blk := m.Blocks[fn.BlockStart+rel]
 		for k := u32(0); k < blk.InstCount; k++ {
 			ins := m.Insts[blk.InstStart+k]
@@ -483,11 +522,43 @@ func (w *Checker) prepare(m const *ir.Module, f u32) bool {
 				if v == 0 || v >= m.ValCount || w.index[v] == 0 { continue }
 				d := w.def[v]
 				if d > blk.InstStart && d <= blk.InstStart+k { continue } // defined above in this block
-				w.reach(m, fn, v, rel)
+				// The address of an object is the frame and a number: each use compares it.
+				if d != 0 && m.Insts[d-1].Op == ir.OpAlloca { continue }
+				if w.crossOf[v] == 0 {
+					w.crossed[w.crossN] = v
+					w.useHead[w.crossN] = 0
+					w.crossN++
+					w.crossOf[v] = w.crossN
+				}
+				row := w.crossOf[v] - 1
+				if w.useHead[row] != 0 && w.useBlk[w.useHead[row]] == rel { continue }
+				if usize(uses) >= maxUses { return false }
+				w.useBlk[uses] = rel
+				w.useNext[uses] = w.useHead[row]
+				w.useHead[row] = uses
+				uses++
 			}
 		}
 	}
+	w.liveN = 1
+	for i := u32(0); i < w.crossN; i++ {
+		u := w.useHead[i]
+		for step := usize(0); step < maxUses && u != 0; step++ {
+			if !w.reach(m, fn, w.crossed[i], w.useBlk[u]) { return false }
+			u = w.useNext[u]
+		}
+	}
 	return true
+}
+
+func (w *Checker) forgetValue(v u32) { w.index[v] = 0; w.crossOf[v] = 0; w.endAt[v] = 0; w.envAt[v] = 0; w.termAt[0][v] = 0; w.termAt[1][v] = 0; w.plainAt[v] = 0 }
+
+// begin clears the values of the last module.
+func (w *Checker) begin(m const *ir.Module) {
+	for v := u32(0); v < m.ValCount && usize(v) < ir.MaxVals; v++ { w.forgetValue(v) }
+	w.valN = 0
+	w.epoch = 0
+	w.X.Full = false
 }
 
 // Needed marks the instructions whose result can change what the program does. The check does
@@ -514,6 +585,7 @@ func Needed(m const *ir.Module, out *[ir.MaxInsts]bool) {
 func (w *Checker) value(v u32, def u32) bool {
 	if w.index[v] != 0 { return false } // not SSA
 	if w.valN >= maxFnVals { return false }
+	w.forgetValue(v) // another function can have read this number, for example as a callee
 	w.vals[w.valN] = v
 	w.valN++
 	w.index[v] = u32(w.valN)
@@ -553,16 +625,19 @@ func (w *Checker) edges(m const *ir.Module, fn ir.Func) bool {
 
 // reach marks `v` live at the start of block `rel` and of all blocks between its definition
 // and this block.
-func (w *Checker) reach(m const *ir.Module, fn ir.Func, v u32, rel u32) {
-	row := w.index[v] - 1
-	var work [maxFnBlocks]u32
+func (w *Checker) reach(m const *ir.Module, fn ir.Func, v u32, rel u32) bool {
 	n := usize(1)
-	work[0] = rel
-	for step := usize(0); step <= maxFnBlocks && n > 0; step++ {
+	w.todo[0] = rel
+	for step := usize(0); step <= maxEdges && n > 0; step++ {
 		n--
-		r := work[n]
-		if (w.liveIn[r][row/64] & (u64(1) << u64(row%64))) != 0 { continue }
-		w.liveIn[r][row/64] |= u64(1) << u64(row%64)
+		r := w.todo[n]
+		if w.seen[r] == v { continue }
+		if usize(w.liveN) >= maxLive { return false }
+		w.seen[r] = v
+		w.liveVal[w.liveN] = v
+		w.liveNext[w.liveN] = w.liveHead[r]
+		w.liveHead[r] = w.liveN
+		w.liveN++
 		at := w.before[r]
 		for e := usize(0); e < maxEdges && at != 0; e++ {
 			p := w.edgeFrom[at-1]
@@ -570,37 +645,46 @@ func (w *Checker) reach(m const *ir.Module, fn ir.Func, v u32, rel u32) {
 			blk := m.Blocks[fn.BlockStart+p]
 			d := w.def[v]
 			if d > blk.InstStart && d <= blk.InstStart+blk.InstCount { continue }
-			if (w.liveIn[p][row/64]&(u64(1)<<u64(row%64))) == 0 && n < maxFnBlocks { work[n] = p; n++ }
+			if w.seen[p] != v {
+				if n >= maxFnBlocks { return false }
+				w.todo[n] = p
+				n++
+			}
 		}
 	}
+	return n == 0
 }
 
 // ends collects the values that a later block needs after block `rel`.
 func (w *Checker) ends(m const *ir.Module, fn ir.Func, rel u32) {
-	words := w.valN/64 + 1
-	for q := usize(0); q < words && q < maxFnVals/64; q++ { w.liveEnd[q] = 0 }
+	w.endN = 0
 	for k := u32(0); k < 65536; k++ {
 		to := successor(m, fn.BlockStart+rel, k)
 		if to == 0 { break }
 		if to < fn.BlockStart || to >= fn.BlockStart+fn.BlockCount { continue }
-		for q := usize(0); q < words && q < maxFnVals/64; q++ { w.liveEnd[q] |= w.liveIn[to-fn.BlockStart][q] }
+		at := w.liveHead[to-fn.BlockStart]
+		for step := usize(0); step < maxLive && at != 0; step++ {
+			v := w.liveVal[at]
+			at = w.liveNext[at]
+			if w.endAt[v] == w.epoch { continue }
+			w.endAt[v] = w.epoch
+			w.endVals[w.endN] = v
+			w.endN++
+		}
 	}
-}
-
-// nextLive returns the first value from number `i` on that `ends` found, or valN.
-func (w const *Checker) nextLive(i usize) usize {
-	for step := usize(0); step < maxFnVals+64 && i < w.valN; step++ {
-		word := w.liveEnd[i/64] >> u64(i%64)
-		if word == 0 { i = (i/64 + 1) * 64; continue }
-		if (word & 1) != 0 { return i }
-		i++
-	}
-	return w.valN
 }
 
 // start puts both sides at the beginning of block `b`.
 func (w *Checker) start(b u32) {
 	w.blk = b
+	// The terms of one block: their number does not grow with the function.
+	w.X.Reset()
+	w.epoch++
+	w.base = w.X.Var()
+	w.ra = w.X.Var()
+	w.oldBase = w.X.Var()
+	w.closure = w.X.Var()
+	w.fiber = w.X.Var()
 	w.evN[0] = 0; w.evN[1] = 0
 	w.argN[0] = 0; w.argN[1] = 0
 	w.memIn = w.X.Var()
@@ -631,32 +715,29 @@ func (w *Checker) clearSlots() {
 	w.slotN = 0
 }
 
-// indexSlots lists the values of every slot. Call it when the slots of a function are known.
-func (w *Checker) indexSlots() {
-	for i := usize(0); i < slotHash; i++ { w.ownHead[i] = 0 }
-	for i := w.valN; i > 0; i-- {
-		h := hashDisp(w.slot[w.vals[i-1]])
-		w.ownNext[i-1] = w.ownHead[h]
-		w.ownHead[h] = u32(i)
-	}
-}
-
 func (w *Checker) slotAt(m const *ir.Module, disp i32) u32 {
-	if i := w.findSlot(disp); i != 0 { return w.slots[i-1].t }
+	if i := w.findSlot(disp); i != 0 {
+		q := w.slots[i-1]
+		if q.t == 0 { q.t = w.outside(m, q.v, maxNest); w.slots[i-1].t = q.t }
+		return q.t
+	}
 	var t u32 = 0
 	if w.arch == RV64 { if disp == 0 { t = w.ra } else if disp == 8 { t = w.closure } } else if disp == 0 { t = w.oldBase } else if disp == 8 { t = w.ra } else if w.envSlot != 0 && disp == w.envSlot { t = w.closure }
-	if t == 0 && w.blk != 0 {
-		rel := w.blk - m.Funcs[w.fn].BlockStart
-		at := w.ownHead[hashDisp(disp)]
-		for i := usize(0); i < w.valN && at != 0 && t == 0; i++ {
-			v := w.vals[at-1]
-			at = w.ownNext[at-1]
-			if w.has[v] && w.slot[v] == disp && !wide(m, v) && w.liveAt(v, rel) { t = w.outside(m, v, maxNest) }
-		}
-	}
 	if t == 0 { t = w.X.Var() }
 	w.slotSet(disp, t)
 	return t
+}
+
+// enter fills the slots of block `b` with the values that it needs, once their slots are known.
+func (w *Checker) enter(m const *ir.Module, b u32) {
+	at := w.liveHead[b-m.Funcs[w.fn].BlockStart]
+	for step := usize(0); step < maxLive && at != 0; step++ {
+		v := w.liveVal[at]
+		at = w.liveNext[at]
+		if !w.has[v] || wide(m, v) || w.findSlot(w.slot[v]) != 0 { continue }
+		w.slotSet(w.slot[v], 0)
+		if w.slotN > 0 { w.slots[w.slotN-1].v = v }
+	}
 }
 
 func (w *Checker) slotSet(disp i32, t u32) {
@@ -759,8 +840,8 @@ func (w *Checker) compareBlock(m const *ir.Module, b u32) {
 	w.side = 0
 	fn := m.Funcs[w.fn]
 	w.ends(m, fn, b-fn.BlockStart)
-	for i := w.nextLive(0); i < w.valN; i = w.nextLive(i + 1) {
-		v := w.vals[i]
+	for i := usize(0); i < w.endN; i++ {
+		v := w.endVals[i]
 		if !w.has[v] || wide(m, v) { continue }
 		if !w.equal(w.read(m, v, maxNest), w.slotAt(m, w.slot[v]), BadValue, w.def[v], v) { return }
 	}
@@ -822,13 +903,14 @@ func (w *Checker) CheckPass(old const *ir.Module, m const *ir.Module) Report {
 	w.fn = 0
 	w.blk = 0
 	if old.FuncCount != m.FuncCount || old.BlockCount != m.BlockCount || old.InstCount != m.InstCount || old.GlobalCount != m.GlobalCount { w.bad(BadShape, 0, 0, false); return w.Rep }
+	w.begin(m)
 	for i := usize(0); i < ir.MaxInsts && u32(i) < m.InstCount; i++ { w.stampOf[i] = 0; w.alloc[i] = 0 }
 	for f := u32(0); f < m.FuncCount && w.Rep.OK; f++ {
 		fn := m.Funcs[f]
 		if fn.BlockCount == 0 { continue }
 		w.blk = 0
 		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
-		for g := u32(0); g < m.GlobalCount; g++ { w.globals[g] = w.X.Sym(SymBss, i64(g)) }
+		for g := u32(0); g < m.GlobalCount; g++ { w.globKind[g] = SymBss; w.globOff[g] = i64(g) }
 		w.frameLo = 0
 		w.frameHi = 0x7FFFFFFF
 		if !stackObjects(w, m, f, 0, false) { w.bad(BadLimit, 0, 0, false); break }
@@ -840,14 +922,14 @@ func (w *Checker) CheckPass(old const *ir.Module, m const *ir.Module) Report {
 			trusted := w.Rep.Trusted
 			w.lowBlock(old, b, 0)
 			w.ends(m, fn, b-fn.BlockStart)
-			for i := w.nextLive(0); i < w.valN; i = w.nextLive(i + 1) { w.found[i] = w.read(old, w.vals[i], maxNest) }
+			for i := usize(0); i < w.endN; i++ { w.found[i] = w.read(old, w.endVals[i], maxNest) }
 			w.Rep.Open = open
 			w.Rep.Insts = insts
 			w.Rep.Trusted = trusted
 			w.lowBlock(m, b, 1)
 			w.compareEvents(m, b)
-			for i := w.nextLive(0); i < w.valN && w.Rep.OK; i = w.nextLive(i + 1) {
-				v := w.vals[i]
+			for i := usize(0); i < w.endN && w.Rep.OK; i++ {
+				v := w.endVals[i]
 				if wide(m, v) { continue }
 				_ = w.equal(w.found[i], w.read(m, v, maxNest), BadValue, w.def[v], v)
 			}

@@ -33,13 +33,12 @@ func (w *Checker) xCond(cc u8) u32 {
 }
 
 // xBlock returns the Low-MIR block behind a label.
-func xBlock(m const *ir.Module, s const *x64.State, f u32, lbl i64) u32 {
+func (w const *Checker) xBlock(m const *ir.Module, f u32, lbl i64) u32 {
+	if lbl < 0 || usize(lbl) >= x64.MaxLabels { return 0 }
+	b := w.labelBlk[usize(lbl)]
 	fn := m.Funcs[f]
-	for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ {
-		i := s.BlockM[b]
-		if i != 0 && s.MInsts[i-1].Op == x64.MOpLabel && s.MInsts[i-1].Imm == lbl { return b }
-	}
-	return 0
+	if b < fn.BlockStart || b >= fn.BlockStart+fn.BlockCount { return 0 }
+	return b
 }
 
 func xNext(s const *x64.State, i u32, end u32) u32 {
@@ -85,7 +84,7 @@ func (w *Checker) xRun(m const *ir.Module, s const *x64.State, f u32, from u32, 
 		i++
 		if op == x64.MOpNop || op == x64.MOpLoc { continue }
 		if op == x64.MOpLabel {
-			b := xBlock(m, s, f, in.Imm)
+			b := w.xBlock(m, f, in.Imm)
 			if b != 0 { w.event(1, Event{Kind: EvJump, K: b, Src: src}); return }
 			continue // the place after an assert
 		}
@@ -141,22 +140,22 @@ func (w *Checker) xRun(m const *ir.Module, s const *x64.State, f u32, from u32, 
 			w.xSet(in.DstR, w.loadAt(m, w.reg[x64.RSP], 8))
 			w.xSet(x64.RSP, w.X.Bin(TmAdd, w.reg[x64.RSP], w.X.Num(8)))
 		} else if op == x64.MOpJmp {
-			b := xBlock(m, s, f, in.Imm)
+			b := w.xBlock(m, f, in.Imm)
 			if b == 0 { w.bad(BadShape, src, 0, true); return }
 			w.event(1, Event{Kind: EvJump, K: b, Src: src})
 			return
 		} else if op == x64.MOpJcc {
 			c := w.xCond(in.Aux)
 			n := xNext(s, i, end)
-			if n < end && s.MInsts[n].Op == x64.MOpUd2 && xBlock(m, s, f, in.Imm) == 0 {
+			if n < end && s.MInsts[n].Op == x64.MOpUd2 && w.xBlock(m, f, in.Imm) == 0 {
 				// jcc over ud2
 				w.event(1, Event{Kind: EvTrap, A: c, Src: src})
 				i = n + 1
 				continue
 			}
-			yes := xBlock(m, s, f, in.Imm)
+			yes := w.xBlock(m, f, in.Imm)
 			var no u32 = 0
-			if n < end && (s.MInsts[n].Op == x64.MOpJmp || s.MInsts[n].Op == x64.MOpLabel) { no = xBlock(m, s, f, s.MInsts[n].Imm) }
+			if n < end && (s.MInsts[n].Op == x64.MOpJmp || s.MInsts[n].Op == x64.MOpLabel) { no = w.xBlock(m, f, s.MInsts[n].Imm) }
 			if yes == 0 || no == 0 { w.bad(BadShape, src, 0, true); return }
 			w.event(1, Event{Kind: EvFork, A: c, K: yes, L: no, Src: src})
 			return
@@ -204,6 +203,9 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 	w.arch = X64
 	w.X.Proofs = 0
 	w.X.CertBytes = 0
+	w.begin(m)
+	for i := usize(0); i < x64.MaxLabels; i++ { w.labelBlk[i] = 0 }
+	for b := u32(1); b < m.BlockCount; b++ { if i := s.BlockM[b]; i != 0 && s.MInsts[i-1].Op == x64.MOpLabel && usize(s.MInsts[i-1].Imm) < x64.MaxLabels { w.labelBlk[usize(s.MInsts[i-1].Imm)] = b } }
 	for i := usize(0); i < ir.MaxInsts && u32(i) < m.InstCount; i++ { w.stampOf[i] = 0 }
 	for f := u32(0); f < m.FuncCount && w.Rep.OK; f++ {
 		fn := m.Funcs[f]
@@ -211,7 +213,9 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 		w.blk = 0
 		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
 		for g := u32(0); g < m.GlobalCount; g++ {
-			if s.GlobInRodata[g] { w.globals[g] = w.X.Sym(SymRo, i64(s.GlobOff[g])) } else { w.globals[g] = w.X.Sym(SymBss, i64(s.GlobOff[g])) }
+			w.globOff[g] = i64(s.GlobOff[g])
+			w.globKind[g] = SymBss
+			if s.GlobInRodata[g] { w.globKind[g] = SymRo }
 		}
 		w.frameLo = -s.FrameSize[f]
 		w.frameHi = s.AllocaTop[f]
@@ -222,12 +226,12 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 			w.slot[v] = lc.ValOff[v]
 			w.has[v] = lc.ValOff[v] != 0
 			// A value that a later block needs must have a slot, or a constant in its place.
-			if !w.has[v] && !lc.ValIsConst[v] {
-				for rel := u32(0); rel < fn.BlockCount; rel++ { if w.liveAt(v, rel) { w.bad(BadFrame, w.def[v], v, true) } }
+			made := w.def[v] != 0 && m.Insts[w.def[v]-1].Op == ir.OpAlloca // its address is made at each use
+			if !w.has[v] && !lc.ValIsConst[v] && !made {
+				if w.crossOf[v] != 0 { w.bad(BadFrame, w.def[v], v, true) }
 			}
 			if w.has[v] && (w.slot[v] >= 0 || w.slot[v] < w.frameHi) { w.bad(BadFrame, w.def[v], v, true) }
 		}
-		w.indexSlots()
 		w.start(0)
 		var args [maxPassed]u32
 		if fn.ParamCount > maxPassed { w.bad(BadLimit, 0, 0, false); break }
@@ -244,8 +248,9 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 		w.params(m, args[:])
 		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount && w.Rep.OK; b++ {
 			w.start(b)
+			w.enter(m, b)
 			w.reg[x64.RBP] = w.base
-			w.reg[x64.RSP] = want
+			w.reg[x64.RSP] = w.X.Bin(TmAdd, w.base, w.X.Num(-i64(s.FrameSize[f])))
 			w.reg[x64.R15] = w.fiber
 			w.lowBlock(m, b, 0)
 			w.side = 0
