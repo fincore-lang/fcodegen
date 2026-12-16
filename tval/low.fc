@@ -172,6 +172,8 @@ type Checker struct {
 	fiber   u32
 	globKind [ir.MaxGlobals]u32 // address of a global: a symbol, or 0 = a number
 	globOff  [ir.MaxGlobals]i64
+	textV    i64 // address of the data segment, for numbers
+	textAt   [ir.MaxStrs]u32 // place of a constant text + 1, 0 = only its number is known
 	epoch   u32 // number of the block that has the terms now
 	termAt  [2][ir.MaxVals]u32 // epoch of term and of plain
 	plainAt [ir.MaxVals]u32
@@ -293,6 +295,7 @@ func hasRule(m const *ir.Module, ins const *ir.Inst) bool {
 	op := ins.Op
 	if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary || op == ir.OpEndBorrow || op == ir.OpBr || op == ir.OpCondBr || op == ir.OpUnreachable { return true }
 	if wide(m, ins.Dst) { return false }
+	if op == ir.OpConstBytes { return ins.Aux == 0 && usize(ins.A) < ir.MaxStrs && !wide(m, ins.Dst) }
 	if op == ir.OpConstInt || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv { return true }
 	if op == ir.OpContYield { return ins.Aux == 2 }
 	if op == ir.OpSyscall {
@@ -324,6 +327,7 @@ func (w *Checker) pure(m const *ir.Module, i u32, ins const *ir.Inst, depth u32)
 	if op == ir.OpAlloca { return w.X.Bin(TmAdd, w.base, w.X.Num(i64(w.alloc[i]))) }
 	if op == ir.OpFuncAddr { return w.X.Sym(SymFunc, i64(ins.A)) }
 	if op == ir.OpAddrGlobal { return w.global(ins.A) }
+	if op == ir.OpConstBytes { return w.text(ins.A) }
 	if op == ir.OpClosureEnv { return w.closure }
 	if op == ir.OpContYield { return w.fiber }
 	a := w.read(m, ins.A, depth-1)
@@ -354,8 +358,16 @@ func (w *Checker) pure(m const *ir.Module, i u32, ins const *ir.Inst, depth u32)
 }
 
 func isPure(op u8, aux u8) bool {
-	return op == ir.OpConstInt || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv || (op == ir.OpContYield && aux == 2) ||
+	return op == ir.OpConstInt || op == ir.OpConstBytes || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv || (op == ir.OpContYield && aux == 2) ||
 		op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFieldAddr || op == ir.OpUnary || op == ir.OpCast || op == ir.OpIndexAddr || op == ir.OpCmp || op == ir.OpBinary
+}
+
+// text is the address of a constant text. A text without a place is one that no code uses.
+func (w *Checker) text(id u32) u32 {
+	at := w.textAt[id]
+	if at == 0 { return w.X.Sym(SymText, i64(id)) }
+	if w.arch == RV64 { return w.X.Num(w.textV + i64(at-1)) }
+	return w.X.Sym(SymRo, i64(at-1))
 }
 
 func (w *Checker) global(g u32) u32 { if w.globKind[g] == 0 { return w.X.Num(w.globOff[g]) }; return w.X.Sym(w.globKind[g], w.globOff[g]) }
@@ -918,6 +930,7 @@ func (w *Checker) CheckPass(old const *ir.Module, m const *ir.Module) Report {
 		w.blk = 0
 		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
 		for g := u32(0); g < m.GlobalCount; g++ { w.globKind[g] = SymBss; w.globOff[g] = i64(g) }
+		for t := usize(0); t < ir.MaxStrs; t++ { w.textAt[t] = 0 }
 		w.frameLo = 0
 		w.frameHi = 0x7FFFFFFF
 		if !stackObjects(w, m, f, 0, false) { w.bad(BadLimit, 0, 0, false); break }

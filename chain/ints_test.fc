@@ -179,8 +179,26 @@ func TestEveryTransitionWithObjects(t *testing.T) {
 		for k := usize(0); k < 4; k++ { in[k] = chain.Input{A: p.Cases[k][0], B: p.Cases[k][1]} }
 		for target := chain.RV64; target <= chain.X64; target++ {
 			if !w.Run(&g, f, in[:], target, 3904) { t.Error(said(p.Name)); return }
-			// The place of a constant text has no rule in tval.
-			if !w.Rep.Whole() && p.Name != "texts" { t.Error(p.Name); return }
+			if !w.Rep.Whole() { t.Error(p.Name); return }
+		}
+	}
+	w.Lw.HeapBytes = 0
+}
+
+// The programs with buffers of A4 to A7 with elements of 8 to 64 bits.
+func TestEveryTransitionWithBuffers(t *testing.T) {
+	types := [5]u32{highmir.TU8, highmir.TU16, highmir.TU32, highmir.TU64, highmir.TUsize}
+	w.Lw.HeapBytes = 65536
+	for i := u32(0); i < objects.Buffers; i++ {
+		code, top := objects.Buffer(i)
+		for q := usize(0); q < 5; q++ {
+			n, ok := samples.Widen(const []byte(code), types[q], wider[:])
+			if !ok || !highmir.Parse(wider[:n], &g, &pa) { t.Error(code); return }
+			f, _ := g.FindFunc(const []byte("f"))
+			in := [3]chain.Input{chain.Input{A: 0}, chain.Input{A: top}, chain.Input{A: top/2 + 1}}
+			for target := chain.RV64; target <= chain.X64; target++ {
+				if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said("buffers")); return }
+			}
 		}
 	}
 	w.Lw.HeapBytes = 0

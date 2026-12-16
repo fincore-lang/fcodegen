@@ -208,6 +208,7 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 	w.X.Proofs = 0
 	w.X.CertBytes = 0
 	w.begin(m)
+	for t := usize(0); t < ir.MaxStrs; t++ { w.textAt[t] = s.StrRoOff[t] }
 	for i := usize(0); i < x64.MaxLabels; i++ { w.labelBlk[i] = 0 }
 	for b := u32(1); b < m.BlockCount; b++ { if i := s.BlockM[b]; i != 0 && s.MInsts[i-1].Op == x64.MOpLabel && usize(s.MInsts[i-1].Imm) < x64.MaxLabels { w.labelBlk[usize(s.MInsts[i-1].Imm)] = b } }
 	for i := usize(0); i < ir.MaxInsts && u32(i) < m.InstCount; i++ { w.stampOf[i] = 0 }

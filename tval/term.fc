@@ -53,6 +53,7 @@ const (
 
 	SymBss  u32 = 1
 	SymRo   u32 = 2
+	SymText u32 = 4 // a constant text by its number
 	SymFunc u32 = 3
 )
 

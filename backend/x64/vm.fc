@@ -31,6 +31,7 @@ type X64VM struct {
 	Steps u32
 	Out    [VMOutMax]byte // bytes that the program wrote to the output and the errors
 	OutLen u32
+	Far   bool // an access to the .bss of the file behind the part that the model has
 	Bss   [VMBssMax]byte
 	Stack [VMStackMax]byte
 	bssV  u64
@@ -58,7 +59,7 @@ func (vm *X64VM) load(s const *State, a u64, n u32) u64 {
 	var v u64 = 0
 	for k := u32(0); k < n; k++ {
 		b, ok := vm.fetch(s, a+u64(k))
-		if !ok { vm.Stop = StopUnknown; return 0 }
+		if !ok { vm.Stop = StopUnknown; vm.Far = vm.behind(a + u64(k)); return 0 }
 		v |= u64(b) << u64(k*8)
 	}
 	return v
@@ -69,9 +70,11 @@ func (vm *X64VM) store(a u64, v u64, n u32) {
 	for k := u32(0); k < n; k++ {
 		x := a + u64(k)
 		b := byte(v >> u64(k*8))
-		if x >= vm.bssV && x-vm.bssV < vm.bssN && usize(x-vm.bssV) < VMBssMax { vm.Bss[usize(x-vm.bssV)] = b } else if x >= low && usize(x-low) < VMStackMax { vm.Stack[usize(x-low)] = b } else { vm.Stop = StopUnknown; return }
+		if x >= vm.bssV && x-vm.bssV < vm.bssN && usize(x-vm.bssV) < VMBssMax { vm.Bss[usize(x-vm.bssV)] = b } else if x >= low && usize(x-low) < VMStackMax { vm.Stack[usize(x-low)] = b } else { vm.Stop = StopUnknown; vm.Far = vm.behind(x); return }
 	}
 }
+
+func (vm const *X64VM) behind(a u64) bool { return a >= vm.bssV && a-vm.bssV < vm.bssN && a-vm.bssV >= u64(VMBssMax) }
 
 func (vm *X64VM) flagsOf(r u64, w u32) {
 	m := u64(0xFFFFFFFFFFFFFFFF) >> u64(64-w)
@@ -140,6 +143,7 @@ func (vm *X64VM) LoadFile(s const *State) bool {
 	vm.LowSP = VMStackTop
 	vm.Stop = StopNone
 	vm.Deep = false
+	vm.Far = false
 	vm.Steps = 0
 	vm.OutLen = 0
 	return vm.textN > 0

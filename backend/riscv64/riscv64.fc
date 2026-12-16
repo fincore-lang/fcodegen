@@ -25,6 +25,10 @@ const (
 	DataVaddr    u64   = 0x18000000
 	MaxData      usize = 1048576
 	VMDataWindow usize = 1048576
+	// Large globals of zeros have no bytes in the file: a segment behind the data.
+	BssVaddr     u64   = 0x18100000
+	largeGlobal  u32   = 65536
+	VMBssWindow  usize = 1048576
 	VMOutMax     usize = 1048576
 	VMStackMax   usize = 1048576
 	VMStackTop   u64   = 0x10FF00 // the window begins at 0x10000
@@ -96,7 +100,8 @@ type State struct {
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 	Data          [MaxData]byte // initial bytes of the data segment at DataVaddr
 	DataLen       u32
-	textAt        [ir.MaxStrs]u32 // place of a constant text + 1, 0 = not used yet
+	BssLen        u32 // of the segment at BssVaddr; a global there has GlobOff from BssVaddr-DataVaddr on
+	TextAt        [ir.MaxStrs]u32 // place of a constant text + 1, 0 = not used yet
 	GlobOff       [2048]u32 // offset of each global in Data
 	ValExtra      [ir.MaxVals]u32 // wider frame slot than the value type (fields, multi-result calls)
 	CurFunc       u32 // function and fMIR op being compiled; after a failed CompileModule
@@ -124,7 +129,8 @@ func (s *State) Reset() {
 	s.LblContYield = 0
 	s.LblContResume = 0
 	s.DataLen = 0
-	for i := usize(0); i < ir.MaxStrs; i++ { s.textAt[i] = 0 }
+	s.BssLen = 0
+	for i := usize(0); i < ir.MaxStrs; i++ { s.TextAt[i] = 0 }
 }
 
 func (s *State) emit32(w u32) {
@@ -441,6 +447,12 @@ func (s *State) layoutGlobals(m const *ir.Module) bool {
 		ok := false
 		if g.InitConst > 0 && g.InitConst-1 < m.Strings.StrCount {
 			off, ok = s.addData(m.Strings.Slice(g.InitConst-1), sz)
+		} else if sz > largeGlobal {
+			at := (s.BssLen + 7) & ^u32(7)
+			if u64(at)+u64(sz) > 0x7E000000 { return false }
+			off = u32(BssVaddr-DataVaddr) + at
+			s.BssLen = at + sz
+			ok = true
 		} else {
 			off, ok = s.addData(empty[:], sz)
 		}
@@ -1047,16 +1059,17 @@ func compileWith(m const *ir.Module, s *State, far bool) bool {
 					if ins.A >= m.Strings.StrCount { return false }
 					str := m.Strings.Slice(ins.A)
 					// Equal texts have one place, and each takes a multiple of 8 bytes.
-					so := s.textAt[ins.A]
+					so := s.TextAt[ins.A]
 					if so == 0 {
 						at, okD := s.addData(str, (u32(len(str))+7) & ^u32(7))
 						if !okD { return false }
 						so = at + 1
-						s.textAt[ins.A] = so
+						s.TextAt[ins.A] = so
 					}
 					so--
 					s.loadImm(RT0, i64(DataVaddr) + i64(so))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
+					if s.slotBytes(m, ins.Dst) < 16 { continue } // only the address
 					s.loadImm(RT0, i64(len(str)))
 					s.sd(RT0, RSP, s.offOf(ins.Dst)+8)
 					if s.slotBytes(m, ins.Dst) >= 24 { s.sd(RT0, RSP, s.offOf(ins.Dst)+16) }
@@ -1303,6 +1316,7 @@ func LinkELF64(s *State) bool {
 	var phnum u16 = 2
 	if s.NeedRegion { phnum++ }
 	if s.DataLen > 0 { phnum++ }
+	if s.BssLen > 0 { phnum++ }
 	put2(s.OutBuf[:], 52, 64); put2(s.OutBuf[:], 54, 56); put2(s.OutBuf[:], 56, phnum); put2(s.OutBuf[:], 58, 64)
 
 	put4(s.OutBuf[:], 64+0, 1); put4(s.OutBuf[:], 64+4, 5)
@@ -1326,6 +1340,12 @@ func LinkELF64(s *State) bool {
 		put8(s.OutBuf[:], ph+32, u64(s.DataLen)); put8(s.OutBuf[:], ph+40, u64(s.DataLen)); put8(s.OutBuf[:], ph+48, 0x1000)
 		for i := usize(0); i < usize(s.DataLen); i++ { s.OutBuf[dataOff+i] = s.Data[i] }
 	}
+	if s.BssLen > 0 {
+		ph := usize(64) + usize(phnum-1)*56
+		put4(s.OutBuf[:], ph+0, 1); put4(s.OutBuf[:], ph+4, 6)
+		put8(s.OutBuf[:], ph+8, 0); put8(s.OutBuf[:], ph+16, BssVaddr); put8(s.OutBuf[:], ph+24, BssVaddr)
+		put8(s.OutBuf[:], ph+32, 0); put8(s.OutBuf[:], ph+40, u64(s.BssLen)); put8(s.OutBuf[:], ph+48, 0x1000)
+	}
 
 	for i := usize(0); i < usize(s.CodeLen); i++ { s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i] }
 	s.OutLen = total
@@ -1340,6 +1360,8 @@ type RV64VM struct {
 	Mem  [VMStackMax]byte     // stack window at 0x10000
 	RMem [VMRegionWindow]byte // region header + arena window at RegionVaddr
 	DMem [VMDataWindow]byte   // data segment window at DataVaddr
+	BMem [VMBssWindow]byte    // the start of the segment at BssVaddr
+	Far  bool // an access behind it: the run says nothing
 	PC   u64
 	LowSP u64 // smallest stack pointer of the run
 	Deep  bool // the stack left the window: the run stopped and says nothing
@@ -1357,11 +1379,13 @@ func (vm *RV64VM) readN(addr u64, n u32) u64 {
 func (vm *RV64VM) readByte(a u64) byte {
 	if a >= RegionVaddr && usize(a-RegionVaddr) < VMRegionWindow { return vm.RMem[usize(a-RegionVaddr)] }
 	if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow { return vm.DMem[usize(a-DataVaddr)] }
+	if a >= BssVaddr && usize(a-BssVaddr) < VMBssWindow { return vm.BMem[usize(a-BssVaddr)] }
 	if a >= 0x10000 && usize(a-0x10000) < VMStackMax { return vm.Mem[usize(a-0x10000)] }
 	return 0
 }
 
 func (vm *RV64VM) writeN(addr u64, v u64, n u32) {
+	vm.far(addr)
 	for k := u32(0); k < n; k++ {
 		a := addr + u64(k)
 		b := byte(v >> u64(k*8))
@@ -1369,11 +1393,16 @@ func (vm *RV64VM) writeN(addr u64, v u64, n u32) {
 			vm.RMem[usize(a-RegionVaddr)] = b
 		} else if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow {
 			vm.DMem[usize(a-DataVaddr)] = b
+		} else if a >= BssVaddr && usize(a-BssVaddr) < VMBssWindow {
+			vm.BMem[usize(a-BssVaddr)] = b
 		} else if a >= 0x10000 && usize(a-0x10000) < VMStackMax {
 			vm.Mem[usize(a-0x10000)] = b
 		}
 	}
 }
+
+// far notes an access behind the window of the segment at BssVaddr.
+func (vm *RV64VM) far(a u64) { if a >= BssVaddr+u64(VMBssWindow) && a < 0x98000000 { vm.Far = true } }
 
 func (vm *RV64VM) read64(addr u64) u64 { return vm.readN(addr, 8) }
 func (vm *RV64VM) write64(addr u64, v u64) { vm.writeN(addr, v, 8) }
@@ -1390,6 +1419,8 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 	for i := usize(0); i < VMDataWindow; i++ {
 		if i < usize(s.DataLen) { vm.DMem[i] = s.Data[i] } else { vm.DMem[i] = 0 }
 	}
+	for i := usize(0); i < VMBssWindow && i < usize(s.BssLen); i++ { vm.BMem[i] = 0 }
+	vm.Far = false
 	vm.X[RSP] = VMStackTop
 	vm.LowSP = VMStackTop
 	vm.Deep = false
@@ -1531,6 +1562,7 @@ func LoadELF(elf const []byte, s *State) bool {
 	phnum := usize(u16(elf[56]) | (u16(elf[57]) << 8))
 	s.CodeLen = 0
 	s.DataLen = 0
+	s.BssLen = 0
 	for i := usize(0); i < phnum && i < 8; i++ {
 		ph := phoff + i*56
 		if ph+56 > len(elf) { return false }
@@ -1547,6 +1579,8 @@ func LoadELF(elf const []byte, s *State) bool {
 			if fsz > MaxData { return false }
 			for k := usize(0); k < fsz; k++ { s.Data[k] = elf[off+k] }
 			s.DataLen = u32(fsz)
+		} else if vaddr == BssVaddr {
+			s.BssLen = u32(get8(elf, ph+40))
 		}
 	}
 	return s.CodeLen > 0

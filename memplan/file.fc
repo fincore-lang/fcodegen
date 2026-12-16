@@ -99,6 +99,7 @@ func FileRV64(m const *ir.Module, s const *riscv64.State, o *FileMemory) bool {
 	if !o.segments(b, 243) { return o.differs(FileShape, 0) }
 	var zero u64 = 0
 	if s.NeedRegion { zero = u64(riscv64.RegionHdr) + u64(s.RegionBytes) }
+	zero += u64(s.BssLen)
 	if o.Code != u64(s.CodeLen) || o.Data != u64(s.DataLen) || o.Zero != zero { return o.differs(FileSegments, 0) }
 	for f := u32(0); f < m.FuncCount; f++ {
 		o.Frames[f] = 0

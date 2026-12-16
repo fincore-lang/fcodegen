@@ -208,6 +208,8 @@ func (w *Checker) CheckRV64(m const *ir.Module, s const *riscv64.State) Report {
 		if fn.BlockCount == 0 { continue }
 		w.blk = 0
 		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
+		w.textV = i64(riscv64.DataVaddr)
+		if f == 0 { for t := usize(0); t < ir.MaxStrs; t++ { w.textAt[t] = s.TextAt[t] } }
 		for g := u32(0); g < m.GlobalCount; g++ { w.globKind[g] = 0; w.globOff[g] = i64(riscv64.DataVaddr) + i64(s.GlobOff[g]) }
 		// The layout is computed again: one slot for each value from 16 on, then the objects.
 		w.frameLo = i32(16 + s.FrameValues[f])
