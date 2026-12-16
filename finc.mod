@@ -3,7 +3,7 @@ module github.com/fincore-lang/fcodegen
 finc 0.59.0
 
 require (
-	github.com/fincore-lang/fmir v0.3.20
-	github.com/fincore-lang/fsolve v0.2.4
-	github.com/fincore-lang/fverify v0.3.21
+	github.com/fincore-lang/fmir v0.3.21
+	github.com/fincore-lang/fsolve v0.2.5
+	github.com/fincore-lang/fverify v0.3.22
 )
