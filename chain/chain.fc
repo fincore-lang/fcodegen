@@ -136,9 +136,10 @@ type Line struct {
 	Gap    string // what the line does not cover
 }
 
+// Input has patterns of the parameter types, see int.fc of highmir.
 type Input struct {
-	A u32
-	B u32
+	A u64
+	B u64
 }
 
 type Report struct {
@@ -192,14 +193,16 @@ func build(g const *highmir.Graph, f u32, in Input, lw *highmir.Lowering, m *ir.
 	main := m.AddFunc("main", none[:], ir.TyI64)
 	m.EntryFunc = i32(main)
 	blk := m.AddBlock(main, ir.HintNone)
-	vals := [2]u32{in.A, in.B}
+	vals := [2]u64{in.A, in.B}
 	var args [2]u32
 	n := g.Funcs[f].ParamCount
 	if n > 2 { return false }
 	for k := u32(0); k < n && k < 2; k++ { args[k] = m.EmitConstInt(blk, m.ValType[m.FuncParamVal(f, k)], i64(vals[k])) }
 	r := m.EmitCall(blk, f, args[:n], m.Funcs[f].RetTypeID)
 	w := m.NewVal(ir.TyI64)
-	_ = m.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: r})
+	how := ir.CastZExt
+	if highmir.IsSigned(g.Erase(g.Funcs[f].Result)) { how = ir.CastSExt }
+	_ = m.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: how, Dst: w, TypeID: ir.TyI64, A: r})
 	m.EmitRet(blk, m.EmitBin(blk, ir.BinAdd, ir.TyI64, w, m.EmitConstInt(blk, ir.TyI64, base)))
 	return true
 }
@@ -220,7 +223,7 @@ func (l *Line) add(r const *tval.Report) bool {
 
 // expected gives the result of the graph: a number, or the exit status of a trap.
 func (w *Work) expected(g const *highmir.Graph, f u32, in Input) (i64, bool) {
-	args := [2]u64{u64(in.A), u64(in.B)}
+	args := [2]u64{in.A, in.B}
 	n := g.Funcs[f].ParamCount
 	if n > 2 { return 0, false }
 	o := w.It.Run(g, f, args[:n], 200000)

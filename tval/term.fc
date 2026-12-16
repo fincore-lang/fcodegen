@@ -323,6 +323,31 @@ func opaque(x const *Terms, t const *Term) bool {
 	return (t.Op == TmShl || t.Op == TmShr || t.Op == TmSar) && !x.isNum(t.B)
 }
 
+// isFunction: an opaque operation on numbers. Equal operands give equal results, and the
+// formula says this for every pair of them.
+func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && t.Op != TmLoad && t.Op != TmStore }
+
+func (x *Terms) sameBits(a const *[64]u32, b const *[64]u32) u32 {
+	e := x.one
+	for k := usize(0); k < 64; k++ { e = x.and2(e, cnf.Not(x.xor2(a[k], b[k]))) }
+	return e
+}
+
+// congruence adds the rule of isFunction for the term at `i` and the earlier ones.
+func (x *Terms) congruence(i usize) {
+	q := x.T[x.list[i]]
+	if !isFunction(x, &q) { return }
+	for j := usize(0); j < i; j++ {
+		p := x.T[x.list[j]]
+		if p.Op != q.Op { continue }
+		ea := x.sameBits(&x.bits[x.at[p.A]-1], &x.bits[x.at[q.A]-1])
+		if ea == x.zero() { continue }
+		eb := x.sameBits(&x.bits[x.at[p.B]-1], &x.bits[x.at[q.B]-1])
+		if eb == x.zero() { continue }
+		x.F.Add3(cnf.Not(ea), cnf.Not(eb), x.sameBits(&x.bits[j], &x.bits[i]))
+	}
+}
+
 // collect puts the cone of `root` into list, operands first.
 func (x *Terms) collect(root u32) bool {
 	var stack [maxBlasted]u32
@@ -333,7 +358,7 @@ func (x *Terms) collect(root u32) bool {
 		if x.at[t] != 0 { n--; continue }
 		q := x.T[t]
 		ready := true
-		if !opaque(x, &q) {
+		if !opaque(x, &q) || isFunction(x, &q) {
 			kids := [3]u32{q.A, q.B, q.C}
 			for k := usize(0); k < 3; k++ {
 				if kids[k] == 0 || x.at[kids[k]] != 0 { continue }
@@ -406,12 +431,10 @@ func (x *Terms) Same(a u32, b u32) u8 {
 	ok := x.collect(a) && x.collect(b)
 	var r u8 = NotDecided
 	if ok {
-		for i := usize(0); i < x.listN; i++ { x.blast(i) }
+		for i := usize(0); i < x.listN; i++ { x.blast(i); x.congruence(i) }
 		p := &x.bits[x.at[a]-1]
 		q := &x.bits[x.at[b]-1]
-		e := x.one
-		for k := usize(0); k < 64; k++ { e = x.and2(e, cnf.Not(x.xor2(p[k], q[k]))) }
-		x.F.Add1(cnf.Not(e))
+		x.F.Add1(cnf.Not(x.sameBits(p, q)))
 		if !x.F.Full {
 			s := x.sat.Solve(&x.F, x.Budget)
 			if s == cdcl.Unsat && x.chk.Check(&x.F, x.sat.Cert[:x.sat.CertLen]) { r = SameProof; x.Proofs++; x.CertBytes += u32(x.sat.CertLen) }

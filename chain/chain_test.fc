@@ -23,17 +23,17 @@ func said(name string) string {
 func load(t *testing.T, i u32, in *[4]chain.Input, f *u32, stack *u32) bool {
 	code := ""
 	name := "main"
-	var la u32 = 20
-	var lb u32 = 1
+	var la u64 = 20
+	var lb u64 = 1
 	*stack = 3904
-	if i < samples.Count { s := samples.Get(i); code = s.Text; name = s.Name; la = s.LimA; lb = s.LimB } else { code = tasks.Text(i - samples.Count); if i == samples.Count { name = "echo" } }
+	if i < samples.Count { s := samples.Get(i); code = s.Text; name = s.Name; la = u64(s.LimA); lb = u64(s.LimB) } else { code = tasks.Text(i - samples.Count); if i == samples.Count { name = "echo" } }
 	if i == samples.Count+1 { *stack = 6720 }
 	if !highmir.Parse(const []byte(code), &g, &pa) { t.Error(string(pa.Message())); return false }
 	fn, ok := g.FindFunc(const []byte(name))
 	if !ok { t.Error(name); return false }
 	*f = fn
-	a := [4]u32{0, 1, 5, 255}
-	b := [4]u32{0, 5, 1, 255}
+	a := [4]u64{0, 1, 5, 255}
+	b := [4]u64{0, 5, 1, 255}
 	for k := usize(0); k < 4; k++ {
 		in[k] = chain.Input{A: a[k], B: b[k]}
 		if in[k].A > la { in[k].A = la }

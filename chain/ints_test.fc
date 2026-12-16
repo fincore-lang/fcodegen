@@ -1,0 +1,150 @@
+package chain_test with Globals
+
+// Stage A8.0: integer operations of every width in the files of both 64-bit targets.
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/chain"
+	"github.com/fincore-lang/fcodegen/tval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/ints"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/tasks"
+	"github.com/fincore-lang/fmir/ir"
+	"std/testing"
+)
+
+var lw highmir.Lowering
+var m ir.Module
+var rv riscv64.State
+var rvm riscv64.RV64VM
+var xs x64.State
+var xl x64.LowerCtx
+var xvm x64.X64VM
+var tv tval.Checker
+
+func add(n *usize, s string) { ir.BufAppendStr(text[:], n, s) }
+
+func intFunc(gr u32, op u32) usize {
+	n := usize(0)
+	ty := ints.TypeName(gr % ints.Types)
+	if gr >= ints.Types {
+		for k := u32(0); k < 2; k++ {
+			if k == 0 { add(&n, "func @f(%0: ") } else { add(&n, "func @g(%0: ") }
+			add(&n, ty); add(&n, ") -> "); add(&n, ints.TypeName(op))
+			add(&n, " {\n  %1: "); add(&n, ints.TypeName(op))
+			if k == 0 { add(&n, " = convert.wrap") } else { add(&n, " = convert.trap") }
+			add(&n, " %0\n  ret %1\n}\n")
+		}
+		return n
+	}
+	second := ty
+	if op == 11 || op == 12 { second = "u8" }
+	res := ty
+	if op >= 13 { res = "bool" }
+	add(&n, "func @f(%0: "); add(&n, ty); add(&n, ", %1: "); add(&n, second); add(&n, ") -> "); add(&n, res)
+	add(&n, " {\n  %2: "); add(&n, res); add(&n, " = "); add(&n, ints.OpName(op, ints.Signed(gr))); add(&n, " %0, %1\n  ret %2\n}\n")
+	return n
+}
+
+// call adds main(): 1000 if f gives `want` for these arguments, else 1001.
+func call(f u32, a u64, b u64, want u64) {
+	none := [0]u32{}
+	main := m.AddFunc("main", none[:], ir.TyI64)
+	m.EntryFunc = i32(main)
+	blk := m.AddBlock(main, ir.HintNone)
+	vals := [2]u64{a, b}
+	var args [2]u32
+	n := g.Funcs[f].ParamCount
+	for k := u32(0); k < n; k++ { args[k] = m.EmitConstInt(blk, m.ValType[m.FuncParamVal(f, k)], i64(vals[k])) }
+	ty := m.Funcs[f].RetTypeID
+	r := m.EmitCall(blk, f, args[:n], ty)
+	bad := m.EmitCmp(blk, ir.CmpNe, r, m.EmitConstInt(blk, ty, i64(want)))
+	w := m.NewVal(ir.TyI64)
+	_ = m.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: bad})
+	m.EmitRet(blk, m.EmitBin(blk, ir.BinAdd, ir.TyI64, w, m.EmitConstInt(blk, ir.TyI64, 1000)))
+}
+
+var where_ [256]byte
+
+func wrong(t *testing.T, what string, gr u32, op u32, i usize, r const *tval.Report) {
+	n := usize(0)
+	ir.BufAppendStr(where_[:], &n, what)
+	v := [8]u64{u64(gr), u64(op), u64(i), u64(r.Block), u64(r.Inst), u64(r.Value), u64(r.Open), u64(xvm.Stop)}
+	for k := usize(0); k < 8; k++ { ir.BufAppendStr(where_[:], &n, " "); ir.BufAppendU64(where_[:], &n, v[k]) }
+	ir.BufAppendStr(where_[:], &n, " ")
+	ir.BufAppendStr(where_[:], &n, tval.BadName(r.Bad))
+	if r.Decided { ir.BufAppendStr(where_[:], &n, " decided") }
+	t.Error(string(where_[:n]))
+}
+
+func TestIntegersInBothFiles(t *testing.T) {
+	var runs u32 = 0
+	for gr := u32(0); gr < ints.Groups; gr++ {
+		var last u32 = 999
+		for i := usize(0); i < ints.Count(gr); i++ {
+			c := ints.Get(gr, i)
+			if c.Op != last && !highmir.Parse(text[:intFunc(gr, c.Op)], &g, &pa) { t.Error(string(pa.Message())); return }
+			for f := u32(0); f < g.FuncCount; f++ {
+				if !highmir.Lower(&g, &m, &lw, "ints") { t.Error(lw.Error); return }
+				call(f, c.A, c.B, c.Want)
+				var none tval.Report
+				if !riscv64.CompileModule(&m, &rv) || !riscv64.LinkELF64(&rv) || !x64.CompileModule(&m, &xs, &xl, false) || !x64.LinkELF64(&xs) { wrong(t, "compile", gr, c.Op, i, &none); return }
+				if c.Op != last {
+					r := tv.CheckRV64(&m, &rv)
+					if !r.OK || r.Open != 0 { wrong(t, "proof rv64", gr, c.Op, i, &r); return }
+					r = tv.CheckX64(&m, &xs, &xl)
+					if !r.OK || r.Open > 1 { wrong(t, "proof x64", gr, c.Op, i, &r); return }
+					if b := tval.CheckBytesRV64(&rv); !b.OK || b.Open != 0 { wrong(t, "bytes rv64", gr, c.Op, i, &r); return }
+					if b := tval.CheckBytesX64(&xs); !b.OK || b.Open != 0 { wrong(t, "bytes x64", gr, c.Op, i, &r); return }
+				}
+				var want i64 = 1000
+				if c.Trap && (gr < ints.Types || f == 1) { want = 134 }
+				a, done := rvm.ExecStart(&rv, 100000)
+				if !done || a != want { none.Value = u32(a); wrong(t, "run rv64", gr, c.Op, i, &none); return }
+				b, doneX := xvm.Run(&xs, 100000)
+				if doneX && xvm.Stop == x64.StopTrap { b = 134 }
+				if !doneX || b != want { none.Value = u32(b); wrong(t, "run x64", gr, c.Op, i, &none); return }
+				runs++
+			}
+			last = c.Op
+		}
+	}
+	if runs < ints.Total { t.Error("too few runs") }
+}
+
+var wider [32768]byte
+
+// The programs of A1 to A7 with 16, 32 and 64 bits through every line of the report.
+func TestEveryTransitionWithWideIntegers(t *testing.T) {
+	types := [5]u32{highmir.TU16, highmir.TU32, highmir.TI32, highmir.TU64, highmir.TI64}
+	var programs u32 = 0
+	for q := usize(0); q < 5; q++ {
+		ty := types[q]
+		for i := u32(0); i < samples.Count+tasks.Count; i++ {
+			code := ""
+			name := "main"
+			var stack u32 = 3904
+			if i < samples.Count { code = samples.Get(i).Text; name = samples.Get(i).Name } else { code = tasks.Text(i - samples.Count); if i == samples.Count { name = "echo" } }
+			n, ok := samples.Widen(const []byte(code), ty, wider[:])
+			if !ok { continue }
+			if !highmir.Parse(wider[:n], &g, &pa) { t.Error(string(pa.Message())); return }
+			f, _ := g.FindFunc(const []byte(name))
+			var in [4]chain.Input
+			for k := usize(0); k < 4; k++ {
+				v := [4]u64{0, 5, highmir.Greatest(ty), highmir.Extend(ty, highmir.Greatest(ty)-3)}
+				a := v[k]
+				b := v[(k+1)%4]
+				if g.Funcs[f].ParamCount > 0 && g.Erase(g.TypeOf(g.Param(f, 0))) == highmir.TBool { a = a & 1 }
+				if g.Funcs[f].ParamCount > 1 && g.Erase(g.TypeOf(g.Param(f, 1))) == highmir.TBool { b = b & 1 }
+				in[k] = chain.Input{A: a, B: b}
+			}
+			for target := chain.RV64; target <= chain.X64; target++ {
+				if !w.Run(&g, f, in[:], target, stack) && w.Rep.Lines[0].Why != chain.WhyResult { t.Error(said(name)); return }
+				if w.Rep.Lines[0].Why != chain.WhyResult { programs++ }
+			}
+		}
+	}
+	if programs < 80 { var none tval.Report; wrong(t, "programs", programs, 0, 0, &none) }
+}
