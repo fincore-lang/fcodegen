@@ -132,6 +132,8 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 		at += 4
 		if r.Op == 0x33 || (r.Op == 0x13 && r.Fix == 0) {
 			if !w.rvAlu(r) { w.bad(BadLimit, src, 0, false) }
+		} else if r.Op == riscv64.OpFP {
+			if !w.rvFloat(&r) { w.bad(BadLimit, src, 0, false) }
 		} else if r.Op == 0x13 {
 			// second half of an address: nothing to add to the symbol
 		} else if r.Op == 0x17 && r.Fix == riscv64.FixAddr { w.rvSet(r.Rd, w.X.Sym(SymFunc, i64(r.Target))) } else if r.Op == 0x37 { w.rvSet(r.Rd, w.X.Num(r.Imm)) } else if r.Op == 0x03 {
@@ -172,7 +174,7 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			for k := usize(0); k < 8; k++ { regs[k] = w.reg[usize(riscv64.RA0)+k] }
 			w.passed(m, src, r.Target, regs[:], w.reg[riscv64.RSP])
 			res, mem := w.unknown(src-1)
-			for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
+			for k := usize(0); k < 32; k++ { w.fpr[k] = w.X.Var(); w.boxed[k] = false; if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
 			w.reg[riscv64.RA0] = res
 			w.mem[1] = mem
 		} else if r.Op == 0x73 && src != 0 && m.Insts[src-1].Op == ir.OpSyscall {

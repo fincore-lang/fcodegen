@@ -83,14 +83,14 @@ const (
 	MOpStoreW     u8 = 34 // Aux=width(1/2/4/8), *[dstR+Disp] = src(reg)
 	MOpDiv        u8 = 35 // unsigned RDX:RAX / srcR -> RAX=quot, RDX=rem
 	MOpMovToXmm   u8 = 36 // movq xmm(DstR), r64(SrcR)
-	MOpMovFromXmm u8 = 37 // movq r64(DstR), xmm(SrcR)
+	MOpMovFromXmm u8 = 37 // movq r64(DstR), xmm(SrcR); Aux = 4: movd, which clears the upper half
 	MOpAddSD      u8 = 38 // addsd xmm(DstR), xmm(SrcR)
 	MOpSubSD      u8 = 39 // subsd xmm(DstR), xmm(SrcR)
 	MOpMulSD      u8 = 40 // mulsd xmm(DstR), xmm(SrcR)
 	MOpDivSD      u8 = 41 // divsd xmm(DstR), xmm(SrcR)
 	MOpUcomiSD    u8 = 42 // ucomisd xmm(DstR), xmm(SrcR)
 	MOpCvtSI2SD   u8 = 43 // cvtsi2sd xmm(DstR), r64(SrcR)
-	MOpCvtTSD2SI  u8 = 44 // cvttsd2si r64(DstR), xmm(SrcR)
+	MOpCvtTSD2SI  u8 = 44 // cvttsd2si r64(DstR), xmm(SrcR); Aux = 4: r32
 	MOpLoc        u8 = 45 // DWARF v4 debug source location: Disp=fileID, Imm=line
 	MOpCallLbl    u8 = 46 // call rel32 Lbl(Imm) (runtime helper call)
 	MOpMovFunc    u8 = 47 // movabs $func_vaddr(Imm), %dstR
@@ -102,7 +102,7 @@ const (
 	MOpDivSS      u8 = 53 // divss xmm(DstR), xmm(SrcR)
 	MOpUcomiSS    u8 = 54 // ucomiss xmm(DstR), xmm(SrcR)
 	MOpCvtSI2SS   u8 = 55 // cvtsi2ss xmm(DstR), r64(SrcR)
-	MOpCvtTSS2SI  u8 = 56 // cvttss2si r64(DstR), xmm(SrcR)
+	MOpCvtTSS2SI  u8 = 56 // cvttss2si r64(DstR), xmm(SrcR); Aux = 4: r32
 	MOpCvtSD2SS   u8 = 57 // cvtsd2ss xmm(DstR), xmm(SrcR)
 	MOpCvtSS2SD   u8 = 58 // cvtss2sd xmm(DstR), xmm(SrcR)
 	MOpJmpReg     u8 = 59 // jmp *%reg (longjmp / computed jump)
@@ -601,6 +601,12 @@ func rex(w bool, r u8, b u8) u8 {
 	return v
 }
 
+// IsSSE: the instruction works on binary32 or binary64.
+func IsSSE(op u8) bool { return (op >= MOpMovToXmm && op <= MOpCvtTSD2SI) || (op >= MOpAddSS && op <= MOpCvtSS2SD) }
+
+// emitRexFor writes the REX prefix when the instruction needs one.
+func (s *State) emitRexFor(wide bool, reg u8, rm u8) { if wide || reg >= 8 || rm >= 8 { s.emit1(rex(wide, reg, rm)) } }
+
 func (s *State) emitModRMReg(reg u8, rm u8) {
 	s.emit1(0xC0 | ((reg & 7) << 3) | (rm & 7))
 }
@@ -934,7 +940,7 @@ func (s *State) encodeMInstBody() {
 			s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpMovFromXmm {
 			s.emit1(0x66)
-			s.emit1(rex(true, in.SrcR, in.DstR))
+			s.emitRexFor(in.Aux != 4, in.SrcR, in.DstR)
 			s.emit1(0x0F); s.emit1(0x7E)
 			s.emitModRMReg(in.SrcR, in.DstR)
 		} else if op == MOpAddSD {
@@ -950,7 +956,7 @@ func (s *State) encodeMInstBody() {
 		} else if op == MOpCvtSI2SD {
 			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2A); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpCvtTSD2SI {
-			s.emit1(0xF2); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
+			s.emit1(0xF2); s.emitRexFor(in.Aux != 4, in.DstR, in.SrcR); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpAddSS {
 			s.emit1(0xF3); s.emit1(0x0F); s.emit1(0x58); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpSubSS {
@@ -964,7 +970,7 @@ func (s *State) encodeMInstBody() {
 		} else if op == MOpCvtSI2SS {
 			s.emit1(0xF3); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2A); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpCvtTSS2SI {
-			s.emit1(0xF3); s.emit1(rex(true, in.DstR, in.SrcR)); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
+			s.emit1(0xF3); s.emitRexFor(in.Aux != 4, in.DstR, in.SrcR); s.emit1(0x0F); s.emit1(0x2C); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpCvtSD2SS {
 			s.emit1(0xF2); s.emit1(0x0F); s.emit1(0x5A); s.emitModRMReg(in.DstR, in.SrcR)
 		} else if op == MOpCvtSS2SD {

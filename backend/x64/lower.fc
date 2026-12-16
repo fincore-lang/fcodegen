@@ -5,6 +5,7 @@ package x64 pure
 import (
 	"github.com/fincore-lang/fcodegen/backend/frame"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/softfloat"
 )
 
 type LowerCtx struct {
@@ -124,94 +125,9 @@ func isFloatBin(binOp u8) bool {
 	return binOp == ir.BinFAdd || binOp == ir.BinFSub || binOp == ir.BinFMul || binOp == ir.BinFDiv
 }
 
-// f64ToBits encodes an IEEE-754 binary64 float into its exact 64-bit representation
-// (100% pure, Layer-2 Total, zero unsafe).
-func f64ToBits(x f64) u64 {
-	if x == 0.0 {
-		return 0
-	}
-	if x != x {
-		return 0x7FF8000000000000
-	}
-	var sign u64 = 0
-	if x < 0.0 {
-		sign = u64(1) << 63
-		x = -x
-	}
-	var exp i64 = 1023
-	for s := u32(0); s < 1030; s++ {
-		if x >= 2.0 {
-			x = x * 0.5
-			exp++
-		} else {
-			break
-		}
-	}
-	for s := u32(0); s < 1080; s++ {
-		if x < 1.0 && exp > 0 {
-			x = x * 2.0
-			exp--
-		} else {
-			break
-		}
-	}
-	if exp >= 2047 {
-		return sign | (u64(0x7FF) << 52)
-	}
-	frac := x - 1.0
-	var mant u64 = 0
-	for b := u32(0); b < 52; b++ {
-		frac = frac * 2.0
-		mant = mant << 1
-		if frac >= 1.0 {
-			mant |= 1
-			frac = frac - 1.0
-		}
-	}
-	if frac > 0.5 || (frac == 0.5 && (mant & 1) != 0) {
-		mant++
-		if mant >= (u64(1) << 52) {
-			mant = 0
-			exp++
-		}
-	}
-	return sign | (u64(exp) << 52) | mant
-}
-
-func f32ToBits(x f64) u32 {
-	b64 := f64ToBits(x)
-	sign := u32((b64 >> 32) & 0x80000000)
-	exp64 := i32((b64 >> 52) & 0x7FF)
-	mant64 := b64 & ((u64(1) << 52) - 1)
-	if exp64 == 0 {
-		return sign
-	}
-	if exp64 == 0x7FF {
-		if mant64 != 0 { return sign | 0x7FC00000 }
-		return sign | 0x7F800000
-	}
-	exp32 := exp64 - 1023 + 127
-	if exp32 <= 0 {
-		return sign
-	}
-	if exp32 >= 255 {
-		return sign | 0x7F800000
-	}
-	rem := mant64 & ((u64(1) << 29) - 1)
-	half := u64(1) << 28
-	mant32 := u32(mant64 >> 29)
-	if rem > half || (rem == half && (mant32&1) != 0) {
-		mant32++
-		if mant32 >= (u32(1) << 23) {
-			mant32 = 0
-			exp32++
-			if exp32 >= 255 {
-				return sign | 0x7F800000
-			}
-		}
-	}
-	return sign | (u32(exp32) << 23) | mant32
-}
+// f64ToBits and f32ToBits give the pattern of a constant.
+func f64ToBits(x f64) u64 { return softfloat.Pattern(x) }
+func f32ToBits(x f64) u32 { return u32(softfloat.Resize(softfloat.RuleX64, true, false, softfloat.Pattern(x))) }
 
 func valByteSize(m const *ir.Module, v u32) i32 {
 	if usize(v) >= ir.MaxVals {
@@ -404,6 +320,13 @@ func emitExternCCall(m const *ir.Module, s *State, lc *LowerCtx, ins ir.Inst, wi
 			}
 		}
 	}
+}
+
+// emitFromXmm moves a result to rax. The upper half of a binary32 result is not its own.
+func (s *State) emitFromXmm(single bool) {
+	var width u8 = 8
+	if single { width = 4 }
+	s.EmitM(MInst{Op: MOpMovFromXmm, Aux: width, DstR: RAX, SrcR: 0})
 }
 
 func emitNarrow(s *State, m const *ir.Module, ty u32) {
@@ -1442,28 +1365,24 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 						}
 						emitNarrow(s, m, ins.TypeID)
 					} else if ins.Aux == ir.CastSIToFP || ins.Aux == ir.CastUIToFP {
-						if dstF32 {
-							s.EmitM(MInst{Op: MOpCvtSI2SS, DstR: 0, SrcR: RAX})
-						} else {
-							s.EmitM(MInst{Op: MOpCvtSI2SD, DstR: 0, SrcR: RAX})
-						}
-						s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
+						how := MOpCvtSI2SD
+						if dstF32 { how = MOpCvtSI2SS }
+						s.EmitM(MInst{Op: how, DstR: 0, SrcR: RAX})
+						s.emitFromXmm(dstF32)
 					} else if ins.Aux == ir.CastFPToSI || ins.Aux == ir.CastFPToUI {
+						how := MOpCvtTSD2SI
+						if srcF32 { how = MOpCvtTSS2SI }
+						var width u8 = 8
+						if ins.TypeID == ir.TyI32 { width = 4 } // another answer outside the range
 						s.EmitM(MInst{Op: MOpMovToXmm, DstR: 0, SrcR: RAX})
-						if srcF32 {
-							s.EmitM(MInst{Op: MOpCvtTSS2SI, DstR: RAX, SrcR: 0})
-						} else {
-							s.EmitM(MInst{Op: MOpCvtTSD2SI, DstR: RAX, SrcR: 0})
-						}
+						s.EmitM(MInst{Op: how, Aux: width, DstR: RAX, SrcR: 0})
 						emitNarrow(s, m, ins.TypeID)
-					} else if ins.Aux == ir.CastFPTrunc {
+					} else if ins.Aux == ir.CastFPTrunc || ins.Aux == ir.CastFPExt {
+						how := MOpCvtSD2SS
+						if ins.Aux == ir.CastFPExt { how = MOpCvtSS2SD }
 						s.EmitM(MInst{Op: MOpMovToXmm, DstR: 0, SrcR: RAX})
-						s.EmitM(MInst{Op: MOpCvtSD2SS, DstR: 0, SrcR: 0})
-						s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
-					} else if ins.Aux == ir.CastFPExt {
-						s.EmitM(MInst{Op: MOpMovToXmm, DstR: 0, SrcR: RAX})
-						s.EmitM(MInst{Op: MOpCvtSS2SD, DstR: 0, SrcR: 0})
-						s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
+						s.EmitM(MInst{Op: how, DstR: 0, SrcR: 0})
+						s.emitFromXmm(dstF32)
 					}
 					lc.emitStoreVal(s, RAX, ins.Dst)
 				} else if op == ir.OpSyscall {
@@ -1609,7 +1528,7 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 							if ins.Aux == ir.BinFMul { s.EmitM(MInst{Op: MOpMulSD, DstR: 0, SrcR: 1}) }
 							if ins.Aux == ir.BinFDiv { s.EmitM(MInst{Op: MOpDivSD, DstR: 0, SrcR: 1}) }
 						}
-						s.EmitM(MInst{Op: MOpMovFromXmm, DstR: RAX, SrcR: 0})
+						s.emitFromXmm(ins.TypeID == ir.TyF32)
 					} else {
 						useImm := false
 						var immV i64 = 0

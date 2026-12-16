@@ -1,0 +1,171 @@
+// binary32 and binary64 for RV64 (`backend/riscv64/float.fc`): the extensions F and D.
+//
+// A value lives in its slot as its pattern. An operation moves its operands to ft0 and ft1 and
+// the result back, so no value is in a floating-point register between two instructions. A
+// binary32 pattern in a register has ones above it (NaN boxing); FMV.W.X writes them.
+package riscv64 pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/softfloat"
+)
+
+const (
+	OpFP u8 = 0x53
+
+	// Rounding modes. The code names them, so the mode register does not matter.
+	rne u32 = 0
+	rtz u32 = 1
+
+	FAdd u32 = 0x00 // the last bit of funct7 is 1 for binary64
+	FSub u32 = 0x04
+	FMul u32 = 0x08
+	FDiv u32 = 0x0C
+	FCvtF u32 = 0x20 // from the other format, rs2 = its number
+	FCmp  u32 = 0x50 // rm 0 = le, 1 = lt, 2 = eq
+	FToI  u32 = 0x60 // rs2: 0 = i32, 2 = i64
+	FOfI  u32 = 0x68
+	FMvX  u32 = 0x70 // pattern to an integer register
+	FMvF  u32 = 0x78
+)
+
+func (s *State) fp(f7 u32, double bool, rs2 u8, rs1 u8, rm u32, rd u8) {
+	if double { f7 = f7 | 1 }
+	s.eR(f7, rs2, rs1, rm, rd, u32(OpFP))
+}
+
+func isDouble(m const *ir.Module, v u32) bool { return m.ValType[v] != ir.TyF32 }
+
+// toFloat moves the slot of `v` to floating-point register `f`.
+func (s *State) toFloat(m const *ir.Module, f u8, v u32) {
+	s.word(RT0, v, 0, 0)
+	s.fp(FMvF, isDouble(m, v), 0, RT0, 0, f)
+}
+
+// fromFloat moves ft0 to the slot of `v`. FMV.X.W extends the sign, and a pattern has none.
+func (s *State) fromFloat(m const *ir.Module, v u32) {
+	s.fp(FMvX, isDouble(m, v), 0, 0, 0, RT0)
+	s.normalize(m, RT0, m.ValType[v])
+	s.sd(RT0, RSP, s.offOf(v))
+}
+
+func isFloatOp(m const *ir.Module, ins const *ir.Inst) bool {
+	if ins.Op == ir.OpConstFloat { return true }
+	if ins.Op == ir.OpUnary { return ins.Aux == ir.UnFNeg }
+	if ins.Op == ir.OpCmp { return ins.Aux >= ir.CmpFEq }
+	if ins.Op == ir.OpBinary { return m.Types.IsFloat(ins.TypeID) }
+	return ins.Op == ir.OpCast && ins.Aux >= ir.CastFPTrunc && ins.Aux <= ir.CastFPToUI
+}
+
+func (s *State) floatOp(m const *ir.Module, ins const *ir.Inst) bool {
+	if ins.Op == ir.OpConstFloat { s.floatConst(m, ins); return true }
+	if ins.Op == ir.OpUnary { s.floatNegate(m, ins); return true }
+	if ins.Op == ir.OpCmp { return s.floatCompare(m, ins) }
+	if ins.Op == ir.OpBinary { return s.floatBinary(m, ins) }
+	return s.floatCast(m, ins)
+}
+
+func (s *State) floatBinary(m const *ir.Module, ins const *ir.Inst) bool {
+	var f u32 = FAdd
+	if ins.Aux == ir.BinFSub { f = FSub } else if ins.Aux == ir.BinFMul { f = FMul } else if ins.Aux == ir.BinFDiv { f = FDiv } else if ins.Aux != ir.BinFAdd { return false }
+	s.toFloat(m, 0, ins.A)
+	s.toFloat(m, 1, ins.B)
+	s.fp(f, isDouble(m, ins.Dst), 1, 0, rne, 0)
+	s.fromFloat(m, ins.Dst)
+	return true
+}
+
+func (s *State) floatCompare(m const *ir.Module, ins const *ir.Inst) bool {
+	s.toFloat(m, 0, ins.A)
+	s.toFloat(m, 1, ins.B)
+	double := isDouble(m, ins.A)
+	if ins.Aux == ir.CmpFEq || ins.Aux == ir.CmpFNe { s.fp(FCmp, double, 1, 0, 2, RT0) } else if ins.Aux == ir.CmpFLt { s.fp(FCmp, double, 1, 0, 1, RT0) } else if ins.Aux == ir.CmpFLe { s.fp(FCmp, double, 1, 0, 0, RT0) } else if ins.Aux == ir.CmpFGt { s.fp(FCmp, double, 0, 1, 1, RT0) } else if ins.Aux == ir.CmpFGe { s.fp(FCmp, double, 0, 1, 0, RT0) } else { return false }
+	if ins.Aux == ir.CmpFNe { s.xori(RT0, RT0, 1) }
+	s.sd(RT0, RSP, s.offOf(ins.Dst))
+	return true
+}
+
+func (s *State) floatCast(m const *ir.Module, ins const *ir.Inst) bool {
+	if ins.Aux == ir.CastSIToFP {
+		s.word(RT0, ins.A, 0, 0)
+		s.fp(FOfI, isDouble(m, ins.Dst), 2, RT0, rne, 0)
+		s.fromFloat(m, ins.Dst)
+		return true
+	}
+	if ins.Aux == ir.CastFPToSI {
+		s.toFloat(m, 0, ins.A)
+		var width u8 = 2
+		if ins.TypeID == ir.TyI32 { width = 0 }
+		s.fp(FToI, isDouble(m, ins.A), width, 0, rtz, RT0)
+		if width == 2 { s.normalize(m, RT0, ins.TypeID) }
+		s.sd(RT0, RSP, s.offOf(ins.Dst))
+		return true
+	}
+	if ins.Aux != ir.CastFPTrunc && ins.Aux != ir.CastFPExt { return false }
+	s.toFloat(m, 0, ins.A)
+	var other u8 = 0
+	if isDouble(m, ins.A) { other = 1 }
+	s.fp(FCvtF, isDouble(m, ins.Dst), other, 0, rne, 0)
+	s.fromFloat(m, ins.Dst)
+	return true
+}
+
+func (s *State) floatConst(m const *ir.Module, ins const *ir.Inst) {
+	s.loadImm(RT0, i64(softfloat.Resize(softfloat.RuleRV64, true, isDouble(m, ins.Dst), softfloat.Pattern(m.FloatConsts[ins.A]))))
+	s.sd(RT0, RSP, s.offOf(ins.Dst))
+}
+
+func (s *State) floatNegate(m const *ir.Module, ins const *ir.Inst) {
+	var sign i64 = 2147483648
+	if isDouble(m, ins.Dst) { sign = -9223372036854775808 }
+	s.word(RT0, ins.A, 0, 0)
+	s.loadImm(RT1, sign)
+	s.xor(RT0, RT0, RT1)
+	s.sd(RT0, RSP, s.offOf(ins.Dst))
+}
+
+// unbox reads an operand: a binary32 pattern without ones above it counts as a NaN.
+func (vm const *RV64VM) unbox(double bool, f u32) u64 {
+	v := vm.F[f&31]
+	if double { return v }
+	if (v >> 32) != 0xFFFFFFFF { return softfloat.Inf(false) | softfloat.Quiet(false) }
+	return v & 0xFFFFFFFF
+}
+
+func (vm *RV64VM) box(double bool, f u32, v u64) { if double { vm.F[f&31] = v } else { vm.F[f&31] = v | 0xFFFFFFFF00000000 } }
+
+// float runs one instruction of the extensions F and D. It is false for another pattern.
+func (vm *RV64VM) float(w u32) bool {
+	rd := (w >> 7) & 31
+	rm := (w >> 12) & 7
+	rs1 := (w >> 15) & 31
+	rs2 := (w >> 20) & 31
+	double := ((w >> 25) & 1) != 0
+	f := (w >> 25) & 0x7E
+	rule := softfloat.RuleRV64
+	a := vm.unbox(double, rs1)
+	b := vm.unbox(double, rs2)
+	if f <= FDiv && rm != rne { return false }
+	if f == FAdd { vm.box(double, rd, softfloat.Add(rule, double, a, b)); return true }
+	if f == FSub { vm.box(double, rd, softfloat.Sub(rule, double, a, b)); return true }
+	if f == FMul { vm.box(double, rd, softfloat.Mul(rule, double, a, b)); return true }
+	if f == FDiv { vm.box(double, rd, softfloat.Div(rule, double, a, b)); return true }
+	if f == FCvtF && rm == rne && (rs2 == 1) != double && rs2 < 2 { vm.box(double, rd, softfloat.Resize(rule, !double, double, vm.unbox(!double, rs1))); return true }
+	if f == FCmp {
+		r := false
+		if rm == 0 { r = softfloat.Le(double, a, b) } else if rm == 1 { r = softfloat.Lt(double, a, b) } else if rm == 2 { r = softfloat.Eq(double, a, b) } else { return false }
+		vm.X[rd] = 0
+		if r { vm.X[rd] = 1 }
+		return true
+	}
+	if f == FToI && rm == rtz && rs2 == 0 { vm.X[rd] = softfloat.ToInt(rule, double, a, 32); return true }
+	if f == FToI && rm == rtz && rs2 == 2 { vm.X[rd] = softfloat.ToInt(rule, double, a, 64); return true }
+	if f == FOfI && rm == rne && rs2 == 2 { vm.box(double, rd, softfloat.FromInt(double, vm.X[rs1])); return true }
+	if f == FMvX && rm == 0 && rs2 == 0 {
+		vm.X[rd] = vm.F[rs1]
+		if !double { vm.X[rd] = u64(signExt(u32(vm.F[rs1]), 32)) }
+		return true
+	}
+	if f == FMvF && rm == 0 && rs2 == 0 { if double { vm.F[rd] = vm.X[rs1] } else { vm.box(false, rd, vm.X[rs1]&0xFFFFFFFF) }; return true }
+	return false
+}

@@ -49,6 +49,8 @@ const (
 
 	TmFill  u8 = 24 // memory A with C zero bytes from B on
 
+	TmFloat u8 = 25 // operation K on patterns, see float.fc
+
 	SymBss  u32 = 1
 	SymRo   u32 = 2
 	SymFunc u32 = 3
@@ -367,7 +369,7 @@ func (x *Terms) sum(a const *[64]u32, b const *[64]u32, flip bool, r *[64]u32) u
 }
 
 func opaque(x const *Terms, t const *Term) bool {
-	if t.Op == TmVar || t.Op == TmSym || t.Op == TmMul || (t.Op >= TmDivU && t.Op <= TmRemS) || t.Op == TmLoad || t.Op == TmStore || t.Op == TmFill { return true }
+	if t.Op == TmVar || t.Op == TmSym || t.Op == TmMul || (t.Op >= TmDivU && t.Op <= TmRemS) || t.Op == TmLoad || t.Op == TmStore || t.Op == TmFill || t.Op == TmFloat { return true }
 	return (t.Op == TmShl || t.Op == TmShr || t.Op == TmSar) && !x.isNum(t.B)
 }
 
@@ -387,7 +389,7 @@ func (x *Terms) congruence(i usize) {
 	if !isFunction(x, &q) { return }
 	for j := usize(0); j < i; j++ {
 		p := x.T[x.list[j]]
-		if p.Op != q.Op { continue }
+		if p.Op != q.Op || p.K != q.K { continue }
 		ea := x.sameBits(&x.bits[x.at[p.A]-1], &x.bits[x.at[q.A]-1])
 		if ea == x.zero() { continue }
 		eb := x.sameBits(&x.bits[x.at[p.B]-1], &x.bits[x.at[q.B]-1])

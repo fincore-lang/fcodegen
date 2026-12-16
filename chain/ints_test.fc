@@ -8,6 +8,7 @@ import (
 	"github.com/fincore-lang/fcodegen/chain"
 	"github.com/fincore-lang/fcodegen/tval"
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/floats"
 	"github.com/fincore-lang/fmir/highmir/ints"
 	"github.com/fincore-lang/fmir/highmir/samples"
 	"github.com/fincore-lang/fmir/highmir/tasks"
@@ -163,4 +164,96 @@ func TestEveryTransitionWithParts(t *testing.T) {
 			if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said(p.Name)); return }
 		}
 	}
+}
+
+// binary32 and binary64: every line passes and no instruction is open.
+func TestEveryTransitionWithFloats(t *testing.T) {
+	for i := u32(0); i < floats.Count; i++ {
+		p := floats.Get(i)
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		var in [4]chain.Input
+		for k := usize(0); k < 4; k++ { in[k] = chain.Input{A: p.Cases[k][0], B: p.Cases[k][1]} }
+		for target := chain.RV64; target <= chain.X64; target++ {
+			if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said(p.Name)); return }
+		}
+	}
+}
+
+// Each damage of a selected instruction for binary32 or binary64 is a difference for tval, and
+// each damage of its bytes is one for the decoder.
+func TestEveryFloatInstructionIsChecked(t *testing.T) {
+	names := [4]u32{1, 2, 3, 4} // in these programs no operation has one value twice
+	var tried u32 = 0
+	var none tval.Report
+	for i := usize(0); i < 4; i++ {
+		p := floats.Get(names[i])
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		if !highmir.Lower(&g, word, &m, &lw, "floats") { t.Error(lw.Error); return }
+		call(f, 1, 2, 3)
+		if !riscv64.CompileModule(&m, &rv) || !x64.CompileModule(&m, &xs, &xl, false) { t.Error("compile"); return }
+		for k := u32(0); k < rv.CodeLen/4; k++ {
+			old := rv.Sel[k]
+			if old.Op != riscv64.OpFP || old.Src == 0 { continue }
+			for how := u32(0); how < 6; how++ {
+				r := old
+				// The register often has this value already, so a lost move is no damage.
+				if how == 5 && u32(old.F7)&0x7E == riscv64.FMvF { continue }
+				if how == 0 { r.F7 ^= 1 } else if how == 1 { r.F3 ^= 1 } else if how == 2 { r.F7 ^= 4 } else if how == 3 { r.Rs1 ^= 1 } else if how == 4 { r.Rs2 ^= 1 } else { r.Rd ^= 1 }
+				rv.Sel[k] = r
+				tried++
+				if q := tv.CheckRV64(&m, &rv); q.OK { wrong(t, "a wrong instruction of rv64 passes", u32(i), k, usize(how), &none); return }
+			}
+			rv.Sel[k] = old
+		}
+		for k := u32(0); k < xs.MInstCount; k++ {
+			old := xs.MInsts[k]
+			if !x64.IsSSE(old.Op) || xs.MSrc[k] == 0 { continue }
+			for how := u32(0); how < 4; how++ {
+				r := old
+				if how == 0 && old.Op == x64.MOpMovToXmm { continue }
+				// Arithmetic keeps the zeros above a pattern, a conversion leaves what was there.
+				// In `nan` the next operation reads only the lower half.
+				if how == 2 && old.Op == x64.MOpMovFromXmm && old.Aux == 4 && names[i] == 3 { continue }
+				if how == 2 && old.Op == x64.MOpMovFromXmm && old.Aux == 4 && xs.MInsts[k-1].Op != x64.MOpCvtSD2SS && xs.MInsts[k-1].Op != x64.MOpCvtSI2SS { continue }
+				if how == 0 { r.DstR ^= 1 } else if how == 1 { r.SrcR ^= 1 } else if how == 2 { r.Aux = 12 - r.Aux; if old.Aux != 4 && old.Aux != 8 { continue } } else {
+					if old.Op >= x64.MOpAddSD && old.Op <= x64.MOpDivSD { r.Op = old.Op + 12 } else if old.Op >= x64.MOpAddSS && old.Op <= x64.MOpMulSS { r.Op = old.Op + 1 } else if old.Op == x64.MOpUcomiSD { r.Op = x64.MOpUcomiSS } else if old.Op == x64.MOpCvtSI2SD { r.Op = x64.MOpCvtSI2SS } else if old.Op == x64.MOpCvtTSD2SI { r.Op = x64.MOpCvtTSS2SI } else { continue }
+				}
+				xs.MInsts[k] = r
+				tried++
+				if q := tv.CheckX64(&m, &xs, &xl); q.OK { wrong(t, "a wrong instruction of x64 passes", u32(i), k, usize(how), &none); return }
+			}
+			xs.MInsts[k] = old
+		}
+		// The bytes of another instruction.
+		xs.Reencode()
+		if !rv.Reencode() || !riscv64.LinkELF64(&rv) || !x64.LinkELF64(&xs) { t.Error("link"); return }
+		if b := tval.CheckBytesRV64(&rv); !b.OK { t.Error("bytes rv64"); return }
+		if b := tval.CheckBytesX64(&xs); !b.OK { t.Error("bytes x64"); return }
+		for k := u32(0); k < rv.CodeLen/4; k++ {
+			if rv.Sel[k].Op != riscv64.OpFP { continue }
+			at := usize(riscv64.ELFCodeOff) + usize(k)*4
+			for bit := u32(7); bit < 32; bit++ {
+				rv.OutBuf[at+usize(bit/8)] ^= u8(1) << (bit % 8)
+				tried++
+				if b := tval.CheckBytesRV64(&rv); b.OK { wrong(t, "wrong bytes of rv64 pass", u32(i), k, usize(bit), &none); return }
+				rv.OutBuf[at+usize(bit/8)] ^= u8(1) << (bit % 8)
+			}
+		}
+		text0 := usize(xs.LastTextVaddr - x64.ELFBaseVaddr)
+		for k := u32(0); k < xs.MInstCount; k++ {
+			if !x64.IsSSE(xs.MInsts[k].Op) { continue }
+			for at := xs.MOff[k]; at < xs.MOff[k+1]; at++ {
+				for bit := u32(0); bit < 8; bit++ {
+					if bit == 1 && (xs.OutBuf[text0+usize(at)]&0xF0) == 0x40 && at < xs.MOff[k]+2 { continue } // REX.X has no meaning here
+					xs.OutBuf[text0+usize(at)] ^= u8(1) << bit
+					tried++
+					if b := tval.CheckBytesX64(&xs); b.OK { wrong(t, "wrong bytes of x64 pass", u32(i), k, usize(at-xs.MOff[k])*8+usize(bit), &none); return }
+					xs.OutBuf[text0+usize(at)] ^= u8(1) << bit
+				}
+			}
+		}
+	}
+	if tried < 2000 { wrong(t, "tried", tried, 0, 0, &none) }
 }

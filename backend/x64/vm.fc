@@ -2,8 +2,10 @@
 //
 // X64VM loads an ELF file that LinkELF64 wrote and runs its bytes until exit. It reads the
 // program from the file, so it also sees the relocations and the segment sizes. It knows the
-// integer instructions that this backend emits; anything else stops it with Unknown.
+// instructions that this backend emits for integers, binary32 and binary64; anything else stops it with Unknown.
 package x64 pure
+
+import "github.com/fincore-lang/fmir/softfloat"
 
 const (
 	VMBssMax   usize = 1048576
@@ -40,6 +42,8 @@ type X64VM struct {
 	sf bool
 	cf bool
 	of bool
+	pf bool
+	X     [16]u64 // the lower half of each xmm register
 }
 
 func (vm const *X64VM) fetch(s const *State, a u64) (byte, bool) {
@@ -73,6 +77,8 @@ func (vm *X64VM) flagsOf(r u64, w u32) {
 	m := u64(0xFFFFFFFFFFFFFFFF) >> u64(64-w)
 	vm.zf = (r & m) == 0
 	vm.sf = ((r >> u64(w-1)) & 1) != 0
+	low := (r ^ (r >> 4)) & 15
+	vm.pf = ((u64(0x6996) >> low) & 1) == 0 // an even number of bits in the low byte
 }
 
 func (vm *X64VM) subFlags(a u64, b u64, w u32) {
@@ -86,7 +92,7 @@ func (vm *X64VM) subFlags(a u64, b u64, w u32) {
 func (vm const *X64VM) cond(cc u8) bool {
 	k := cc & 14
 	r := false
-	if k == 0 { r = vm.of } else if k == 2 { r = vm.cf } else if k == 4 { r = vm.zf } else if k == 6 { r = vm.cf || vm.zf } else if k == 8 { r = vm.sf } else if k == 12 { r = vm.sf != vm.of } else if k == 14 { r = vm.zf || vm.sf != vm.of }
+	if k == 0 { r = vm.of } else if k == 2 { r = vm.cf } else if k == 4 { r = vm.zf } else if k == 6 { r = vm.cf || vm.zf } else if k == 8 { r = vm.sf } else if k == 10 { r = vm.pf } else if k == 12 { r = vm.sf != vm.of } else if k == 14 { r = vm.zf || vm.sf != vm.of }
 	return r != ((cc & 1) != 0)
 }
 
@@ -104,7 +110,7 @@ func (vm *X64VM) alu(kind u8, a u64, b u64, w u32) (u64, bool) {
 
 // LoadFile prepares a run of the file in s.OutBuf.
 func (vm *X64VM) LoadFile(s const *State) bool {
-	for i := usize(0); i < 16; i++ { vm.R[i] = 0 }
+	for i := usize(0); i < 16; i++ { vm.R[i] = 0; vm.X[i] = 0xA5A5A5A5A5A5A5A5 }
 	for i := usize(0); i < VMStackMax; i++ { vm.Stack[i] = 0 }
 	vm.textN = 0
 	vm.bssN = 0
@@ -153,6 +159,53 @@ func (vm *X64VM) put(r u8, v u64, w u32) {
 	}
 }
 
+// sse runs an instruction on binary32 or binary64 between registers. The upper half of an xmm
+// register has no model, because this backend never reads it.
+func (vm *X64VM) sse(d const *DecodedX64) bool {
+	wide64 := (d.Rex & 8) != 0
+	dst := d.Reg & 15
+	src := d.RM & 15
+	if d.Prefix == 0x66 && d.Op == 0x6E { vm.X[dst] = vm.R[src]; if !wide64 { vm.X[dst] = vm.X[dst] & 0xFFFFFFFF }; return true }
+	if d.Prefix == 0x66 && d.Op == 0x7E { vm.R[src] = vm.X[dst]; if !wide64 { vm.R[src] = vm.R[src] & 0xFFFFFFFF }; return true }
+	if d.Op == 0x2E && (d.Prefix == 0x66 || d.Prefix == 0) {
+		double := d.Prefix == 0x66
+		a := pattern(double, vm.X[dst])
+		b := pattern(double, vm.X[src])
+		un := softfloat.IsNaN(double, a) || softfloat.IsNaN(double, b)
+		vm.zf = un || softfloat.Eq(double, a, b)
+		vm.cf = un || softfloat.Lt(double, a, b)
+		vm.pf = un
+		vm.of = false
+		vm.sf = false
+		return true
+	}
+	if d.Prefix != 0xF2 && d.Prefix != 0xF3 { return false }
+	double := d.Prefix == 0xF2
+	a := pattern(double, vm.X[dst])
+	b := pattern(double, vm.X[src])
+	if d.Op == 0x2A {
+		v := vm.R[src]
+		if !wide64 { v = u64(i64(v<<32) >> 32) }
+		vm.low(double, dst, softfloat.FromInt(double, v))
+		return true
+	}
+	if d.Op == 0x2C {
+		if wide64 { vm.R[dst] = softfloat.ToInt(softfloat.RuleX64, double, b, 64) } else { vm.R[dst] = softfloat.ToInt(softfloat.RuleX64, double, b, 32) & 0xFFFFFFFF }
+		return true
+	}
+	if d.Op == 0x58 { vm.low(double, dst, softfloat.Add(softfloat.RuleX64, double, a, b)); return true }
+	if d.Op == 0x59 { vm.low(double, dst, softfloat.Mul(softfloat.RuleX64, double, a, b)); return true }
+	if d.Op == 0x5C { vm.low(double, dst, softfloat.Sub(softfloat.RuleX64, double, a, b)); return true }
+	if d.Op == 0x5E { vm.low(double, dst, softfloat.Div(softfloat.RuleX64, double, a, b)); return true }
+	if d.Op == 0x5A { vm.low(!double, dst, softfloat.Resize(softfloat.RuleX64, double, !double, b)); return true }
+	return false
+}
+
+func pattern(double bool, v u64) u64 { if double { return v }; return v & 0xFFFFFFFF }
+
+// low writes a result: binary32 keeps the 32 bits above it.
+func (vm *X64VM) low(double bool, r u8, v u64) { if double { vm.X[r&15] = v } else { vm.X[r&15] = (vm.X[r&15] & 0xFFFFFFFF00000000) | v } }
+
 func (vm *X64VM) step(s const *State) {
 	// The decoder needs the bytes in one piece.
 	if vm.PC < vm.textV || vm.PC-vm.textV >= vm.textN { vm.Stop = StopUnknown; return }
@@ -198,6 +251,7 @@ func (vm *X64VM) step(s const *State) {
 			vm.put(d.Reg, v, w)
 			return
 		}
+		if !mem && vm.sse(&d) { return }
 		vm.Stop = StopUnknown
 		return
 	}

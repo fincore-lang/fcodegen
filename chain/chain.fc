@@ -24,6 +24,7 @@ import (
 	"github.com/fincore-lang/fmir/eval"
 	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/softfloat"
 )
 
 const (
@@ -70,6 +71,7 @@ func TargetName(t u8) string {
 func LayoutOf(t u8) highmir.Layout {
 	if t == RP2040 { return highmir.Words(32) }
 	if t == AVR { return highmir.Layout{Word: 16, Align: 1} }
+	if t == RV64 { return highmir.Layout{Word: 64, Align: 8, Float: softfloat.RuleRV64} }
 	return highmir.Words(64)
 }
 
@@ -270,6 +272,7 @@ func (w *Work) start(target u8) {
 	r := &w.Rep
 	r.Target = target
 	w.lay = LayoutOf(target)
+	w.Vm.Float = w.lay.Float
 	w.Opt.Plain = true
 	r.Passes = 0
 	r.Stack = 0

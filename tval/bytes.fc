@@ -51,7 +51,7 @@ func word(b const []byte, p usize) u32 {
 
 func sign(v u32, bits u32) i64 { return i64(u64(v)<<u64(64-bits)) >> u64(64-bits) }
 
-// DecodeRV reads one RV64IMA instruction.
+// DecodeRV reads one RV64IMAFD instruction.
 func DecodeRV(w u32) (riscv64.RInst, bool) {
 	var r riscv64.RInst
 	r.Op = u8(w & 127)
@@ -64,6 +64,7 @@ func DecodeRV(w u32) (riscv64.RInst, bool) {
 		if r.Op == 0x33 { return r, r.F7 == 0 || r.F7 == 1 || (r.F7 == 0x20 && (f3 == 0 || f3 == 5)) }
 		return r, f3 == 2 || f3 == 3
 	}
+	if r.Op == 0x53 { r.Rd = rd; r.F3 = f3; r.Rs1 = a; r.Rs2 = b; r.F7 = u8(w >> 25); return r, (r.F7 & 2) == 0 }
 	if r.Op == 0x13 || r.Op == 0x03 || r.Op == 0x67 {
 		r.Rd = rd; r.F3 = f3; r.Rs1 = a; r.Imm = sign(w>>20, 12)
 		if r.Op == 0x13 && f3 == 1 { return r, (w >> 26) == 0 }
@@ -158,6 +159,7 @@ func matchX(s const *x64.State, in const *x64.MInst, d const *x64.DecodedX64, of
 	one := !d.TwoByte
 	w := (d.Rex & 8) != 0
 	end := off + d.Length
+	if x64.IsSSE(op) { return matchSSE(in, d) }
 	if op != x64.MOpLoadW && op != x64.MOpStoreW && d.Prefix != 0 { return ByteOp }
 	if op == x64.MOpMov {
 		if in.SrcK == x64.MKImm && in.DstK == x64.MKReg {
@@ -278,6 +280,25 @@ func matchX(s const *x64.State, in const *x64.MInst, d const *x64.DecodedX64, of
 		return memIs(d, in.DstR, in.Disp)
 	}
 	return noRule
+}
+
+// matchSSE: the prefix, the opcode, the width of the integer register and both registers.
+func matchSSE(in const *x64.MInst, d const *x64.DecodedX64) u8 {
+	op := in.Op
+	if !d.TwoByte { return ByteOp }
+	w := (d.Rex & 8) != 0
+	var prefix u8 = 0xF2
+	var code u8 = 0
+	wide := false
+	swap := false
+	if op == x64.MOpMovToXmm { prefix = 0x66; code = 0x6E; wide = true } else if op == x64.MOpMovFromXmm { prefix = 0x66; code = 0x7E; wide = in.Aux != 4; swap = true } else if op == x64.MOpUcomiSD { prefix = 0x66; code = 0x2E } else if op == x64.MOpUcomiSS { prefix = 0; code = 0x2E } else {
+		single := op == x64.MOpAddSS || op == x64.MOpSubSS || op == x64.MOpMulSS || op == x64.MOpDivSS || op == x64.MOpCvtSI2SS || op == x64.MOpCvtTSS2SI || op == x64.MOpCvtSS2SD
+		if single { prefix = 0xF3 }
+		if op == x64.MOpAddSD || op == x64.MOpAddSS { code = 0x58 } else if op == x64.MOpMulSD || op == x64.MOpMulSS { code = 0x59 } else if op == x64.MOpSubSD || op == x64.MOpSubSS { code = 0x5C } else if op == x64.MOpDivSD || op == x64.MOpDivSS { code = 0x5E } else if op == x64.MOpCvtSD2SS || op == x64.MOpCvtSS2SD { code = 0x5A } else if op == x64.MOpCvtSI2SD || op == x64.MOpCvtSI2SS { code = 0x2A; wide = true } else { code = 0x2C; wide = in.Aux != 4 }
+	}
+	if d.Prefix != prefix || d.Op != code || w != wide { return ByteOp }
+	if swap { return regs(d, in.SrcR, in.DstR) }
+	return regs(d, in.DstR, in.SrcR)
 }
 
 // atomicBytes compares the two atomic operations that the runtime uses: compare and exchange,
