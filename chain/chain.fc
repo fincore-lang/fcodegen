@@ -66,6 +66,13 @@ func TargetName(t u8) string {
 	return "avr"
 }
 
+// LayoutOf describes a target for the graph, the interpreter and the lowering.
+func LayoutOf(t u8) highmir.Layout {
+	if t == RP2040 { return highmir.Words(32) }
+	if t == AVR { return highmir.Layout{Word: 16, Align: 1} }
+	return highmir.Words(64)
+}
+
 func LineName(l usize) string {
 	if l == Lowering { return "High-MIR to Low-MIR" }
 	if l == Optimizer { return "each optimizer pass" }
@@ -167,6 +174,7 @@ func (r const *Report) Whole() bool {
 }
 
 type Work struct {
+	lay    highmir.Layout
 	It     highmir.Interp
 	Mc     highmir.Machine
 	Lw     highmir.Lowering
@@ -199,8 +207,8 @@ const (
 )
 
 // build lowers the graph and adds main() { return base + f(a, b) }.
-func build(g const *highmir.Graph, f u32, in Input, program bool, lw *highmir.Lowering, m *ir.Module) bool {
-	if !highmir.Lower(g, m, lw, "chain") { return false }
+func build(g const *highmir.Graph, lay highmir.Layout, f u32, in Input, program bool, lw *highmir.Lowering, m *ir.Module) bool {
+	if !highmir.Lower(g, lay, m, lw, "chain") { return false }
 	none := [0]u32{}
 	main := m.AddFunc("main", none[:], ir.TyI64)
 	m.EntryFunc = i32(main)
@@ -244,8 +252,8 @@ func (w *Work) expected(g const *highmir.Graph, f u32, in Input) (i64, bool) {
 	args := [2]u64{in.A, in.B}
 	n := g.Funcs[f].ParamCount
 	if n > 2 { return 0, false }
-	o := w.It.Run(g, f, args[:n], 200000)
-	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap { o = w.Mc.Run(g, f, args[:n], 200000) }
+	o := w.It.Run(g, w.lay, f, args[:n], 200000)
+	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap { o = w.Mc.Run(g, w.lay, f, args[:n], 200000) }
 	if o.Status == highmir.RunTrap { return 134, true }
 	return base + i64(o.Value), o.Status == highmir.RunOk
 }
@@ -261,6 +269,7 @@ func (w *Work) evalVM() i64 {
 func (w *Work) start(target u8) {
 	r := &w.Rep
 	r.Target = target
+	w.lay = LayoutOf(target)
 	r.Passes = 0
 	r.Stack = 0
 	r.Used = 0
@@ -279,7 +288,7 @@ func (w *Work) start(target u8) {
 func (w *Work) passes(g const *highmir.Graph, f u32, in Input) {
 	l := &w.Rep.Lines[Optimizer]
 	for k := u32(1); k <= MaxPasses; k++ {
-		if !build(g, f, in, w.Program, &w.Lw, &w.Before) || !build(g, f, in, w.Program, &w.Lw, &w.M) { l.fail(WhyLower, 0); return }
+		if !build(g, w.lay, f, in, w.Program, &w.Lw, &w.Before) || !build(g, w.lay, f, in, w.Program, &w.Lw, &w.M) { l.fail(WhyLower, 0); return }
 		if k > 1 { _ = opt.OptimizeSteps(&w.Before, &w.Opt, k-1) }
 		if opt.OptimizeSteps(&w.M, &w.Opt, k) < k { l.Status = Passed; break }
 		r := w.Tv.CheckPass(&w.Before, &w.M)
@@ -395,10 +404,10 @@ func (w *Work) RunProgram(g const *highmir.Graph, f u32, target u8) bool {
 	var in Input
 	var none [1]u64
 	if f >= g.FuncCount || g.Funcs[f].ParamCount != 0 { low.fail(WhyInputs, 0); return false }
-	if !build(g, f, in, true, &w.Lw, &w.M) { low.fail(WhyLower, 0); return false }
-	o := w.It.Run(g, f, none[:0], ProgramSteps)
+	if !build(g, w.lay, f, in, true, &w.Lw, &w.M) { low.fail(WhyLower, 0); return false }
+	o := w.It.Run(g, w.lay, f, none[:0], ProgramSteps)
 	t := &w.It.Out
-	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap && o.Status != highmir.RunExit { o = w.Mc.Run(g, f, none[:0], ProgramSteps); t = &w.Mc.Mem.Out }
+	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap && o.Status != highmir.RunExit { o = w.Mc.Run(g, w.lay, f, none[:0], ProgramSteps); t = &w.Mc.Mem.Out }
 	known := o.Status == highmir.RunOk || o.Status == highmir.RunTrap || o.Status == highmir.RunExit
 	var want i64 = 0
 	if o.Status == highmir.RunExit { want = i64(o.Value) }
@@ -414,7 +423,7 @@ func (w *Work) RunProgram(g const *highmir.Graph, f u32, target u8) bool {
 	w.passes(g, f, in)
 	if r.Lines[Optimizer].Status == Failed { return false }
 	if target != RV64 && target != X64 { w.small(g); return false }
-	if !build(g, f, in, true, &w.Lw, &w.M) { return false }
+	if !build(g, w.lay, f, in, true, &w.Lw, &w.M) { return false }
 	_ = opt.OptimizeSteps(&w.M, &w.Opt, 0)
 	if !w.compile(g) { return false }
 	if !known { run.Status = Stops; run.Why = WhyLimit; return true }
@@ -452,7 +461,7 @@ func (w *Work) leave() { w.Program = false }
 func (w *Work) small(g const *highmir.Graph) {
 	l := &w.Rep.Lines[Selection]
 	l.Kind = Trusted
-	if !highmir.Lower(g, &w.M, &w.Lw, "chain") { l.fail(WhyLower, 0); return }
+	if !highmir.Lower(g, w.lay, &w.M, &w.Lw, "chain") { l.fail(WhyLower, 0); return }
 	var gaps u32 = 0
 	var first u32 = 0
 	if w.Rep.Target == RP2040 {
@@ -480,7 +489,7 @@ func (w *Work) Run(g const *highmir.Graph, f u32, inputs const []Input, target u
 	var want [MaxInputs]i64
 	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
 		v, ok := w.expected(g, f, inputs[k])
-		if !ok || !build(g, f, inputs[k], w.Program, &w.Lw, &w.M) { low.fail(WhyResult, 0); return false }
+		if !ok || !build(g, w.lay, f, inputs[k], w.Program, &w.Lw, &w.M) { low.fail(WhyResult, 0); return false }
 		want[k] = v
 		if w.evalVM() != v { low.fail(WhyEval, 0); return false }
 		low.Count++
@@ -491,7 +500,7 @@ func (w *Work) Run(g const *highmir.Graph, f u32, inputs const []Input, target u
 	if target != RV64 && target != X64 { w.small(g); return false }
 	run := &r.Lines[Machine]
 	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
-		if !build(g, f, inputs[k], w.Program, &w.Lw, &w.M) { return false }
+		if !build(g, w.lay, f, inputs[k], w.Program, &w.Lw, &w.M) { return false }
 		_ = opt.OptimizeSteps(&w.M, &w.Opt, 0)
 		if w.evalVM() != want[k] { r.Lines[Optimizer].fail(WhyEval, 0); return false }
 		if !w.compile(g) { return false }

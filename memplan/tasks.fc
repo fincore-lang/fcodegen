@@ -113,7 +113,7 @@ func sides(g const *highmir.Graph, root u32, out *[highmir.MaxFuncs]u8) {
 func FitTasks(g const *highmir.Graph, root u32, m *ir.Module, lw *highmir.Lowering, s *riscv64.State, w *DepthWork, out *TaskMemory) u8 {
 	lw.StackBytes = 2048
 	for round := u32(0); round < 2; round++ {
-		if !highmir.Lower(g, m, lw, "tasks") { return TasksLower }
+		if !highmir.Lower(g, highmir.Words(64), m, lw, "tasks") { return TasksLower }
 		if !riscv64.CompileModule(m, s) { return TasksCode }
 		w.Depths(m, s)
 		var need u32 = 16

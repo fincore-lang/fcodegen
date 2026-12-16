@@ -11,11 +11,13 @@ import (
 	"github.com/fincore-lang/fmir/highmir/ints"
 	"github.com/fincore-lang/fmir/highmir/samples"
 	"github.com/fincore-lang/fmir/highmir/tasks"
+	"github.com/fincore-lang/fmir/highmir/wholes"
 	"github.com/fincore-lang/fmir/ir"
 	"std/testing"
 )
 
 var lw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var m ir.Module
 var rv riscv64.State
 var rvm riscv64.RV64VM
@@ -87,7 +89,7 @@ func TestIntegersInBothFiles(t *testing.T) {
 			c := ints.Get(gr, i)
 			if c.Op != last && !highmir.Parse(text[:intFunc(gr, c.Op)], &g, &pa) { t.Error(string(pa.Message())); return }
 			for f := u32(0); f < g.FuncCount; f++ {
-				if !highmir.Lower(&g, &m, &lw, "ints") { t.Error(lw.Error); return }
+				if !highmir.Lower(&g, word, &m, &lw, "ints") { t.Error(lw.Error); return }
 				call(f, c.A, c.B, c.Want)
 				var none tval.Report
 				if !riscv64.CompileModule(&m, &rv) || !riscv64.LinkELF64(&rv) || !x64.CompileModule(&m, &xs, &xl, false) || !x64.LinkELF64(&xs) { wrong(t, "compile", gr, c.Op, i, &none); return }
@@ -118,9 +120,9 @@ var wider [32768]byte
 
 // The programs of A1 to A7 with 16, 32 and 64 bits through every line of the report.
 func TestEveryTransitionWithWideIntegers(t *testing.T) {
-	types := [5]u32{highmir.TU16, highmir.TU32, highmir.TI32, highmir.TU64, highmir.TI64}
+	types := [7]u32{highmir.TU16, highmir.TU32, highmir.TI32, highmir.TU64, highmir.TI64, highmir.TUsize, highmir.TIsize}
 	var programs u32 = 0
-	for q := usize(0); q < 5; q++ {
+	for q := usize(0); q < 7; q++ {
 		ty := types[q]
 		for i := u32(0); i < samples.Count+tasks.Count; i++ {
 			code := ""
@@ -133,7 +135,7 @@ func TestEveryTransitionWithWideIntegers(t *testing.T) {
 			f, _ := g.FindFunc(const []byte(name))
 			var in [4]chain.Input
 			for k := usize(0); k < 4; k++ {
-				v := [4]u64{0, 5, highmir.Greatest(ty), highmir.Extend(ty, highmir.Greatest(ty)-3)}
+				v := [4]u64{0, 5, highmir.Greatest(ty, 64), highmir.Extend(ty, highmir.Greatest(ty, 64)-3, 64)}
 				a := v[k]
 				b := v[(k+1)%4]
 				if g.Funcs[f].ParamCount > 0 && g.Erase(g.TypeOf(g.Param(f, 0))) == highmir.TBool { a = a & 1 }
@@ -147,4 +149,18 @@ func TestEveryTransitionWithWideIntegers(t *testing.T) {
 		}
 	}
 	if programs < 80 { var none tval.Report; wrong(t, "programs", programs, 0, 0, &none) }
+}
+
+// Structures and array values: results through memory of the caller, parts as arguments.
+func TestEveryTransitionWithParts(t *testing.T) {
+	for i := u32(0); i < wholes.Count; i++ {
+		p := wholes.Get(i)
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		var in [4]chain.Input
+		for k := usize(0); k < 4; k++ { in[k] = chain.Input{A: p.Cases[k][0], B: p.Cases[k][1]} }
+		for target := chain.RV64; target <= chain.X64; target++ {
+			if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said(p.Name)); return }
+		}
+	}
 }

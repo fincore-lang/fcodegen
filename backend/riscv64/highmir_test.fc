@@ -13,6 +13,7 @@ import (
 
 var hg highmir.Graph
 var hlw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var hpa highmir.Parser
 var hit highmir.Interp
 var hssa ir.SSAWork
@@ -39,14 +40,14 @@ func addHighMain(f u32, params u32, a u32, b u32) {
 
 // highAgree compares the three results for one call. `want` is checked when it is not 0xFFFF.
 func highAgree(t *testing.T, s const *samples.Sample, a u32, b u32, want u32) bool {
-	if !highmir.Lower(&hg, &m, &hlw, "a1") { t.Error("lowering"); return false }
+	if !highmir.Lower(&hg, word, &m, &hlw, "a1") { t.Error("lowering"); return false }
 	f, _ := hg.FindFunc(const []byte(s.Name))
 	addHighMain(f, s.Params, a, b)
 	vr, _ := ir.ValidateModuleStrict(&m, &hssa)
 	if !vr.OK { t.Error("strict SSA"); return false }
 
 	hargs := [2]u64{u64(a), u64(b)}
-	h := hit.Run(&hg, f, hargs[:s.Params], 10000)
+	h := hit.Run(&hg, word, f, hargs[:s.Params], 10000)
 	none := [0]i64{}
 	l := vm.Run(&m, u32(m.EntryFunc), none[:], 100000)
 	if !riscv64.CompileModule(&m, &st) { t.Error("rv64 codegen"); return false }
@@ -80,7 +81,7 @@ func TestHighMIRSamplesAgreeInThreeExecutions(t *testing.T) {
 // The comparison itself must notice a wrong translation.
 func TestHighMIRComparisonSeesWrongMachineCode(t *testing.T) {
 	s := samples.Get(6) // add_wrap
-	if !highmir.Parse(const []byte(s.Text), &hg, &hpa) || !highmir.Lower(&hg, &m, &hlw, "a1") { t.Error("lowering") }
+	if !highmir.Parse(const []byte(s.Text), &hg, &hpa) || !highmir.Lower(&hg, word, &m, &hlw, "a1") { t.Error("lowering") }
 	for i := u32(0); i < m.InstCount; i++ {
 		if m.Insts[i].Op == ir.OpBinary && m.Insts[i].Aux == ir.BinAdd { m.Insts[i].Aux = ir.BinSub }
 	}
@@ -88,5 +89,5 @@ func TestHighMIRComparisonSeesWrongMachineCode(t *testing.T) {
 	if !riscv64.CompileModule(&m, &st) { t.Error("rv64 codegen") }
 	code, done := rvm.ExecStart(&st, 1000000)
 	args := [2]u64{9, 4}
-	if !done || code == hmBase+i64(hit.Run(&hg, 0, args[:], 100).Value) { t.Error("add and sub must give different results") }
+	if !done || code == hmBase+i64(hit.Run(&hg, word, 0, args[:], 100).Value) { t.Error("add and sub must give different results") }
 }

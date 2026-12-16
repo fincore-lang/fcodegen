@@ -23,6 +23,7 @@ var plan highmir.Plan
 var m ir.Module
 var ssa ir.SSAWork
 var lw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var st riscv64.State
 var rvm riscv64.RV64VM
 var vm eval.VM
@@ -46,19 +47,19 @@ func addMain(root u32, a u32) u32 {
 
 func load(t *testing.T, code string) bool {
 	if !highmir.Parse(const []byte(code), &g, &pa) { t.Error(string(pa.Message())); return false }
-	if !an.Run(&g, 0, 20000) { t.Error("run"); return false }
+	if !an.Run(&g, word, 0, 20000) { t.Error("run"); return false }
 	return true
 }
 
 // runs compares the three executions for argument `a`. It returns the bytes of stack that
 // the root used.
 func runs(t *testing.T, a u32) u64 {
-	if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return 0 }
+	if !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "planned") { t.Error(lw.Error); return 0 }
 	main := addMain(0, a)
 	vr, _ := ir.ValidateModuleStrict(&m, &ssa)
 	if !vr.OK { t.Error("strict SSA"); return 0 }
 	args := [1]u64{u64(a)}
-	h := it.Run(&g, 0, args[:], 100000)
+	h := it.Run(&g, word, 0, args[:], 100000)
 	var none [1]i64
 	l := vm.Run(&m, main, none[:0], 20000000)
 	if !riscv64.CompileModule(&m, &st) { t.Error("rv64"); return 0 }
@@ -177,11 +178,11 @@ func TestMeasuredFrameChangesThePlanX64(t *testing.T) {
 		deep, q := memplan.FitX64(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &xs, &xl, &xd, &rounds)
 		if q != memplan.FitOk || u64(deep) > tg.Stack || (rounds > 1) != (k == 1) { t.Error("limit"); return }
 		for a := u32(0); a < 5; a++ {
-			if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return }
+			if !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "planned") { t.Error(lw.Error); return }
 			main := addMain(0, a)
 			if !x64.CompileModule(&m, &xs, &xl, false) || !x64.LinkELF64(&xs) { t.Error("x64"); return }
 			args := [1]u64{u64(a)}
-			h := it.Run(&g, 0, args[:], 100000)
+			h := it.Run(&g, word, 0, args[:], 100000)
 			got, done := xvm.Run(&xs, 3000000)
 			if !done || (h.Status == highmir.RunTrap) != (xvm.Stop == x64.StopTrap) || (h.Status == highmir.RunOk && got != base+i64(h.Value)) { t.Error("x64 result"); return }
 			if x64.VMStackTop-xvm.LowSP > u64(deep)+u64(xs.FrameSize[main])+32 { t.Error("more stack than computed"); return }

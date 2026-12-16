@@ -18,6 +18,7 @@ import (
 var g highmir.Graph
 var pa highmir.Parser
 var lw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var m ir.Module
 var rv riscv64.State
 var xs x64.State
@@ -38,7 +39,7 @@ func say(t *testing.T, name string, r const *tval.Report) {
 }
 
 func lowered(t *testing.T, code string) bool {
-	if !highmir.Parse(const []byte(code), &g, &pa) || !highmir.Lower(&g, &m, &lw, "tv") { t.Error("lowering"); return false }
+	if !highmir.Parse(const []byte(code), &g, &pa) || !highmir.Lower(&g, word, &m, &lw, "tv") { t.Error("lowering"); return false }
 	return true
 }
 
@@ -121,7 +122,7 @@ var inB u32
 func again(name string) { _ = build(&before, name, inA, inB) }
 
 func build(m *ir.Module, name string, a u32, b u32) bool {
-	if !highmir.Lower(&g, m, &lw, "tv") { return false }
+	if !highmir.Lower(&g, word, m, &lw, "tv") { return false }
 	f, _ := g.FindFunc(const []byte(name))
 	none := [0]u32{}
 	main := m.AddFunc("main", none[:], ir.TyI64)

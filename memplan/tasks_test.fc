@@ -24,13 +24,13 @@ func loadTasks(t *testing.T, code string) bool {
 
 // agree runs main(a) as machine code and in the High-MIR machine.
 func agree(t *testing.T, a u32) bool {
-	if !highmir.Lower(&g, &m, &lw, "tasks") { t.Error(lw.Error); return false }
+	if !highmir.Lower(&g, word, &m, &lw, "tasks") { t.Error(lw.Error); return false }
 	main := addMain(0, a)
 	vr, sr := ir.ValidateModuleStrict(&m, &ssa)
 	if !vr.OK || !sr.OK { t.Error("strict SSA"); return false }
 	if !riscv64.CompileModule(&m, &st) { t.Error("rv64"); return false }
 	args := [1]u64{u64(a)}
-	h := mc.Run(&g, 0, args[:], 1000000)
+	h := mc.Run(&g, word, 0, args[:], 1000000)
 	code, done := rvm.ExecStart(&st, 50000000)
 	if !done { t.Error("the machine code did not end"); return false }
 	if h.Status == highmir.RunTrap { if code != 134 { t.Error("trap"); return false }; return true }
@@ -154,7 +154,7 @@ func TestDamagedProgramsAreRefusedOrCorrect(t *testing.T) {
 		accepted++
 		for a := u32(1); a < 22; a += 10 {
 			args := [1]u64{u64(a)}
-			h := mc.Run(&g, 0, args[:], 20000)
+			h := mc.Run(&g, word, 0, args[:], 20000)
 			if h.Status == highmir.RunInvalid { t.Error("the validator accepted a wrong program"); return }
 			if h.Status == highmir.RunOk && mc.Left() != 0 { t.Error("a task is left"); return }
 			if h.Status == highmir.RunLimit { continue }

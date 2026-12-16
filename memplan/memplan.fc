@@ -91,7 +91,7 @@ func Fit(g const *highmir.Graph, x *highverify.Analysis, root u32, t const *high
 	for round := u32(1); round <= MaxRounds; round++ {
 		out.Rounds = round
 		if !p.Choose(g, x, root, t) { return FitRefused }
-		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, plan, m, lw, "planned") || !riscv64.CompileModule(m, s) { return FitFailed }
+		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, x.Lay, plan, m, lw, "planned") || !riscv64.CompileModule(m, s) { return FitFailed }
 		if !Account(g, x, p, plan, lw, s, out) { return FitAccount }
 		total := out.Stack + out.Arena + out.Static
 		if out.Stack == highverify.Endless { total = out.Stack }
@@ -115,7 +115,7 @@ func FitX64(g const *highmir.Graph, x *highverify.Analysis, root u32, t const *h
 	for round := u32(1); round <= MaxRounds; round++ {
 		*rounds = round
 		if !p.Choose(g, x, root, t) { return 0, FitRefused }
-		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, plan, m, lw, "planned") || !x64.CompileModule(m, s, lc, false) { return 0, FitFailed }
+		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, x.Lay, plan, m, lw, "planned") || !x64.CompileModule(m, s, lc, false) { return 0, FitFailed }
 		var frames [ir.MaxFuncs]u32
 		for f := u32(0); f < m.FuncCount; f++ { frames[f] = u32(s.FrameSize[f]) }
 		w.DepthsOf(m, &frames, X64Call, X64Leaf)
