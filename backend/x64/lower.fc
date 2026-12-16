@@ -1693,23 +1693,17 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 							}
 						}
 						if useImm {
-							if ins.Aux == ir.BinAdd { s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
-							if ins.Aux == ir.BinSub { s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
+							_ = s.emitAlu(ins.Aux, true, immV)
 							if ins.Aux == ir.BinMul { s.EmitM(MInst{Op: MOpImul, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
-							if ins.Aux == ir.BinAnd { s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
 							if ins.Aux == ir.BinOr { s.EmitM(MInst{Op: MOpOr, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
-							if ins.Aux == ir.BinXor { s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
 							if ins.Aux == ir.BinShl { s.EmitM(MInst{Op: MOpShl, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
 							if ins.Aux == ir.BinLShr { s.EmitM(MInst{Op: MOpShr, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
 							if ins.Aux == ir.BinAShr { s.EmitM(MInst{Op: MOpSar, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: immV}) }
 						} else {
 							lc.emitLoadVal(s, RCX, ins.B)
-							if ins.Aux == ir.BinAdd { s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
-							if ins.Aux == ir.BinSub { s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+							_ = s.emitAlu(ins.Aux, false, 0)
 							if ins.Aux == ir.BinMul { s.EmitM(MInst{Op: MOpImul, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
-							if ins.Aux == ir.BinAnd { s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
 							if ins.Aux == ir.BinOr { s.EmitM(MInst{Op: MOpOr, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
-							if ins.Aux == ir.BinXor { s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
 							if ins.Aux == ir.BinShl { s.EmitM(MInst{Op: MOpShl, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
 							if ins.Aux == ir.BinLShr { s.EmitM(MInst{Op: MOpShr, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
 							if ins.Aux == ir.BinAShr { s.EmitM(MInst{Op: MOpSar, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }

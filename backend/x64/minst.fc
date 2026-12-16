@@ -276,6 +276,10 @@ type State struct {
 	OutLen     usize
 
 	ISLERewrites u32
+
+	TVSites     [MaxTVSites]TVSite // code ranges for translation validation (tv.fc)
+	TVSiteCount u32
+	TVLowered   u32 // covered instructions that lower.fc emitted
 }
 
 func (s *State) Reset() {
@@ -322,6 +326,8 @@ func (s *State) Reset() {
 	s.LastPltStubBase = 0
 	s.OutLen = 0
 	s.ISLERewrites = 0
+	s.TVSiteCount = 0
+	s.TVLowered = 0
 }
 
 func (s *State) appendDebugStr(data const []byte) (u32, u16) {
@@ -632,6 +638,7 @@ func (s *State) encodeMInstBody() {
 		in := s.MInsts[i]
 		op := in.Op
 		if op == MOpNop {
+			s.noteTVSite(&in, s.CodeLen)
 			continue
 		} else if op == MOpLabel {
 			lbl := u32(in.Imm)
@@ -703,15 +710,23 @@ func (s *State) encodeMInstBody() {
 			s.emit1(0x8D)
 			s.emitModRMDisp(in.DstR, base, in.Disp)
 		} else if op == MOpAdd {
+			start := s.CodeLen
 			if in.SrcK == MKReg { s.encAluRR(0x01, in.DstR, in.SrcR) } else { s.encAluRI(0, in.DstR, in.Imm) }
+			s.noteTVSite(&in, start)
 		} else if op == MOpSub {
+			start := s.CodeLen
 			if in.SrcK == MKReg { s.encAluRR(0x29, in.DstR, in.SrcR) } else { s.encAluRI(5, in.DstR, in.Imm) }
+			s.noteTVSite(&in, start)
 		} else if op == MOpAnd {
+			start := s.CodeLen
 			if in.SrcK == MKReg { s.encAluRR(0x21, in.DstR, in.SrcR) } else { s.encAluRI(4, in.DstR, in.Imm) }
+			s.noteTVSite(&in, start)
 		} else if op == MOpOr {
 			if in.SrcK == MKReg { s.encAluRR(0x09, in.DstR, in.SrcR) } else { s.encAluRI(1, in.DstR, in.Imm) }
 		} else if op == MOpXor {
+			start := s.CodeLen
 			if in.SrcK == MKReg { s.encAluRR(0x31, in.DstR, in.SrcR) } else { s.encAluRI(6, in.DstR, in.Imm) }
+			s.noteTVSite(&in, start)
 		} else if op == MOpImul {
 			if in.SrcK == MKReg {
 				s.emit1(rex(true, in.DstR, in.SrcR))

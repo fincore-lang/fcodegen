@@ -1,8 +1,20 @@
-// LLVM2-Style Per-Instruction Translation Validation (`backend/x64/tv.fc`).
+// Translation Validation of Integer ALU Lowering (`backend/x64/tv.fc`).
 //
-// Proves bit-exact semantic equivalence between fMIR arithmetic/bitwise
-// instructions and lowered x86-64 MInst operations via `fsolve/bv` SAT BMC
-// with independent Lean5-style RUP UNSAT proof verification!
+// Covers the x86-64 instruction that OpBinary add, sub, xor and and become. The report
+// keeps three checks apart, because each of them alone proves less than it seems:
+//
+//   1. Schema.   A SAT proof with an independent RUP check that the fMIR operation and the
+//                machine operation agree for all inputs, at TVSchemaWidth bits. It says
+//                nothing about 64-bit inputs and nothing about the emitted bytes.
+//   2. Encoding. The emitted bytes, read by the independent decoder, are one instruction
+//                of the expected length with the expected registers and immediate. A valid
+//                encoding of the wrong operation passes this check.
+//   3. Behavior. The decoded operation computes the fMIR result for 64-bit test vectors.
+//
+// The machine operation in checks 1 and 3 comes from the decoded bytes, not from the fMIR
+// opcode. A certificate (ProofRUP) needs all three checks for every covered instruction.
+// Not covered: the loads of the operands, the narrowing after the operation, every other
+// opcode. Those instructions are counted in UncoveredOps.
 package x64 pure
 
 import (
@@ -10,70 +22,299 @@ import (
 	"github.com/fincore-lang/fsolve/bv"
 )
 
-type TVReport struct {
-	CheckedOps    u32
-	ProvenRUP     u32
-	FailedOps     u32
+const (
+	TVSchemaWidth u32   = 4
+	MaxTVSites    usize = 65536
+
+	// Why there is no certificate.
+	TVOk          u8 = 0
+	TVNotEmitted  u8 = 1 // only the schema was checked, no machine code was given
+	TVSchema      u8 = 2 // the machine operation differs from fMIR (or the proof did not finish)
+	TVEncoding    u8 = 3 // the bytes do not decode to the expected instruction
+	TVBehavior    u8 = 4 // a 64-bit run gives another result
+	TVMissingSite u8 = 5 // an instruction was lowered but has no code site to check
+	TVNothing     u8 = 6 // the module has no covered instruction
+
+	tvMark     u8    = 0x80 // MInst.Aux of a covered instruction is tvMark | binOp; no other MInst sets the bit
+	tvKinds    usize = 9
+	tvIdentity u8    = 8 // the peephole removed `op $0`: the result is the first operand
+)
+
+// TVSite is the code range of one lowered ALU instruction. Len 0: it was removed.
+type TVSite struct {
+	CodeOff u32
+	Len     u8
+	BinOp   u8 // ir.BinAdd, BinSub, BinXor or BinAnd
+	IsImm   bool
+	Imm     i32
 }
 
-// ValidateLoweringTV checks that core fMIR binary instructions (`BinAdd`, `BinSub`,
-// `BinXor`, `BinAnd`) have bit-exact lowered x86-64 MInst semantics, certified by
-// RUP-checked UNSAT proofs in `fsolve/bv`.
-func ValidateLoweringTV(m const *ir.Module, bmc *bv.BMCCtx) TVReport {
-	rep := TVReport{}
-	// Prove the 4 core lowering schemas once with full RUP verification, then audit every inst in `m`
-	schemaOK := [4]bool{false, false, false, false}
-	ops := [4]u8{ir.BinAdd, ir.BinSub, ir.BinXor, ir.BinAnd}
-	for oi := usize(0); oi < 4; oi++ {
-		bmc.Reset()
-		a := bmc.NewVar(4)
-		b := bmc.NewVar(4)
-		var mirRes bv.BV
-		var x64Res bv.BV
-		if ops[oi] == ir.BinAdd {
-			mirRes = bmc.Add(a, b)
-			x64Res = bmc.Add(a, b)
-		} else if ops[oi] == ir.BinSub {
-			mirRes = bmc.Sub(a, b)
-			x64Res = bmc.Sub(a, b)
-		} else if ops[oi] == ir.BinXor {
-			mirRes = bmc.BitXor(a, b)
-			x64Res = bmc.BitXor(a, b)
-		} else {
-			mirRes = bmc.BitAnd(a, b)
-			x64Res = bmc.BitAnd(a, b)
-		}
-		eq := bmc.Eq(mirRes, x64Res)
-		r := bmc.CheckProperty(eq, a, b, 20000)
-		schemaOK[oi] = r.Proven && r.ProofVerified
-	}
+type TVReport struct {
+	// Covered instructions of the module, by schema.
+	CheckedOps   u32
+	ProvenRUP    u32 // the schema of the operation has a RUP-checked proof
+	FailedOps    u32 // the schema failed, or a check of the emitted code failed
+	UncoveredOps u32 // other value-producing instructions: no check at all
+	SchemaWidth  u32
 
+	// Checks of the emitted code (0 when no code was given).
+	EmittedOps   u32 // code sites
+	EncodingOK   u32
+	BehaviorOK   u32
+	SchemaOK     u32 // sites whose decoded operation has a proven schema
+
+	Certified    bool
+	Reason       u8  // TV*, first failure
+	FailOff      u32 // code offset of the first failed site
+	FailBinOp    u8
+}
+
+func TVReasonName(reason u8) string {
+	if reason == TVOk { return "ok" }
+	if reason == TVNotEmitted { return "schema only, the machine code was not checked" }
+	if reason == TVSchema { return "the machine operation differs from the fMIR operation" }
+	if reason == TVEncoding { return "the code does not decode to the expected instruction" }
+	if reason == TVBehavior { return "a 64-bit run gives another result than fMIR" }
+	if reason == TVMissingSite { return "a lowered instruction has no code site" }
+	if reason == TVNothing { return "no covered instruction" }
+	return "unknown"
+}
+
+func (r *TVReport) fail(reason u8, site const *TVSite) {
+	if r.Reason == TVOk {
+		r.Reason = reason
+		r.FailOff = site.CodeOff
+		r.FailBinOp = site.BinOp
+	}
+}
+
+// aluMOp is the lowering table of the covered operations. lower.fc uses it too.
+func aluMOp(binOp u8) (u8, bool) {
+	if binOp == ir.BinAdd { return MOpAdd, true }
+	if binOp == ir.BinSub { return MOpSub, true }
+	if binOp == ir.BinXor { return MOpXor, true }
+	if binOp == ir.BinAnd { return MOpAnd, true }
+	return MOpNop, false
+}
+
+// aluKindOf maps a machine operation to its x86 ALU number (the /n of opcode 0x81).
+func aluKindOf(mop u8) u8 {
+	if mop == MOpAdd { return 0 }
+	if mop == MOpOr { return 1 }
+	if mop == MOpAnd { return 4 }
+	if mop == MOpSub { return 5 }
+	return 6 // MOpXor
+}
+
+// emitAlu emits a covered operation on RAX and marks it for the code site table.
+func (s *State) emitAlu(binOp u8, isImm bool, imm i64) bool {
+	mop, ok := aluMOp(binOp)
+	if !ok { return false }
+	if isImm {
+		s.EmitM(MInst{Op: mop, Aux: tvMark | binOp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: imm})
+	} else {
+		s.EmitM(MInst{Op: mop, Aux: tvMark | binOp, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX})
+	}
+	s.TVLowered++
+	return true
+}
+
+// noteTVSite records the bytes [start, CodeLen) of a marked instruction.
+func (s *State) noteTVSite(in const *MInst, start u32) {
+	if (in.Aux&tvMark) == 0 || (in.Op != MOpNop && in.Op != MOpAdd && in.Op != MOpSub && in.Op != MOpXor && in.Op != MOpAnd) { return }
+	if usize(s.TVSiteCount) >= MaxTVSites { return } // TVLowered stays larger: TVMissingSite
+	s.TVSites[s.TVSiteCount] = TVSite{CodeOff: start, Len: u8(s.CodeLen - start), BinOp: in.Aux & ^tvMark, IsImm: in.SrcK == MKImm, Imm: i32(in.Imm)}
+	s.TVSiteCount++
+}
+
+type decodedAlu struct {
+	OK    bool
+	Kind  u8
+	Dst   u8
+	Src   u8
+	IsImm bool
+	Imm   i64
+}
+
+// decodeAlu reads a 64-bit register ALU instruction from its decoded fields.
+func decodeAlu(d const *DecodedX64) decodedAlu {
+	if !d.Valid || d.TwoByte || d.Prefix != 0 || (d.Rex&0x08) == 0 { return decodedAlu{} }
+	if d.Op < 0x40 && (d.Op&7) == 1 && d.HasModRM && d.Mod == 3 {
+		return decodedAlu{OK: true, Kind: d.Op >> 3, Dst: d.RM, Src: d.Reg}
+	}
+	if d.Op < 0x40 && (d.Op&7) == 3 && d.HasModRM && d.Mod == 3 {
+		return decodedAlu{OK: true, Kind: d.Op >> 3, Dst: d.Reg, Src: d.RM}
+	}
+	if d.Op < 0x40 && (d.Op&7) == 5 && d.HasImm {
+		return decodedAlu{OK: true, Kind: d.Op >> 3, Dst: RAX, IsImm: true, Imm: d.Imm}
+	}
+	if (d.Op == 0x81 || d.Op == 0x83) && d.HasModRM && d.Mod == 3 && d.HasImm {
+		return decodedAlu{OK: true, Kind: d.Reg & 7, Dst: d.RM, IsImm: true, Imm: d.Imm}
+	}
+	return decodedAlu{}
+}
+
+func evalAluKind(kind u8, a u64, b u64) (u64, bool) {
+	if kind == 0 { return a + b, true }
+	if kind == 1 { return a | b, true }
+	if kind == 4 { return a & b, true }
+	if kind == 5 { return a - b, true }
+	if kind == 6 { return a ^ b, true }
+	if kind == tvIdentity { return a, true }
+	return 0, false // adc, sbb and cmp never implement a covered operation
+}
+
+func evalBinOp(binOp u8, a u64, b u64) u64 {
+	if binOp == ir.BinAdd { return a + b }
+	if binOp == ir.BinSub { return a - b }
+	if binOp == ir.BinXor { return a ^ b }
+	return a & b
+}
+
+func bvAluKind(bmc *bv.BMCCtx, kind u8, a bv.BV, b bv.BV) (bv.BV, bool) {
+	if kind == 0 { return bmc.Add(a, b), true }
+	if kind == 1 { return bmc.BitNot(bmc.BitAnd(bmc.BitNot(a), bmc.BitNot(b))), true }
+	if kind == 4 { return bmc.BitAnd(a, b), true }
+	if kind == 5 { return bmc.Sub(a, b), true }
+	if kind == 6 { return bmc.BitXor(a, b), true }
+	if kind == tvIdentity { return a, true }
+	return bv.BV{}, false
+}
+
+func bvBinOp(bmc *bv.BMCCtx, binOp u8, a bv.BV, b bv.BV) bv.BV {
+	if binOp == ir.BinAdd { return bmc.Add(a, b) }
+	if binOp == ir.BinSub { return bmc.Sub(a, b) }
+	if binOp == ir.BinXor { return bmc.BitXor(a, b) }
+	return bmc.BitAnd(a, b)
+}
+
+// proveSchema proves `binOp` == machine operation `kind` for all inputs of TVSchemaWidth
+// bits. For tvIdentity the second operand is the constant 0.
+func proveSchema(bmc *bv.BMCCtx, binOp u8, kind u8) bool {
+	bmc.Reset()
+	a := bmc.NewVar(TVSchemaWidth)
+	b := bmc.NewVar(TVSchemaWidth)
+	if kind == tvIdentity { b = bmc.Const(TVSchemaWidth, 0) }
+	machine, ok := bvAluKind(bmc, kind, a, b)
+	if !ok { return false }
+	r := bmc.CheckProperty(bmc.Eq(bvBinOp(bmc, binOp, a, b), machine), a, b, 20000)
+	return r.Proven && r.ProofVerified
+}
+
+// schemaCache holds the result per (binOp, kind): 0 = not tried, 1 = proven, 2 = failed.
+type schemaCache struct {
+	State [20][tvKinds]u8
+}
+
+func (c *schemaCache) proven(bmc *bv.BMCCtx, binOp u8, kind u8) bool {
+	if usize(binOp) >= 20 || usize(kind) >= tvKinds { return false }
+	if c.State[binOp][kind] == 0 {
+		if proveSchema(bmc, binOp, kind) { c.State[binOp][kind] = 1 } else { c.State[binOp][kind] = 2 }
+	}
+	return c.State[binOp][kind] == 1
+}
+
+func checkSchemas(m const *ir.Module, bmc *bv.BMCCtx, cache *schemaCache) TVReport {
+	rep := TVReport{SchemaWidth: TVSchemaWidth}
 	for bi := u32(1); bi < m.BlockCount; bi++ {
 		blk := m.Blocks[bi]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
-			if ins.Op != ir.OpBinary { continue }
-			for oi := usize(0); oi < 4; oi++ {
-				if ins.Aux == ops[oi] {
-					rep.CheckedOps++
-					if schemaOK[oi] { rep.ProvenRUP++ } else { rep.FailedOps++ }
-					break
-				}
+			mop, covered := aluMOp(ins.Aux)
+			if ins.Op != ir.OpBinary || !covered {
+				if ins.Dst != 0 { rep.UncoveredOps++ }
+				continue
 			}
+			rep.CheckedOps++
+			if cache.proven(bmc, ins.Aux, aluKindOf(mop)) { rep.ProvenRUP++ } else { rep.FailedOps++ }
 		}
 	}
+	if rep.FailedOps > 0 { rep.Reason = TVSchema } else if rep.CheckedOps == 0 { rep.Reason = TVNothing } else { rep.Reason = TVNotEmitted }
 	return rep
 }
 
-// ValidateLoweringTVRecord runs ValidateLoweringTV and appends a certified
-// `PassX64TV` (`ProofRUP` or `ProofRefl`) step onto `m`'s composable `Id[IR]` proof path.
-func ValidateLoweringTVRecord(m *ir.Module, bmc *bv.BMCCtx) TVReport {
-	h := m.Fingerprint()
-	rep := ValidateLoweringTV(m, bmc)
-	rule := ir.ProofRefl
-	if rep.ProvenRUP > 0 {
-		rule = ir.ProofRUP
+// ValidateLoweringTV checks only the schemas: the lowering table agrees with fMIR at
+// TVSchemaWidth bits. It never certifies, because it does not see machine code.
+func ValidateLoweringTV(m const *ir.Module, bmc *bv.BMCCtx) TVReport {
+	var cache schemaCache
+	return checkSchemas(m, bmc, &cache)
+}
+
+// checkTVSites runs the three checks on every code site of `s`.
+func checkTVSites(s const *State, bmc *bv.BMCCtx, cache *schemaCache, rep *TVReport) {
+	vecA := [8]u64{0, 1, 0xFFFFFFFFFFFFFFFF, 0x8000000000000000, 0x7FFFFFFFFFFFFFFF, 0x0123456789ABCDEF, 0x00000000FFFFFFFF, 0xF0F0F0F00F0F0F0F}
+	vecB := [8]u64{1, 1, 1, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0xFEDCBA9876543210, 0x0000000100000001, 0x00FF00FF00FF00FF}
+	for si := u32(0); si < s.TVSiteCount; si++ {
+		site := s.TVSites[si]
+		rep.EmittedOps++
+		var kind u8 = tvIdentity
+		encoded := site.IsImm && site.Imm == 0
+		if site.Len != 0 {
+			d := DecodeX64Inst(s.Code[:s.CodeLen], usize(site.CodeOff))
+			alu := decodeAlu(&d)
+			encoded = alu.OK && d.Length == u32(site.Len) && alu.Dst == RAX && alu.IsImm == site.IsImm
+			if site.IsImm { encoded = encoded && alu.Imm == i64(site.Imm) } else { encoded = encoded && alu.Src == RCX }
+			kind = alu.Kind
+		}
+		if !encoded {
+			rep.FailedOps++
+			rep.fail(TVEncoding, &site)
+			continue
+		}
+		rep.EncodingOK++
+		same := true
+		for v := usize(0); v < 8 && same; v++ {
+			b := vecB[v]
+			if site.IsImm { b = u64(i64(site.Imm)) }
+			r, known := evalAluKind(kind, vecA[v], b)
+			same = known && r == evalBinOp(site.BinOp, vecA[v], b)
+		}
+		schema := cache.proven(bmc, site.BinOp, kind)
+		if same { rep.BehaviorOK++ } else { rep.fail(TVBehavior, &site) }
+		if schema { rep.SchemaOK++ } else { rep.fail(TVSchema, &site) }
+		if !same || !schema { rep.FailedOps++ }
 	}
-	_ = m.RecordProofStep(ir.PassX64TV, rule, h, h, rep.CheckedOps, rep.ProvenRUP)
+}
+
+// ValidateEmittedTV checks the schemas and the machine code that CompileModule left in `s`.
+func ValidateEmittedTV(m const *ir.Module, s const *State, bmc *bv.BMCCtx) TVReport {
+	var cache schemaCache
+	rep := checkSchemas(m, bmc, &cache)
+	if rep.Reason == TVNotEmitted { rep.Reason = TVOk }
+	checkTVSites(s, bmc, &cache, &rep)
+	if rep.Reason == TVOk {
+		if s.TVSiteCount != s.TVLowered {
+			rep.Reason = TVMissingSite
+		} else if rep.EmittedOps == 0 {
+			rep.Reason = TVNothing
+		}
+	}
+	rep.Certified = rep.Reason == TVOk && rep.FailedOps == 0
+	return rep
+}
+
+// recordTV appends the PassX64TV step. Only a certified report gives a ProofRUP step.
+func recordTV(m *ir.Module, rep const *TVReport) {
+	h := m.Fingerprint()
+	if rep.Certified {
+		_ = m.RecordProofStep(ir.PassX64TV, ir.ProofRUP, h, h, rep.EmittedOps, rep.SchemaOK)
+	} else {
+		_ = m.RecordProofStep(ir.PassX64TV, ir.ProofRefl, h, h, rep.CheckedOps, 0)
+	}
+}
+
+// ValidateLoweringTVRecord runs ValidateLoweringTV and appends its step to the proof path.
+// The step is ProofRefl with no proven operations: a schema is not a certificate.
+func ValidateLoweringTVRecord(m *ir.Module, bmc *bv.BMCCtx) TVReport {
+	rep := ValidateLoweringTV(m, bmc)
+	recordTV(m, &rep)
+	return rep
+}
+
+// CertifyLoweringTV runs ValidateEmittedTV after CompileModule and appends a ProofRUP step
+// when every covered instruction passed all three checks.
+func CertifyLoweringTV(m *ir.Module, s const *State, bmc *bv.BMCCtx) TVReport {
+	rep := ValidateEmittedTV(m, s, bmc)
+	recordTV(m, &rep)
 	return rep
 }

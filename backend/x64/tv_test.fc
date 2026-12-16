@@ -1,0 +1,142 @@
+package x64
+
+// Stage A0, point 5: schema, encoding and behavior are separate checks, and code that is
+// valid but computes something else gets no certificate.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/bv"
+)
+
+type tvWork struct {
+	M   ir.Module
+	S   State
+	LC  LowerCtx
+	BMC bv.BMCCtx
+}
+
+// tvBuild compiles f(a, b) = ((((a + b) - b) ^ b) & b) + 1000 - 7 + 0.
+func tvBuild(w *tvWork) bool {
+	w.M.Reset("tv", ir.LayoutX64())
+	ps := [2]u32{ir.TyI64, ir.TyI64}
+	f := w.M.AddFunc("f", ps[:], ir.TyI64)
+	w.M.EntryFunc = i32(f)
+	b := w.M.AddBlock(f, ir.HintNone)
+	x := w.M.FuncParamVal(f, 0)
+	y := w.M.FuncParamVal(f, 1)
+	v := w.M.EmitBin(b, ir.BinAdd, ir.TyI64, x, y)
+	v = w.M.EmitBin(b, ir.BinSub, ir.TyI64, v, y)
+	v = w.M.EmitBin(b, ir.BinXor, ir.TyI64, v, y)
+	v = w.M.EmitBin(b, ir.BinAnd, ir.TyI64, v, y)
+	v = w.M.EmitBin(b, ir.BinAdd, ir.TyI64, v, w.M.EmitConstInt(b, ir.TyI64, 1000))
+	v = w.M.EmitBin(b, ir.BinSub, ir.TyI64, v, w.M.EmitConstInt(b, ir.TyI64, 7))
+	v = w.M.EmitBin(b, ir.BinAdd, ir.TyI64, v, w.M.EmitConstInt(b, ir.TyI64, 0))
+	v = w.M.EmitBin(b, ir.BinMul, ir.TyI64, v, v)
+	w.M.EmitRet(b, v)
+	return CompileModule(&w.M, &w.S, &w.LC, false)
+}
+
+func tvSite(w const *tvWork, binOp u8, isImm bool) u32 {
+	for i := u32(0); i < w.S.TVSiteCount; i++ {
+		if w.S.TVSites[i].BinOp == binOp && w.S.TVSites[i].IsImm == isImm && w.S.TVSites[i].Len != 0 { return i }
+	}
+	return 0xFFFFFFFF
+}
+
+func TestTVCertifiesCorrectCodeWithThreeSeparateChecks(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		if !tvBuild(w) { t.Error("compile") }
+		rep := CertifyLoweringTV(&w.M, &w.S, &w.BMC)
+		if !rep.Certified || rep.Reason != TVOk || rep.FailedOps != 0 { t.Error("correct code must be certified") }
+		if rep.EmittedOps != 7 || rep.EncodingOK != 7 || rep.BehaviorOK != 7 || rep.SchemaOK != 7 { t.Error("every covered instruction must pass each check") }
+		if rep.SchemaWidth != 4 || rep.UncoveredOps == 0 { t.Error("the report must state the schema width and the uncovered instructions") }
+		p := ir.VerifyProofPath(&w.M)
+		if !p.Valid || p.TotalRupProven != 7 || w.M.ProofSteps[w.M.ProofStepCount-1].RuleKind != ir.ProofRUP { t.Error("the certificate must be on the proof path") }
+	}
+}
+
+func TestTVSchemaAloneIsNotACertificate(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		if !tvBuild(w) { t.Error("compile") }
+		rep := ValidateLoweringTVRecord(&w.M, &w.BMC)
+		if rep.Certified || rep.Reason != TVNotEmitted || rep.ProvenRUP != rep.CheckedOps || rep.EmittedOps != 0 { t.Error("a schema check must not certify") }
+		if w.M.ProofSteps[w.M.ProofStepCount-1].RuleKind == ir.ProofRUP || ir.VerifyProofPath(&w.M).TotalRupProven != 0 { t.Error("no ProofRUP step without machine code") }
+	}
+}
+
+// tvExpectReject requires that damaged code gets no certificate, with the exact reason.
+func tvExpectReject(t *testing.T, w *tvWork, reason u8, encodingOK u32) {
+	rep := CertifyLoweringTV(&w.M, &w.S, &w.BMC)
+	if rep.Certified || rep.FailedOps == 0 { t.Error("damaged code must not be certified") }
+	if rep.Reason != reason { t.Error("wrong reason") }
+	if rep.EncodingOK != encodingOK { t.Error("the encoding check must report only what it sees") }
+	if ir.VerifyProofPath(&w.M).TotalRupProven != 0 { t.Error("damaged code must not reach the proof path as proven") }
+}
+
+func TestTVRejectsValidEncodingWithWrongOperation(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		// add rax, rcx -> sub rax, rcx
+		if !tvBuild(w) { t.Error("compile") }
+		off := w.S.TVSites[tvSite(w, ir.BinAdd, false)].CodeOff
+		if w.S.Code[off+1] != 0x01 { t.Error("expected add r/m64, r64") }
+		w.S.Code[off+1] = 0x29
+		clean, _ := VerifyDecodedCodeStream(w.S.Code[off : off+3])
+		if !clean { t.Error("the replacement must be a valid encoding") }
+		tvExpectReject(t, w, TVBehavior, 7)
+
+		// add rax, 1000 -> sub rax, 1000
+		if !tvBuild(w) { t.Error("compile") }
+		off = w.S.TVSites[tvSite(w, ir.BinAdd, true)].CodeOff
+		if w.S.Code[off+1] != 0x05 { t.Error("expected add rax, imm32") }
+		w.S.Code[off+1] = 0x2D
+		tvExpectReject(t, w, TVBehavior, 7)
+
+		// and -> or
+		if !tvBuild(w) { t.Error("compile") }
+		w.S.Code[w.S.TVSites[tvSite(w, ir.BinAnd, false)].CodeOff+1] = 0x09
+		tvExpectReject(t, w, TVBehavior, 7)
+	}
+}
+
+func TestTVRejectsWrongRegisterImmediateAndBrokenBytes(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		if !tvBuild(w) { t.Error("compile") }
+		w.S.Code[w.S.TVSites[tvSite(w, ir.BinAdd, false)].CodeOff+2] = 0xD0 // add rax, rdx
+		tvExpectReject(t, w, TVEncoding, 6)
+		if !tvBuild(w) { t.Error("compile") }
+		w.S.Code[w.S.TVSites[tvSite(w, ir.BinSub, true)].CodeOff+3] = 8 // sub rax, 8
+		tvExpectReject(t, w, TVEncoding, 6)
+		if !tvBuild(w) { t.Error("compile") }
+		w.S.Code[w.S.TVSites[tvSite(w, ir.BinXor, false)].CodeOff] = 0x0F
+		tvExpectReject(t, w, TVEncoding, 6)
+	}
+}
+
+func TestTVRejectsInstructionWithoutSite(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		if !tvBuild(w) { t.Error("compile") }
+		w.S.TVSiteCount--
+		rep := ValidateEmittedTV(&w.M, &w.S, &w.BMC)
+		if rep.Certified || rep.Reason != TVMissingSite { t.Error("a lowered instruction without a site must block the certificate") }
+	}
+}
+
+func TestTVSchemaSeparatesEveryPairOfOperations(t *testing.T) {
+	region r {
+		w := r.Alloc[tvWork]()
+		ops := [4]u8{ir.BinAdd, ir.BinSub, ir.BinXor, ir.BinAnd}
+		for i := usize(0); i < 4; i++ {
+			mop, _ := aluMOp(ops[i])
+			for kind := u8(0); kind < 8; kind++ {
+				if proveSchema(&w.BMC, ops[i], kind) != (kind == aluKindOf(mop)) { t.Error("the schema proof must hold only for the same operation") }
+			}
+			if proveSchema(&w.BMC, ops[i], tvIdentity) != (ops[i] != ir.BinAnd) { t.Error("x op 0 == x holds for add, sub and xor only") }
+		}
+	}
+}
