@@ -13,6 +13,7 @@ import (
 	"github.com/fincore-lang/fmir/highmir/samples"
 	"github.com/fincore-lang/fmir/highmir/statics"
 	"github.com/fincore-lang/fmir/highmir/tasks"
+	"github.com/fincore-lang/fmir/highmir/objects"
 	"github.com/fincore-lang/fmir/highmir/wholes"
 	"github.com/fincore-lang/fmir/ir"
 	"std/testing"
@@ -165,6 +166,24 @@ func TestEveryTransitionWithParts(t *testing.T) {
 			if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said(p.Name)); return }
 		}
 	}
+}
+
+// Objects on the heap of the program, addresses, slices and texts.
+func TestEveryTransitionWithObjects(t *testing.T) {
+	w.Lw.HeapBytes = 65536
+	for i := u32(0); i < objects.Count; i++ {
+		p := objects.Get(i)
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		var in [4]chain.Input
+		for k := usize(0); k < 4; k++ { in[k] = chain.Input{A: p.Cases[k][0], B: p.Cases[k][1]} }
+		for target := chain.RV64; target <= chain.X64; target++ {
+			if !w.Run(&g, f, in[:], target, 3904) { t.Error(said(p.Name)); return }
+			// The place of a constant text has no rule in tval.
+			if !w.Rep.Whole() && p.Name != "texts" { t.Error(p.Name); return }
+		}
+	}
+	w.Lw.HeapBytes = 0
 }
 
 // binary32 and binary64: every line passes and no instruction is open.

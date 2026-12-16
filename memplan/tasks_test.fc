@@ -59,8 +59,8 @@ func TestTasksInMachineCode(t *testing.T) {
 func TestSixteenTasks(t *testing.T) {
 	if !loadTasks(t, tasks.Sixteen) { return }
 	if tm.Places != 16 || tm.State != 16384 || tm.OwnerState != 0 { t.Error("16 KiB of state") }
-	if tm.Headers != 16*(highmir.TaskHeader+highmir.ObjHeader) || tm.Queues != 16*8+16+16 { t.Error("headers and queue") }
-	if tm.Stacks != 16*(tm.Stack-1024-highmir.ObjHeader) || tm.Static != 16*(highmir.TaskHeader+tm.Stack) || tm.Static != st.DataLen { t.Error("each byte counts once") }
+	if tm.Headers != 16*(highmir.TaskHeader+highmir.BufHeader) || tm.Queues != 16*8+16+16 { t.Error("headers and queue") }
+	if tm.Stacks != 16*(tm.Stack-1024-highmir.BufHeader) || tm.Static != 16*(highmir.TaskHeader+tm.Stack) || tm.Static != st.DataLen { t.Error("each byte counts once") }
 	if !agree(t, 3) { return }
 	if mc.MaxLive != 16 { t.Error("all tasks live together") }
 	// The stacks are not larger than needed: the deepest byte that the code wrote is near the end.

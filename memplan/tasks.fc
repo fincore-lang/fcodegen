@@ -138,7 +138,7 @@ func FitTasks(g const *highmir.Graph, root u32, m *ir.Module, lw *highmir.Loweri
 		if side[f] == 1 {
 			k := t.Active[f]
 			out.State += k * n.Imm
-			out.Headers += k * highmir.ObjHeader
+			out.Headers += k * highmir.BufHeader
 		} else { out.OwnerState += n.Imm }
 	}
 	for i := u32(1); i < g.NodeCount; i++ {

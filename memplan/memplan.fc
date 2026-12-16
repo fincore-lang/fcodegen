@@ -68,9 +68,10 @@ func Account(g const *highmir.Graph, x const *highverify.Analysis, p *highverify
 	}
 	out.Leaf = 0
 	if plan.PoolBytes > 0 {
-		out.Leaf = s.FrameSize[lw.Drop()] + s.FrameSize[lw.Free()]
+		find := s.FrameSize[lw.Find()]
+		out.Leaf = s.FrameSize[lw.Drop()] + s.FrameSize[lw.Release()] + find
+		if s.FrameSize[lw.Retain()]+find > out.Leaf { out.Leaf = s.FrameSize[lw.Retain()] + find }
 		if s.FrameSize[lw.Take()] > out.Leaf { out.Leaf = s.FrameSize[lw.Take()] }
-		if s.FrameSize[lw.Retain()] > out.Leaf { out.Leaf = s.FrameSize[lw.Retain()] }
 	}
 	out.Stack = p.StackOf(g, x, &frames)
 	if out.Stack != highverify.Endless { out.Stack += u64(out.Leaf) }

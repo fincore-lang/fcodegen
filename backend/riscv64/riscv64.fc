@@ -96,6 +96,7 @@ type State struct {
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 	Data          [MaxData]byte // initial bytes of the data segment at DataVaddr
 	DataLen       u32
+	textAt        [ir.MaxStrs]u32 // place of a constant text + 1, 0 = not used yet
 	GlobOff       [2048]u32 // offset of each global in Data
 	ValExtra      [ir.MaxVals]u32 // wider frame slot than the value type (fields, multi-result calls)
 	CurFunc       u32 // function and fMIR op being compiled; after a failed CompileModule
@@ -123,6 +124,7 @@ func (s *State) Reset() {
 	s.LblContYield = 0
 	s.LblContResume = 0
 	s.DataLen = 0
+	for i := usize(0); i < ir.MaxStrs; i++ { s.textAt[i] = 0 }
 }
 
 func (s *State) emit32(w u32) {
@@ -1044,8 +1046,15 @@ func compileWith(m const *ir.Module, s *State, far bool) bool {
 				} else if op == ir.OpConstBytes {
 					if ins.A >= m.Strings.StrCount { return false }
 					str := m.Strings.Slice(ins.A)
-					so, okD := s.addData(str, u32(len(str)))
-					if !okD { return false }
+					// Equal texts have one place, and each takes a multiple of 8 bytes.
+					so := s.textAt[ins.A]
+					if so == 0 {
+						at, okD := s.addData(str, (u32(len(str))+7) & ^u32(7))
+						if !okD { return false }
+						so = at + 1
+						s.textAt[ins.A] = so
+					}
+					so--
 					s.loadImm(RT0, i64(DataVaddr) + i64(so))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 					s.loadImm(RT0, i64(len(str)))
