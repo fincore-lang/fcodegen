@@ -63,7 +63,7 @@ func StreamBegin(m const *ir.Module, s *State, ss *StreamState, win64 bool) {
 // StreamCompileFunc lowers, ISLE-optimizes, and encodes a single fMIR function `fi`
 // directly into `s.Code`, compacting its local label fixups immediately.
 func StreamCompileFunc(m const *ir.Module, s *State, lc *LowerCtx, ss *StreamState, fi u32) bool {
-	if usize(fi) >= MaxFuncs || fi >= m.FuncCount {
+	if usize(fi) >= MaxFuncs || fi >= m.FuncCount || m.Types.Full {
 		return false
 	}
 	lc.Win64 = ss.Win64
