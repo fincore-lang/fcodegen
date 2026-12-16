@@ -47,6 +47,8 @@ const (
 	TmStore u8 = 22 // memory A with the low K bytes of C at B
 	TmSym   u8 = 23 // address that the linker gives: A = kind, K = offset or function
 
+	TmFill  u8 = 24 // memory A with C zero bytes from B on
+
 	SymBss  u32 = 1
 	SymRo   u32 = 2
 	SymFunc u32 = 3
@@ -309,6 +311,12 @@ func (x *Terms) Store(mem u32, addr u32, v u32, bytes u32) u32 {
 	return x.put(Term{Op: TmStore, Bits: 64, A: mem, B: addr, C: v, K: i64(bytes)})
 }
 
+// Fill is a memory after `count` zero bytes were written from `addr` on.
+func (x *Terms) Fill(mem u32, addr u32, count u32) u32 {
+	if x.isNum(count) && x.T[count].K == 0 { return mem }
+	return x.put(Term{Op: TmFill, Bits: 64, A: mem, B: addr, C: count})
+}
+
 // Solver side
 
 func (x *Terms) zero() u32 { return cnf.Not(x.one) }
@@ -356,13 +364,13 @@ func (x *Terms) sum(a const *[64]u32, b const *[64]u32, flip bool, r *[64]u32) u
 }
 
 func opaque(x const *Terms, t const *Term) bool {
-	if t.Op == TmVar || t.Op == TmSym || t.Op == TmMul || (t.Op >= TmDivU && t.Op <= TmRemS) || t.Op == TmLoad || t.Op == TmStore { return true }
+	if t.Op == TmVar || t.Op == TmSym || t.Op == TmMul || (t.Op >= TmDivU && t.Op <= TmRemS) || t.Op == TmLoad || t.Op == TmStore || t.Op == TmFill { return true }
 	return (t.Op == TmShl || t.Op == TmShr || t.Op == TmSar) && !x.isNum(t.B)
 }
 
 // isFunction: an opaque operation on numbers. Equal operands give equal results, and the
 // formula says this for every pair of them.
-func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && t.Op != TmLoad && t.Op != TmStore }
+func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && t.Op != TmLoad && t.Op != TmStore && t.Op != TmFill }
 
 func (x *Terms) sameBits(a const *[64]u32, b const *[64]u32) u32 {
 	e := x.one
@@ -490,7 +498,7 @@ func (x *Terms) align(a u32, b u32, depth u32) bool decreases(depth) {
 		if !yes && sym { yes = x.align(p.A, q.B, depth-1) && x.align(p.B, q.A, depth-1) }
 	}
 	// The solver knows nothing more about two memories.
-	if !yes && p.Op != TmStore && q.Op != TmStore && x.asked < maxAsked {
+	if !yes && p.Op != TmStore && q.Op != TmStore && p.Op != TmFill && q.Op != TmFill && x.asked < maxAsked {
 		x.asked++
 		most := x.Budget
 		if most > partBudget { x.Budget = partBudget }

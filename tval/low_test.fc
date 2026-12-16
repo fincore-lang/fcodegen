@@ -205,7 +205,7 @@ func TestMachinesRunLikeEvalVM(t *testing.T) {
 	}
 }
 
-func skipOp(ins const *ir.Inst) bool { return ins.Op == ir.OpContStart || ins.Op == ir.OpContResume || ins.Op == ir.OpZeroInit || ins.Op == ir.OpFatMake || (ins.Op == ir.OpContYield && ins.Aux == 1) }
+func skipOp(ins const *ir.Inst) bool { return ins.Op == ir.OpContStart || ins.Op == ir.OpContResume || ins.Op == ir.OpFatMake || (ins.Op == ir.OpContYield && ins.Aux == 1) }
 
 // visible reports whether the changed program gives another result for some input.
 func visible(q u32, x bool, i u32, way u32, name string, code string, la u32, lb u32) bool {

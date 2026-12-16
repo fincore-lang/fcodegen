@@ -11,7 +11,7 @@
 //   live values  every value that a later block needs is in its slot
 // So each block keeps the assumption of the next one, and the proof covers all executions.
 //
-// Some instructions have no rule here: loops inside one instruction, calls of the runtime,
+// Some instructions have no rule here: most loops inside one instruction, calls of the runtime,
 // floating point and values of several words. Then both sides get the same unknown result and
 // unknown memory, and the report counts the instruction as open. Nothing is known about it.
 //
@@ -281,6 +281,7 @@ func hasRule(m const *ir.Module, ins const *ir.Inst) bool {
 		return true
 	}
 	if op == ir.OpLoad || op == ir.OpStore { return m.Types.SizeOf(ins.TypeID) <= 8 && !wide(m, ins.A) && (op == ir.OpLoad || !wide(m, ins.B)) }
+	if op == ir.OpZeroInit { return !wide(m, ins.A) && (ins.Aux != 1 || !wide(m, ins.B)) }
 	if op == ir.OpUnary { return ins.Aux == ir.UnNeg || ins.Aux == ir.UnNot || ins.Aux == ir.UnBitNot }
 	if op == ir.OpBinary { return binTerm(ins.Aux) != 0 }
 	if op == ir.OpCmp { return ins.Aux <= ir.CmpUGe && ins.Aux != 0 && ins.Aux < ir.CmpFEq }
@@ -387,6 +388,10 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 		} else if op == ir.OpStore {
 			n, _ := scalarInfo(m, ins.TypeID)
 			w.mem[side] = w.X.Store(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.C))), w.read(m, ins.B, maxNest), u32(n/8))
+		} else if op == ir.OpZeroInit {
+			count := w.X.Num(i64(ins.B))
+			if ins.Aux == 1 { count = w.read(m, ins.B, maxNest) }
+			w.mem[side] = w.X.Fill(w.mem[side], a, count)
 		} else if op == ir.OpAssert {
 			if w.arch != RV64 && (ins.ProofFlags&ir.PFDischarged) != 0 { w.Rep.Trusted++; continue }
 			w.event(side, Event{Kind: EvTrap, A: w.X.IsTrue(a), Src: i})

@@ -54,6 +54,44 @@ func rvTarget(s const *riscv64.State, r const *riscv64.RInst) u32 {
 	return 0xFFFFFFFF
 }
 
+// rvFill recognizes the loop that writes zeros, and runs it as one step. Register n counts
+// down, p goes up, c is the test:
+//
+//   at:  sltiu c, n, 1 ; beq c, zero, +8 ; jal zero, at+28
+//        sb zero, 0(p) ; addi p, p, 1 ; addi n, n, -1 ; jal zero, at
+//
+// For n == 0 the memory stays. Otherwise the n zeros from p on are one zero at p and n-1 from
+// p+1 on, which is what the loop does next. So the loop writes n zeros for every n.
+func (w *Checker) rvFill(s const *riscv64.State, at u32) bool {
+	if at+28 > s.CodeLen { return false }
+	k := usize(at / 4)
+	if k+7 > riscv64.MaxCode/4 { return false }
+	test := s.Sel[k]
+	skip := s.Sel[k+1]
+	out := s.Sel[k+2]
+	put := s.Sel[k+3]
+	up := s.Sel[k+4]
+	down := s.Sel[k+5]
+	back := s.Sel[k+6]
+	c := test.Rd
+	n := test.Rs1
+	p := put.Rs1
+	if c == 0 || n == 0 || p == 0 || c == n || c == p || n == p { return false }
+	for i := usize(1); i < 7; i++ { if s.Sel[k+i].Src != test.Src { return false } }
+	if test.Op != 0x13 || test.F3 != 3 || test.Fix != 0 || test.Imm != 1 { return false }
+	if skip.Op != 0x63 || skip.F3 != 0 || skip.Rs1 != c || skip.Rs2 != 0 || skip.Imm != 8 { return false }
+	if out.Op != 0x6F || out.Rd != 0 || rvTarget(s, &out) != at+28 { return false }
+	if put.Op != 0x23 || put.F3 != 0 || put.Rs2 != 0 || put.Imm != 0 { return false }
+	if up.Op != 0x13 || up.F3 != 0 || up.Fix != 0 || up.Rd != p || up.Rs1 != p || up.Imm != 1 { return false }
+	if down.Op != 0x13 || down.F3 != 0 || down.Fix != 0 || down.Rd != n || down.Rs1 != n || down.Imm != -1 { return false }
+	if back.Op != 0x6F || back.Rd != 0 || rvTarget(s, &back) != at { return false }
+	w.mem[1] = w.X.Fill(w.mem[1], w.reg[p], w.reg[n])
+	w.rvSet(p, w.X.Bin(TmAdd, w.reg[p], w.reg[n]))
+	w.rvSet(n, w.X.Num(0))
+	w.rvSet(c, w.X.Num(1))
+	return true
+}
+
 // rvRun runs selected instructions from `pos` to the end of the block, or to `stop`.
 func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u32, stop u32) {
 	at := pos
@@ -68,6 +106,7 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			if op == ir.OpSwitch || op == ir.OpReturn || op == ir.OpLongJmp { return }
 			continue
 		}
+		if src != 0 && m.Insts[src-1].Op == ir.OpZeroInit && r.Op == 0x13 && r.F3 == 3 && w.rvFill(s, at) { at += 28; continue }
 		at += 4
 		if r.Op == 0x33 || (r.Op == 0x13 && r.Fix == 0) {
 			if !w.rvAlu(r) { w.bad(BadLimit, src, 0, false) }

@@ -95,7 +95,7 @@ func TestIntegersInBothFiles(t *testing.T) {
 					r := tv.CheckRV64(&m, &rv)
 					if !r.OK || r.Open != 0 { wrong(t, "proof rv64", gr, c.Op, i, &r); return }
 					r = tv.CheckX64(&m, &xs, &xl)
-					if !r.OK || r.Open > 1 { wrong(t, "proof x64", gr, c.Op, i, &r); return }
+					if !r.OK || r.Open != 0 { wrong(t, "proof x64", gr, c.Op, i, &r); return }
 					if b := tval.CheckBytesRV64(&rv); !b.OK || b.Open != 0 { wrong(t, "bytes rv64", gr, c.Op, i, &r); return }
 					if b := tval.CheckBytesX64(&xs); !b.OK || b.Open != 0 { wrong(t, "bytes x64", gr, c.Op, i, &r); return }
 				}

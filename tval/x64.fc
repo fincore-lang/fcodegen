@@ -181,6 +181,12 @@ func (w *Checker) xRun(m const *ir.Module, s const *x64.State, f u32, from u32, 
 			w.xSet(x64.R11, w.X.Var())
 			w.mem[1] = mem
 			w.cmpA = 0
+		} else if op == x64.MOpRepStosb {
+			// rcx bytes from rdi on get the value of al; the direction flag is clear.
+			if !w.equal(w.X.Bin(TmAnd, w.reg[x64.RAX], w.X.Num(255)), w.X.Num(0), BadMemory, src, 0) { return }
+			w.mem[1] = w.X.Fill(w.mem[1], w.reg[x64.RDI], w.reg[x64.RCX])
+			w.xSet(x64.RDI, w.X.Bin(TmAdd, w.reg[x64.RDI], w.reg[x64.RCX]))
+			w.xSet(x64.RCX, w.X.Num(0))
 		} else if op == x64.MOpUd2 { w.event(1, Event{Kind: EvStop, Src: src}); return } else if op == x64.MOpRet {
 			w.event(1, Event{Kind: EvRet, A: w.reg[x64.RAX], B: w.mem[1], Src: src})
 			_ = w.equal(w.loadAt(m, w.reg[x64.RSP], 8), w.ra, BadFrame, src, 0)

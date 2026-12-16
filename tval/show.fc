@@ -8,14 +8,14 @@ import (
 func (x const *Terms) Show(t u32, depth u32, out []byte, n *usize) decreases(depth) {
 	if *n+64 > len(out) || t >= x.N { return }
 	q := x.T[t]
-	names := [24]string{"none", "v", "", "sym", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}
+	names := [25]string{"none", "v", "", "sym", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "fill"}
 	names[usize(TmAdd)] = "add"; names[usize(TmSub)] = "sub"; names[usize(TmMul)] = "mul"
 	names[usize(TmDivU)] = "divu"; names[usize(TmDivS)] = "divs"; names[usize(TmRemU)] = "remu"; names[usize(TmRemS)] = "rems"
 	names[usize(TmAnd)] = "and"; names[usize(TmOr)] = "or"; names[usize(TmXor)] = "xor"
 	names[usize(TmShl)] = "shl"; names[usize(TmShr)] = "shr"; names[usize(TmSar)] = "sar"
 	names[usize(TmEq)] = "eq"; names[usize(TmUlt)] = "ult"; names[usize(TmSlt)] = "slt"; names[usize(TmIte)] = "ite"
 	names[usize(TmSext)] = "sext"; names[usize(TmLoad)] = "load"; names[usize(TmStore)] = "store"; names[usize(TmSym)] = "sym"
-	if usize(q.Op) < 24 { ir.BufAppendStr(out, n, names[usize(q.Op)]) }
+	if usize(q.Op) < 25 { ir.BufAppendStr(out, n, names[usize(q.Op)]) }
 	if q.Op == TmVar || q.Op == TmConst || q.Op == TmSym {
 		k := u64(q.K)
 		if q.K < 0 { ir.BufAppendStr(out, n, "-"); k = 0 - k }
