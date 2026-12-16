@@ -6,7 +6,9 @@
 // that lead to it. There is no empty implementation.
 //
 // Primitives:
-//   console.put(stream, byte) effects [FileWrite]   stream 1 is the output, 2 the errors
+//   console.write(stream: u8, data: bytes, size: usize) effects [FileWrite]
+//       stream 1 is the output, 2 the errors
+//   process.exit(status: u8) effects [Exit]
 //
 // The bodies are not checked against their contracts: a profile is trusted.
 package profile pure
@@ -20,10 +22,12 @@ const (
 	LinuxX64  u8 = 1
 	LinuxRV64 u8 = 2
 
-	PrimNone       u8 = 0
-	PrimConsolePut u8 = 1
+	PrimNone         u8 = 0
+	PrimConsoleWrite u8 = 1
+	PrimExit         u8 = 2
 
-	ConsolePut = "console.put"
+	ConsoleWrite = "console.write"
+	ProcessExit  = "process.exit"
 )
 
 func Name(p u8) string {
@@ -37,7 +41,9 @@ func same(a const []byte, s string) bool { return ir.BytesEqStr(a, s) }
 // Kind identifies a primitive by its name and its parameter types.
 func Kind(g const *highmir.Graph, f u32) u8 {
 	q := g.Funcs[f]
-	if same(g.Name(f), ConsolePut) && q.ParamCount == 2 && q.Result == highmir.TNone && g.Erase(g.TypeOf(g.Param(f, 0))) == highmir.TU8 && g.Erase(g.TypeOf(g.Param(f, 1))) == highmir.TU8 && (q.Effects & highmir.EffFileWrite) != 0 { return PrimConsolePut }
+	if q.Result != highmir.TNone || q.ParamCount == 0 || g.Erase(g.TypeOf(g.Param(f, 0))) != highmir.TU8 { return PrimNone }
+	if same(g.Name(f), ConsoleWrite) && q.ParamCount == 3 && g.TypeOf(g.Param(f, 1)) == highmir.TBytes && g.TypeOf(g.Param(f, 2)) == highmir.TUsize && q.Effects == highmir.EffFileWrite { return PrimConsoleWrite }
+	if same(g.Name(f), ProcessExit) && q.ParamCount == 1 && q.Effects == highmir.EffExit { return PrimExit }
 	return PrimNone
 }
 
@@ -53,29 +59,37 @@ func Missing(p u8, g const *highmir.Graph) u32 {
 func Bind(p u8, g const *highmir.Graph, m *ir.Module) bool {
 	if Missing(p, g) != 0 { return false }
 	var write i64 = 1
-	if p == LinuxRV64 { write = 64 }
+	var exit i64 = 231 // exit_group
+	if p == LinuxRV64 { write = 64; exit = 94 }
 	for f := u32(0); f < g.FuncCount; f++ {
 		if !g.Funcs[f].Extern || m.Funcs[f].BlockCount != 0 { continue }
 		b := m.AddBlock(f, ir.HintNone)
 		if b == 0 { return false }
-		at := m.NewVal(m.Types.InternPtr(ir.TyU8, ir.AddrStack, true))
-		_ = m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: at, TypeID: ir.TyU8})
-		_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: at, B: m.FuncParamVal(f, 1)})
-		fd := m.NewVal(ir.TyI64)
-		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: fd, TypeID: ir.TyI64, A: m.FuncParamVal(f, 0)})
+		first := m.NewVal(ir.TyI64)
+		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: first, TypeID: ir.TyI64, A: m.FuncParamVal(f, 0)})
+		if Kind(g, f) == PrimExit {
+			args := [1]u32{first}
+			_ = system(m, b, exit, args[:])
+			_ = m.Emit(b, ir.Inst{Op: ir.OpUnreachable})
+			continue
+		}
 		ptr := m.NewVal(ir.TyI64)
-		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, Dst: ptr, TypeID: ir.TyI64, A: at})
-		one := m.EmitConstInt(b, ir.TyI64, 1)
-		nr := m.EmitConstInt(b, ir.TyI64, write)
-		start := m.ArgCount
-		_ = m.AddArg(fd)
-		_ = m.AddArg(ptr)
-		_ = m.AddArg(one)
-		r := m.NewVal(ir.TyI64)
-		_ = m.Emit(b, ir.Inst{Op: ir.OpSyscall, Dst: r, TypeID: ir.TyI64, A: nr, B: start, C: 3})
+		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, Dst: ptr, TypeID: ir.TyI64, A: m.FuncParamVal(f, 1)})
+		args := [3]u32{first, ptr, m.FuncParamVal(f, 2)}
+		_ = system(m, b, write, args[:])
 		m.EmitRet(b, 0)
 	}
 	return true
+}
+
+// system emits a call of the Linux kernel.
+func system(m *ir.Module, b u32, number i64, args const []u32) u32 {
+	nr := m.EmitConstInt(b, ir.TyI64, number)
+	start := m.ArgCount
+	for k := usize(0); k < len(args); k++ { _ = m.AddArg(args[k]) }
+	r := m.NewVal(ir.TyI64)
+	_ = m.Emit(b, ir.Inst{Op: ir.OpSyscall, Dst: r, TypeID: ir.TyI64, A: nr, B: start, C: u32(len(args))})
+	return r
 }
 
 // Expect gives the bytes that the recorded calls write, both streams in one order.
@@ -86,10 +100,12 @@ func Expect(g const *highmir.Graph, t const *highmir.Trace, out []byte) (usize, 
 		f := u32(t.W[at])
 		cnt := u32(t.W[at+1])
 		if f >= g.FuncCount || u64(at)+2+u64(cnt) > u64(t.N) { return 0, false }
-		if Kind(g, f) == PrimConsolePut {
-			if n >= len(out) { return 0, false }
-			out[n] = byte(t.W[at+3])
-			n++
+		if Kind(g, f) == PrimConsoleWrite && cnt >= 2 {
+			for k := u32(0); k < cnt-2; k++ {
+				if n >= len(out) { return 0, false }
+				out[n] = byte(t.W[at+4+k])
+				n++
+			}
 		}
 		at += 2 + cnt
 	}

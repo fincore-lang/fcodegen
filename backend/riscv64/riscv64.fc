@@ -26,16 +26,17 @@ const (
 	MaxData      usize = 65536
 	VMDataWindow usize = 65536
 	VMOutMax     usize = 65536
-	VMStackMax   usize = 262144
-	VMStackTop   u64   = 0x4FF00 // the window begins at 0x10000
+	VMStackMax   usize = 1048576
+	VMStackTop   u64   = 0x10FF00 // the window begins at 0x10000
 	MaxFrame     u32   = 1048576 // frame bytes per function (values + allocas)
 	CodeVaddr    u64   = 0x401000 // ELFBaseVaddr + ELFCodeOff: the VM runs code at the same addresses
 	TrapCode     i32   = 134      // exit status of OpUnreachable and a failed OpAssert
 
-	MaxCode   usize = 131072
-	MaxOut    usize = 262144
-	MaxLabels usize = 4096
-	MaxFixups usize = 8192
+	MaxFnVals usize = 65536 // values of one function
+	MaxCode   usize = 1048576 // a jump reaches 1 MiB
+	MaxOut    usize = 1179648
+	MaxLabels usize = 65536
+	MaxFixups usize = 131072
 
 	// RV64 registers
 	RZero u8 = 0
@@ -72,6 +73,7 @@ type State struct {
 	BlockPos   [ir.MaxBlocks]u32 // code offset of each block
 	OutBuf     [MaxOut]byte
 	OutLen     usize
+	Over       bool // a table is full: the code is not complete
 	Labels     [MaxLabels]u32
 	LabelBound [MaxLabels]bool
 	LabelCount u32
@@ -81,14 +83,14 @@ type State struct {
 	FixRs1     [MaxFixups]u8
 	FixCount   u32
 	FuncOff    [ir.MaxFuncs]u32
-	ValOff     [8192]u32
+	ValOff     [MaxFnVals]u32
 	ValBase    u32
 	NeedRegion  bool
 	RegionBytes u32 // arena capacity in bytes (without the 16-byte header)
 	Data          [MaxData]byte // initial bytes of the data segment at DataVaddr
 	DataLen       u32
 	GlobOff       [2048]u32 // offset of each global in Data
-	ValExtra      [8192]u32 // wider frame slot than the value type (fields, multi-result calls)
+	ValExtra      [MaxFnVals]u32 // wider frame slot than the value type (fields, multi-result calls)
 	CurFunc       u32 // function and fMIR op being compiled; after a failed CompileModule
 	CurOp         u8  // they name what the backend could not lower
 	// Frame of each function: FrameSize = 16 (ra, environment) + FrameValues + FrameAllocas + padding
@@ -104,6 +106,7 @@ func (s *State) Reset() {
 	s.CodeLen = 0
 	s.CurSrc = 0
 	s.OutLen = 0
+	s.Over = false
 	s.LabelCount = 1
 	s.FixCount = 0
 	s.NeedRegion = false
@@ -125,7 +128,7 @@ func (s *State) emit32(w u32) {
 }
 
 func (s *State) newLabel() u32 {
-	if usize(s.LabelCount) >= MaxLabels { return 0 }
+	if usize(s.LabelCount) >= MaxLabels { s.Over = true; return 0 }
 	id := s.LabelCount
 	s.LabelCount++
 	s.LabelBound[id] = false
@@ -146,7 +149,7 @@ func (s *State) addFix(kind u8, target u32, rs1 u8) {
 		s.FixKind[s.FixCount] = kind
 		s.FixRs1[s.FixCount] = rs1
 		s.FixCount++
-	}
+	} else { s.Over = true }
 }
 
 // RV64IM instruction encoders
@@ -196,7 +199,7 @@ type RInst struct {
 
 func (s *State) sel(r RInst) {
 	r.Src = s.CurSrc
-	if usize(s.CodeLen)+4 <= MaxCode { s.Sel[s.CodeLen/4] = r }
+	if usize(s.CodeLen)+4 <= MaxCode { s.Sel[s.CodeLen/4] = r } else { s.Over = true }
 	s.emit32(encode(r))
 }
 
@@ -322,7 +325,7 @@ func (s *State) loadImm(rd u8, val i64) {
 func (s const *State) offOf(v u32) i32 {
 	if v < s.ValBase { return 16 }
 	idx := usize(v - s.ValBase)
-	if idx >= 8192 { return 16 }
+	if idx >= MaxFnVals { return 16 }
 	return i32(s.ValOff[idx])
 }
 
@@ -450,6 +453,46 @@ func (s *State) loadArgWords(m const *ir.Module, start u32, n u32) bool {
 	return true
 }
 
+// argWords counts the words of the arguments.
+func (s const *State) argWords(m const *ir.Module, start u32, n u32) u32 {
+	var words u32 = 0
+	for k := u32(0); k < n; k++ { words += s.slotBytes(m, m.Args[start+k]) / 8 }
+	return words
+}
+
+// OutBytes is the stack of a call for the words above 8, a multiple of 16.
+func OutBytes(words u32) i32 {
+	if words <= 8 { return 0 }
+	return i32(((words-8)*8 + 15) & ^u32(15))
+}
+
+// passArgs puts the first 8 words into a0..a7 and the rest on the stack, the ninth word at sp.
+// Then sp is lower by the returned number of bytes until the call is over.
+func (s *State) passArgs(m const *ir.Module, start u32, n u32) i32 {
+	down := OutBytes(s.argWords(m, start, n))
+	if down != 0 { s.addi(RSP, RSP, -down) }
+	var word u32 = 0
+	for k := u32(0); k < n && down != 0; k++ {
+		av := m.Args[start+k]
+		for w := u32(0); w < s.slotBytes(m, av); w += 8 {
+			if word >= 8 {
+				s.ld(RT0, RSP, down+s.offOf(av)+i32(w))
+				s.sd(RT0, RSP, i32((word-8)*8))
+			}
+			word++
+		}
+	}
+	word = 0
+	for k := u32(0); k < n && word < 8; k++ {
+		av := m.Args[start+k]
+		for w := u32(0); w < s.slotBytes(m, av) && word < 8; w += 8 {
+			s.ld(RA0+u8(word), RSP, down+s.offOf(av)+i32(w))
+			word++
+		}
+	}
+	return down
+}
+
 // storeResultWords stores a0..a(n-1) into the words of dst after a call.
 func (s *State) storeResultWords(m const *ir.Module, dst u32) {
 	if dst == 0 { return }
@@ -490,14 +533,14 @@ func (s *State) emitByteLoop(copyBytes bool) {
 // when v holds several words (see ValExtra).
 func (s const *State) slotBytes(m const *ir.Module, v u32) u32 {
 	n := valSlotBytes(m, v)
-	if v >= s.ValBase && usize(v-s.ValBase) < 8192 && s.ValExtra[usize(v-s.ValBase)] > n {
+	if v >= s.ValBase && usize(v-s.ValBase) < MaxFnVals && s.ValExtra[usize(v-s.ValBase)] > n {
 		return s.ValExtra[usize(v-s.ValBase)]
 	}
 	return n
 }
 
 func (s *State) growSlot(v u32, n u32) {
-	if v >= s.ValBase && usize(v-s.ValBase) < 8192 && s.ValExtra[usize(v-s.ValBase)] < n {
+	if v >= s.ValBase && usize(v-s.ValBase) < MaxFnVals && s.ValExtra[usize(v-s.ValBase)] < n {
 		s.ValExtra[usize(v-s.ValBase)] = (n + 7) & ^u32(7)
 	}
 }
@@ -694,9 +737,9 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			}
 		}
 		if minV > maxV { minV = 1 }
-		if maxV >= minV && maxV-minV >= 8192 { return false }
+		if maxV >= minV && usize(maxV-minV) >= MaxFnVals { return false }
 		s.ValBase = minV
-		for v := minV; v <= maxV && usize(v-minV) < 8192; v++ { s.ValExtra[usize(v-minV)] = 0 }
+		for v := minV; v <= maxV && usize(v-minV) < MaxFnVals; v++ { s.ValExtra[usize(v-minV)] = 0 }
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -711,7 +754,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		}
 		// [SP+0] = saved RA, [SP+8] = closure environment (OpClosureEnv)
 		var curOff u32 = 16
-		for v := minV; v <= maxV && usize(v-minV) < 8192; v++ {
+		for v := minV; v <= maxV && usize(v-minV) < MaxFnVals; v++ {
 			s.ValOff[usize(v-minV)] = curOff
 			curOff += s.slotBytes(m, v)
 		}
@@ -724,20 +767,27 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		s.FrameValues[fi] = curOff - 16
 		s.FrameAllocas[fi] = u32(extra)
 
-		var blkLbl [4096]u32
-		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 4096; rel++ {
-			blkLbl[rel] = s.newLabel()
-		}
+		// The labels of the blocks are consecutive numbers.
+		blkLbl := s.LabelCount
+		for rel := u32(0); rel < fn.BlockCount; rel++ { _ = s.newLabel() }
+		if s.Over { return false }
 
 		// Prologue: ADDI sp, sp, -frameSz; SD ra, 0(sp)
 		s.addi(RSP, RSP, -frameSz)
 		s.sd(RRA, RSP, 0)
 		s.sd(RENV, RSP, 8)
 		var preg u8 = RA0
+		var above i32 = 0
 		for pi := u32(0); pi < fn.ParamCount; pi++ {
 			pv := m.ParamVals[fn.ParamStart+pi]
 			for w := u32(0); w < s.slotBytes(m, pv); w += 8 {
-				if preg > RA7 { return false }
+				if preg > RA7 {
+					// The caller put the other words above this frame.
+					s.ld(RT0, RSP, frameSz+above)
+					s.sd(RT0, RSP, s.offOf(pv)+i32(w))
+					above += 8
+					continue
+				}
 				s.sd(preg, RSP, s.offOf(pv)+i32(w))
 				preg++
 			}
@@ -745,7 +795,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
-			if usize(rel) < 4096 { s.bindLabel(blkLbl[rel]) }
+			s.bindLabel(blkLbl+rel)
 			if usize(fn.BlockStart+rel) < ir.MaxBlocks { s.BlockPos[fn.BlockStart+rel] = s.CodeLen }
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
@@ -784,15 +834,16 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.ld(RT0, RSP, s.offOf(ins.A)+moff)
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCallIndirect {
-					if !s.loadArgWords(m, ins.B, ins.C) { return false }
+					down := s.passArgs(m, ins.B, ins.C)
 					// A closure is {fnPtr, envPtr}; a plain function pointer has no environment.
-					s.ld(RT0, RSP, s.offOf(ins.A))
+					s.ld(RT0, RSP, down+s.offOf(ins.A))
 					if s.slotBytes(m, ins.A) >= 16 {
-						s.ld(RENV, RSP, s.offOf(ins.A)+8)
+						s.ld(RENV, RSP, down+s.offOf(ins.A)+8)
 					} else {
 						s.mv(RENV, RZero)
 					}
 					s.jalr(RRA, RT0)
+					if down != 0 { s.addi(RSP, RSP, down) }
 					s.storeResultWords(m, ins.Dst)
 				} else if op == ir.OpContStart {
 					if ins.Aux != 1 { return false }
@@ -1003,10 +1054,10 @@ func CompileModule(m const *ir.Module, s *State) bool {
 						s.ld(RT1, RSP, s.offOf(caseVal))
 						s.sub(RT1, RT0, RT1)
 						s.sltiu(RT1, RT1, 1)
-						if usize(crel) < 4096 { s.bnezLbl(RT1, blkLbl[crel]) }
+						s.bnezLbl(RT1, blkLbl+crel)
 					}
 					drel := ins.B - fn.BlockStart
-					if usize(drel) < 4096 { s.jLbl(blkLbl[drel]) }
+					s.jLbl(blkLbl+drel)
 				} else if op == ir.OpBinary {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					s.ld(RT1, RSP, s.offOf(ins.B))
@@ -1049,8 +1100,9 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					}
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCall {
-					if !s.loadArgWords(m, ins.B, ins.C) { return false }
+					down := s.passArgs(m, ins.B, ins.C)
 					s.addFix(FixCall, ins.A, 0); s.selFix(0x6F)
+					if down != 0 { s.addi(RSP, RSP, down) }
 					s.storeResultWords(m, ins.Dst)
 				} else if op == ir.OpSyscall {
 					// Linux: the number in a7, up to 6 arguments from a0, the result in a0.
@@ -1061,13 +1113,13 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
 				} else if op == ir.OpBr {
 					trel := ins.A - fn.BlockStart
-					if usize(trel) < 4096 { s.addFix(FixJAL, blkLbl[trel], 0); s.selFix(0x6F) }
+					s.addFix(FixJAL, blkLbl+trel, 0); s.selFix(0x6F)
 				} else if op == ir.OpCondBr {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					trel := ins.B - fn.BlockStart
 					frel := ins.C - fn.BlockStart
-					if usize(trel) < 4096 { s.bnezLbl(RT0, blkLbl[trel]) }
-					if usize(frel) < 4096 { s.addFix(FixJAL, blkLbl[frel], 0); s.selFix(0x6F) }
+					s.bnezLbl(RT0, blkLbl+trel)
+					s.addFix(FixJAL, blkLbl+frel, 0); s.selFix(0x6F)
 				} else if op == ir.OpReturn {
 					if ins.Aux == 1 && ins.A != 0 {
 						var rr u8 = RA0
@@ -1109,6 +1161,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 
 // patch fills the distances of jumps, calls and addresses.
 func (s *State) patch() bool {
+	if s.Over { return false }
 	for i := u32(0); i < s.FixCount; i++ {
 		pos := s.FixPos[i]
 		var target u32 = 0
@@ -1122,6 +1175,7 @@ func (s *State) patch() bool {
 		}
 		delta := i32(target) - i32(pos)
 		var inst u32 = 0
+		if s.FixKind[i] == FixBNE && (delta < -4096 || delta > 4094) { return false }
 		if s.FixKind[i] == FixAddr {
 			// AUIPC rd, hi20; ADDI rd, rd, lo12 (pc-relative function address)
 			rd := s.FixRs1[i]
@@ -1272,7 +1326,7 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 		f7 := (w >> 25) & 0x7F
 
 		if w == 0x00000073 { // ECALL: _start's exit
-			if vm.X[RA7] == 93 { return i64(vm.X[RA0]), true }
+			if vm.X[RA7] == 93 || vm.X[RA7] == 94 { return i64(vm.X[RA0]), true }
 			if vm.X[RA7] != 64 || vm.X[RA0] > 2 { return 0, false } // only write to the console
 			n := vm.X[RA2]
 			for k := u64(0); k < n && k < u64(VMOutMax); k++ {

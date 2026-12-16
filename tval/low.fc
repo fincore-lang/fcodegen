@@ -27,13 +27,18 @@ import (
 const (
 	RV64 u8 = 1
 	X64  u8 = 2
+
+	maxPassed u32 = 64 // arguments of a call
+	maxNest u32 = 3000 // of an expression over several blocks; a deeper value is unknown
 	Pass u8 = 3 // Low-MIR before and after a pass
 
-	maxFnVals   usize = 8192
-	maxFnBlocks usize = 1024
-	maxEvents   usize = 256
-	maxArgs     usize = 1024
-	maxSlots    usize = 2048
+	maxFnVals   usize = 65536
+	maxFnBlocks usize = 8192
+	maxEvents   usize = 8192
+	maxArgs     usize = 8192
+	maxEdges    usize = 65536
+	maxSlots    usize = 32768
+	slotHash    usize = 65536
 
 	EvTrap  u8 = 1 // A = condition that avoids the trap
 	EvCall  u8 = 2 // K = function or sysCall, A = memory, args
@@ -107,6 +112,15 @@ type slotVal struct {
 }
 
 type Checker struct {
+	slotPos   [slotHash]u32 // last slot with this hash, plus 1
+	slotPrev  [maxSlots]u32
+	ownHead   [slotHash]u32 // values by the hash of their slot, plus 1
+	ownNext   [maxFnVals]u32
+	before    [maxFnBlocks]u32 // list of edges into a block, plus 1
+	edgeFrom  [maxEdges]u32
+	edgeNext  [maxEdges]u32
+	LeftTerm  u32 // the two terms of the first difference, see Show
+	RightTerm u32
 	X     Terms
 	Rep   Report
 	arch  u8
@@ -127,7 +141,8 @@ type Checker struct {
 	found   [maxFnVals]u32
 	env     [ir.MaxVals]u32
 	envAt   [ir.MaxVals]u32 // block and side
-	liveIn  [maxFnVals][maxFnBlocks / 64]u64
+	liveIn  [maxFnBlocks][maxFnVals / 64]u64 // for each block the values that it needs at its start
+	liveEnd [maxFnVals / 64]u64 // see ends
 	alloc   [ir.MaxInsts]i32
 	result  [ir.MaxInsts]u32 // unknown result and memory after an instruction
 	after   [ir.MaxInsts]u32
@@ -172,6 +187,8 @@ func (w *Checker) equal(a u32, b u32, what u8, inst u32, v u32) bool {
 	r := w.X.Same(a, b)
 	if r == SameTerm { w.Rep.ByTerm++; return true }
 	if r == SameProof { w.Rep.ByProof++; return true }
+	w.LeftTerm = a
+	w.RightTerm = b
 	w.bad(what, inst, v, r == Differs)
 	return false
 }
@@ -259,7 +276,7 @@ func hasRule(m const *ir.Module, ins const *ir.Inst) bool {
 	}
 	if op == ir.OpReturn { return ins.Aux == 0 || (ins.Aux == 1 && !wide(m, ins.A)) }
 	if op == ir.OpCall {
-		if ins.Aux > 1 || m.Funcs[ins.A].CallConv == 1 || ins.C > 6 { return false }
+		if ins.Aux > 1 || m.Funcs[ins.A].CallConv == 1 || ins.C > maxPassed { return false }
 		for k := u32(0); k < ins.C; k++ { if wide(m, m.Args[ins.B+k]) { return false } }
 		return true
 	}
@@ -360,8 +377,8 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 			continue
 		}
 		w.Rep.Insts++
-		if isPure(op, ins.Aux) { w.set(ins.Dst, w.pure(m, i, &ins, 48)); continue }
-		a := w.read(m, ins.A, 48)
+		if isPure(op, ins.Aux) { w.set(ins.Dst, w.pure(m, i, &ins, maxNest)); continue }
+		a := w.read(m, ins.A, maxNest)
 		if op == ir.OpLoad {
 			n, s := scalarInfo(m, ins.TypeID)
 			t := w.X.Load(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.B))), u32(n/8))
@@ -369,13 +386,13 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 			w.set(ins.Dst, t)
 		} else if op == ir.OpStore {
 			n, _ := scalarInfo(m, ins.TypeID)
-			w.mem[side] = w.X.Store(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.C))), w.read(m, ins.B, 48), u32(n/8))
+			w.mem[side] = w.X.Store(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.C))), w.read(m, ins.B, maxNest), u32(n/8))
 		} else if op == ir.OpAssert {
 			if w.arch != RV64 && (ins.ProofFlags&ir.PFDischarged) != 0 { w.Rep.Trusted++; continue }
 			w.event(side, Event{Kind: EvTrap, A: w.X.IsTrue(a), Src: i})
 		} else if op == ir.OpCall {
 			e := Event{Kind: EvCall, K: ins.A, A: w.mem[side], First: u32(w.argN[side]), Count: ins.C, Src: i}
-			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], 48)) }
+			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], maxNest)) }
 			w.event(side, e)
 			r, mem := w.unknown(i)
 			w.set(ins.Dst, r)
@@ -384,7 +401,7 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 			// The system can read and write all memory. Its number is the first argument.
 			e := Event{Kind: EvCall, K: sysCall, A: w.mem[side], First: u32(w.argN[side]), Count: ins.C + 1, Src: i}
 			w.arg(side, a)
-			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], 48)) }
+			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], maxNest)) }
 			w.event(side, e)
 			r, mem := w.unknown(i)
 			w.set(ins.Dst, r)
@@ -401,7 +418,7 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 	}
 }
 
-func (w const *Checker) liveAt(v u32, rel u32) bool { return (w.liveIn[w.index[v]-1][rel/64] & (u64(1) << u64(rel%64))) != 0 }
+func (w const *Checker) liveAt(v u32, rel u32) bool { i := w.index[v] - 1; return (w.liveIn[rel][i/64] & (u64(1) << u64(i%64))) != 0 }
 
 // uses calls mark for each operand; `k` selects the operand, 0xFFFFFFFF = no more.
 func operand(m const *ir.Module, ins const *ir.Inst, k u32) u32 {
@@ -432,7 +449,8 @@ func (w *Checker) prepare(m const *ir.Module, f u32) bool {
 	w.fn = f
 	w.X.Reset()
 	fn := m.Funcs[f]
-	if usize(fn.BlockCount) > maxFnBlocks { return false }
+	if usize(fn.BlockCount) > maxFnBlocks || !w.edges(m, fn) { return false }
+	for r := usize(0); r < maxFnBlocks && u32(r) < fn.BlockCount; r++ { for q := usize(0); q < maxFnVals/64; q++ { w.liveIn[r][q] = 0 } }
 	w.valN = 0
 	for i := usize(0); i < ir.MaxVals && u32(i) < m.ValCount; i++ { w.index[i] = 0; w.envAt[i] = 0; w.term[0][i] = 0; w.term[1][i] = 0; w.plain[i] = 0 }
 	w.base = w.X.Var()
@@ -492,24 +510,40 @@ func (w *Checker) value(v u32, def u32) bool {
 	if w.index[v] != 0 { return false } // not SSA
 	if w.valN >= maxFnVals { return false }
 	w.vals[w.valN] = v
-	for k := usize(0); k < maxFnBlocks/64; k++ { w.liveIn[w.valN][k] = 0 }
 	w.valN++
 	w.index[v] = u32(w.valN)
 	w.def[v] = def
 	return true
 }
 
-func targetOf(m const *ir.Module, b u32, to u32) bool {
+// successor returns block `k` that block `b` can go to, 0 = no more.
+func successor(m const *ir.Module, b u32, k u32) u32 {
 	blk := m.Blocks[b]
-	if blk.InstCount == 0 { return false }
+	if blk.InstCount == 0 { return 0 }
 	t := m.Insts[blk.InstStart+blk.InstCount-1]
-	if t.Op == ir.OpBr { return t.A == to }
-	if t.Op == ir.OpCondBr { return t.B == to || t.C == to }
-	if t.Op == ir.OpSwitch {
-		if t.B == to { return true }
-		for k := u32(0); k < u32(t.Aux); k++ { if m.Args[t.C+k*2+1] == to { return true } }
+	if t.Op == ir.OpBr && k == 0 { return t.A }
+	if t.Op == ir.OpCondBr { if k == 0 { return t.B }; if k == 1 { return t.C } }
+	if t.Op == ir.OpSwitch { if k == 0 { return t.B }; if k <= u32(t.Aux) { return m.Args[t.C+(k-1)*2+1] } }
+	return 0
+}
+
+// edges lists the predecessors of every block of `fn`.
+func (w *Checker) edges(m const *ir.Module, fn ir.Func) bool {
+	for r := usize(0); r < maxFnBlocks && u32(r) < fn.BlockCount; r++ { w.before[r] = 0 }
+	var n u32 = 0
+	for p := u32(0); p < fn.BlockCount; p++ {
+		for k := u32(0); k < 65536; k++ {
+			to := successor(m, fn.BlockStart+p, k)
+			if to == 0 { break }
+			if to < fn.BlockStart || to >= fn.BlockStart+fn.BlockCount { continue }
+			if usize(n) >= maxEdges { return false }
+			w.edgeFrom[n] = p
+			w.edgeNext[n] = w.before[to-fn.BlockStart]
+			n++
+			w.before[to-fn.BlockStart] = n
+		}
 	}
-	return false
+	return true
 }
 
 // reach marks `v` live at the start of block `rel` and of all blocks between its definition
@@ -522,21 +556,41 @@ func (w *Checker) reach(m const *ir.Module, fn ir.Func, v u32, rel u32) {
 	for step := usize(0); step <= maxFnBlocks && n > 0; step++ {
 		n--
 		r := work[n]
-		if (w.liveIn[row][r/64] & (u64(1) << u64(r%64))) != 0 { continue }
-		w.liveIn[row][r/64] |= u64(1) << u64(r%64)
-		for p := u32(0); p < fn.BlockCount; p++ {
-			if !targetOf(m, fn.BlockStart+p, fn.BlockStart+r) { continue }
+		if (w.liveIn[r][row/64] & (u64(1) << u64(row%64))) != 0 { continue }
+		w.liveIn[r][row/64] |= u64(1) << u64(row%64)
+		at := w.before[r]
+		for e := usize(0); e < maxEdges && at != 0; e++ {
+			p := w.edgeFrom[at-1]
+			at = w.edgeNext[at-1]
 			blk := m.Blocks[fn.BlockStart+p]
 			d := w.def[v]
 			if d > blk.InstStart && d <= blk.InstStart+blk.InstCount { continue }
-			if (w.liveIn[row][p/64]&(u64(1)<<u64(p%64))) == 0 && n < maxFnBlocks { work[n] = p; n++ }
+			if (w.liveIn[p][row/64]&(u64(1)<<u64(row%64))) == 0 && n < maxFnBlocks { work[n] = p; n++ }
 		}
 	}
 }
 
-func (w const *Checker) liveOut(m const *ir.Module, fn ir.Func, v u32, rel u32) bool {
-	for r := u32(0); r < fn.BlockCount; r++ { if w.liveAt(v, r) && targetOf(m, fn.BlockStart+rel, fn.BlockStart+r) { return true } }
-	return false
+// ends collects the values that a later block needs after block `rel`.
+func (w *Checker) ends(m const *ir.Module, fn ir.Func, rel u32) {
+	words := w.valN/64 + 1
+	for q := usize(0); q < words && q < maxFnVals/64; q++ { w.liveEnd[q] = 0 }
+	for k := u32(0); k < 65536; k++ {
+		to := successor(m, fn.BlockStart+rel, k)
+		if to == 0 { break }
+		if to < fn.BlockStart || to >= fn.BlockStart+fn.BlockCount { continue }
+		for q := usize(0); q < words && q < maxFnVals/64; q++ { w.liveEnd[q] |= w.liveIn[to-fn.BlockStart][q] }
+	}
+}
+
+// nextLive returns the first value from number `i` on that `ends` found, or valN.
+func (w const *Checker) nextLive(i usize) usize {
+	for step := usize(0); step < maxFnVals+64 && i < w.valN; step++ {
+		word := w.liveEnd[i/64] >> u64(i%64)
+		if word == 0 { i = (i/64 + 1) * 64; continue }
+		if (word & 1) != 0 { return i }
+		i++
+	}
+	return w.valN
 }
 
 // start puts both sides at the beginning of block `b`.
@@ -547,22 +601,52 @@ func (w *Checker) start(b u32) {
 	w.memIn = w.X.Var()
 	w.mem[0] = w.memIn
 	w.mem[1] = w.memIn
-	w.slotN = 0
+	w.clearSlots()
 	w.lost = false
 	w.cmpA = 0
 	for i := usize(0); i < 32; i++ { w.reg[i] = w.X.Var(); w.low8[i] = 0 }
 }
 
 // slotAt reads a frame slot of the machine.
+func hashDisp(disp i32) usize { return usize(u32(disp)>>3) & (slotHash - 1) }
+
+// findSlot returns the entry of a slot in this block, plus 1.
+func (w const *Checker) findSlot(disp i32) u32 {
+	at := w.slotPos[hashDisp(disp)]
+	for step := usize(0); step < maxSlots && at != 0; step++ {
+		if w.slots[at-1].disp == disp { return at }
+		at = w.slotPrev[at-1]
+	}
+	return 0
+}
+
+// clearSlots forgets the slots of the last block.
+func (w *Checker) clearSlots() {
+	for i := usize(0); i < w.slotN && i < maxSlots; i++ { w.slotPos[hashDisp(w.slots[i].disp)] = 0 }
+	w.slotN = 0
+}
+
+// indexSlots lists the values of every slot. Call it when the slots of a function are known.
+func (w *Checker) indexSlots() {
+	for i := usize(0); i < slotHash; i++ { w.ownHead[i] = 0 }
+	for i := w.valN; i > 0; i-- {
+		h := hashDisp(w.slot[w.vals[i-1]])
+		w.ownNext[i-1] = w.ownHead[h]
+		w.ownHead[h] = u32(i)
+	}
+}
+
 func (w *Checker) slotAt(m const *ir.Module, disp i32) u32 {
-	for i := w.slotN; i > 0; i-- { if w.slots[i-1].disp == disp { return w.slots[i-1].t } }
+	if i := w.findSlot(disp); i != 0 { return w.slots[i-1].t }
 	var t u32 = 0
 	if w.arch == RV64 { if disp == 0 { t = w.ra } else if disp == 8 { t = w.closure } } else if disp == 0 { t = w.oldBase } else if disp == 8 { t = w.ra } else if w.envSlot != 0 && disp == w.envSlot { t = w.closure }
 	if t == 0 && w.blk != 0 {
 		rel := w.blk - m.Funcs[w.fn].BlockStart
-		for i := usize(0); i < w.valN && t == 0; i++ {
-			v := w.vals[i]
-			if w.has[v] && w.slot[v] == disp && !wide(m, v) && w.liveAt(v, rel) { t = w.outside(m, v, 48) }
+		at := w.ownHead[hashDisp(disp)]
+		for i := usize(0); i < w.valN && at != 0 && t == 0; i++ {
+			v := w.vals[at-1]
+			at = w.ownNext[at-1]
+			if w.has[v] && w.slot[v] == disp && !wide(m, v) && w.liveAt(v, rel) { t = w.outside(m, v, maxNest) }
 		}
 	}
 	if t == 0 { t = w.X.Var() }
@@ -571,10 +655,13 @@ func (w *Checker) slotAt(m const *ir.Module, disp i32) u32 {
 }
 
 func (w *Checker) slotSet(disp i32, t u32) {
-	for i := usize(0); i < w.slotN; i++ { if w.slots[i].disp == disp { w.slots[i].t = t; return } }
+	if i := w.findSlot(disp); i != 0 { w.slots[i-1].t = t; return }
 	if w.slotN >= maxSlots { w.bad(BadLimit, 0, 0, false); return }
 	w.slots[w.slotN] = slotVal{disp: disp, t: t}
+	h := hashDisp(disp)
+	w.slotPrev[w.slotN] = w.slotPos[h]
 	w.slotN++
+	w.slotPos[h] = u32(w.slotN)
 }
 
 // place splits an address into a frame slot, or memory. Stack objects are memory.
@@ -610,7 +697,7 @@ func (w *Checker) forget(m const *ir.Module, i u32, direct bool) {
 		v := operand(m, &ins, q)
 		if v == 0xFFFFFFFF { break }
 		if v == 0 || v >= m.ValCount || w.index[v] == 0 || !w.has[v] || wide(m, v) { continue }
-		t := w.read(m, v, 48)
+		t := w.read(m, v, maxNest)
 		found := false
 		if direct && q == 0 { found = w.reg[0] == t } // lower.fc stores every result from rax
 		if !found && !w.equal(t, w.slotAt(m, w.slot[v]), BadValue, i, v) { return }
@@ -666,10 +753,11 @@ func (w *Checker) compareBlock(m const *ir.Module, b u32) {
 	if !w.compareEvents(m, b) { return }
 	w.side = 0
 	fn := m.Funcs[w.fn]
-	for i := usize(0); i < w.valN; i++ {
+	w.ends(m, fn, b-fn.BlockStart)
+	for i := w.nextLive(0); i < w.valN; i = w.nextLive(i + 1) {
 		v := w.vals[i]
-		if !w.has[v] || wide(m, v) || !w.liveOut(m, fn, v, b-fn.BlockStart) { continue }
-		if !w.equal(w.read(m, v, 48), w.slotAt(m, w.slot[v]), BadValue, w.def[v], v) { return }
+		if !w.has[v] || wide(m, v) { continue }
+		if !w.equal(w.read(m, v, maxNest), w.slotAt(m, w.slot[v]), BadValue, w.def[v], v) { return }
 	}
 	// Saved registers stay in their slots.
 	if w.arch == RV64 {
@@ -678,6 +766,20 @@ func (w *Checker) compareBlock(m const *ir.Module, b u32) {
 }
 
 // params: after the prologue the parameters are in their slots.
+// passed records a call: the arguments in registers, then those on the stack at `sp`. The
+// callee can change its arguments on the stack.
+func (w *Checker) passed(m const *ir.Module, src u32, target u32, regs const []u32, sp u32) {
+	ins := m.Insts[src-1]
+	e := Event{Kind: EvCall, K: target, A: w.mem[1], First: u32(w.argN[1]), Count: ins.C, Src: src}
+	for k := u32(0); k < ins.C && k < maxPassed; k++ {
+		if usize(k) < len(regs) { w.arg(1, regs[k]); continue }
+		at := w.X.Bin(TmAdd, sp, w.X.Num(i64(k-u32(len(regs)))*8))
+		w.arg(1, w.loadAt(m, at, 8))
+		w.storeAt(at, w.X.Var(), 8)
+	}
+	w.event(1, e)
+}
+
 func (w *Checker) params(m const *ir.Module, regs const []u32) {
 	fn := m.Funcs[w.fn]
 	for k := u32(0); k < fn.ParamCount && usize(k) < len(regs); k++ {
@@ -732,16 +834,17 @@ func (w *Checker) CheckPass(old const *ir.Module, m const *ir.Module) Report {
 			insts := w.Rep.Insts
 			trusted := w.Rep.Trusted
 			w.lowBlock(old, b, 0)
-			for i := usize(0); i < w.valN; i++ { if w.liveOut(m, fn, w.vals[i], b-fn.BlockStart) { w.found[i] = w.read(old, w.vals[i], 48) } }
+			w.ends(m, fn, b-fn.BlockStart)
+			for i := w.nextLive(0); i < w.valN; i = w.nextLive(i + 1) { w.found[i] = w.read(old, w.vals[i], maxNest) }
 			w.Rep.Open = open
 			w.Rep.Insts = insts
 			w.Rep.Trusted = trusted
 			w.lowBlock(m, b, 1)
 			w.compareEvents(m, b)
-			for i := usize(0); i < w.valN && w.Rep.OK; i++ {
+			for i := w.nextLive(0); i < w.valN && w.Rep.OK; i = w.nextLive(i + 1) {
 				v := w.vals[i]
-				if wide(m, v) || !w.liveOut(m, fn, v, b-fn.BlockStart) { continue }
-				_ = w.equal(w.found[i], w.read(m, v, 48), BadValue, w.def[v], v)
+				if wide(m, v) { continue }
+				_ = w.equal(w.found[i], w.read(m, v, maxNest), BadValue, w.def[v], v)
 			}
 			w.Rep.Blocks++
 			if w.X.Full { w.bad(BadLimit, 0, 0, false) }

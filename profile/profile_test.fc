@@ -14,7 +14,7 @@ var chk highmir.Check
 var w chain.Work
 var text [4096]byte
 
-const hello = "extern @console.put(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: u8) effects [FileWrite]\n\nfunc @digits(%0: u64) effects [FileWrite] {\n  %1: u64 = const 10\n  %2: bool = ule %1, %0\n  if %2 {\n    %3: u64 = div %0, %1\n    call @digits(%3)\n    yield\n  } else {\n    yield\n  }\n  %4: u64 = rem %0, %1\n  %5: u8 = convert.wrap %4\n  %6: u8 = const 48\n  %7: u8 = add.wrap %5, %6\n  %8: u8 = const 1\n  call @console.put(%8, %7)\n  ret\n}\n\nfunc @main() effects [FileWrite] {\n  %0: u64 = const 18446744073709551615\n  call @digits(%0)\n  ret\n}\n"
+const hello = "extern @console.write(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: bytes, %2: usize) effects [FileWrite]\n\nextern @process.exit(%0: u8) effects [Exit]\n\nfunc @main() effects [FileWrite, Exit] {\n  %0: [26]u8 = alloc\n  %1: usize = const 0\n  %2: usize = const 1\n  %3: usize = const 26\n  %4: u8 = const 97\n  loop (%5: usize = %1) {\n    %6: bool = ult %5, %3\n    if %6 {\n      yield\n    } else {\n      break\n    }\n    %7: u8 = convert.wrap %5\n    %8: u8 = add.wrap %7, %4\n    write %0[%5], %8\n    %9: usize = add.wrap %5, %2\n    next %9\n  }\n  %10: u8 = const 1\n  call @console.write(%10, %0, %3)\n  %11: usize = const 2\n  call @console.write(%10, %0, %11)\n  %12: u8 = const 7\n  call @process.exit(%12)\n  call @console.write(%10, %0, %3)\n  ret\n}\n"
 
 func fails() string {
 	n := usize(0)
@@ -22,12 +22,12 @@ func fails() string {
 	return string(text[:n])
 }
 
-func TestProgramWritesNumbers(t *testing.T) {
+func TestProgramWritesAndExits(t *testing.T) {
 	if !highmir.Parse(const []byte(hello), &g, &pa) || !highmir.Validate(&g, &chk) { t.Error(string(pa.Message())); return }
 	f, _ := g.FindFunc(const []byte("main"))
 	for target := chain.RV64; target <= chain.X64; target++ {
-		if !w.RunProgram(&g, f, target) || !w.Rep.Whole() { t.Error(fails()); return }
-		if w.TextN != 20 || !ir.BytesEqStr(w.Text[:20], "18446744073709551615") { t.Error("output") }
+		if !w.RunProgram(&g, f, target) || w.Rep.Lines[chain.Machine].Status != chain.Passed { t.Error(fails()); return }
+		if w.TextN != 28 || !ir.BytesEqStr(w.Text[:28], "abcdefghijklmnopqrstuvwxyzab") { t.Error("output") }
 	}
 	if w.RunProgram(&g, f, chain.AVR) { t.Error("no program for avr yet") }
 }

@@ -1,0 +1,64 @@
+package tval_test with Globals
+
+// Calls with more arguments than registers.
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/tval"
+	"github.com/fincore-lang/fmir/ir"
+	"std/testing"
+)
+
+var code [16384]byte
+
+// manyArgs writes f(p0, ..., p[n-1]) = p0 + 3*(p1 + 3*(...)) and a function that calls it.
+func manyArgs(n u32) usize {
+	k := usize(0)
+	ir.BufAppendStr(code[:], &k, "func @root(%0: u32, %1: u32) -> u32 {\n  %2: u32 = const 7\n")
+	for i := u32(3); i < n+3; i++ {
+		ir.BufAppendStr(code[:], &k, "  %"); ir.BufAppendU64(code[:], &k, u64(i))
+		ir.BufAppendStr(code[:], &k, ": u32 = add.wrap %"); ir.BufAppendU64(code[:], &k, u64(i-1))
+		ir.BufAppendStr(code[:], &k, ", %"); ir.BufAppendU64(code[:], &k, u64(i%2))
+		ir.BufAppendStr(code[:], &k, "\n")
+	}
+	ir.BufAppendStr(code[:], &k, "  %"); ir.BufAppendU64(code[:], &k, u64(n+3)); ir.BufAppendStr(code[:], &k, ": u32 = call @f(")
+	for i := u32(0); i < n; i++ { if i > 0 { ir.BufAppendStr(code[:], &k, ", ") }; ir.BufAppendStr(code[:], &k, "%"); ir.BufAppendU64(code[:], &k, u64(i+3)) }
+	ir.BufAppendStr(code[:], &k, ")\n  ret %"); ir.BufAppendU64(code[:], &k, u64(n+3)); ir.BufAppendStr(code[:], &k, "\n}\n\nfunc @f(")
+	for i := u32(0); i < n; i++ { if i > 0 { ir.BufAppendStr(code[:], &k, ", ") }; ir.BufAppendStr(code[:], &k, "%"); ir.BufAppendU64(code[:], &k, u64(i)); ir.BufAppendStr(code[:], &k, ": u32") }
+	ir.BufAppendStr(code[:], &k, ") -> u32 {\n  %"); ir.BufAppendU64(code[:], &k, u64(n)); ir.BufAppendStr(code[:], &k, ": u32 = const 3\n")
+	at := n + 1
+	last := n - 1
+	for i := n - 1; i > 0; i-- {
+		ir.BufAppendStr(code[:], &k, "  %"); ir.BufAppendU64(code[:], &k, u64(at)); ir.BufAppendStr(code[:], &k, ": u32 = mul.wrap %"); ir.BufAppendU64(code[:], &k, u64(last)); ir.BufAppendStr(code[:], &k, ", %"); ir.BufAppendU64(code[:], &k, u64(n))
+		ir.BufAppendStr(code[:], &k, "\n  %"); ir.BufAppendU64(code[:], &k, u64(at+1)); ir.BufAppendStr(code[:], &k, ": u32 = add.wrap %"); ir.BufAppendU64(code[:], &k, u64(at)); ir.BufAppendStr(code[:], &k, ", %"); ir.BufAppendU64(code[:], &k, u64(i-1)); ir.BufAppendStr(code[:], &k, "\n")
+		last = at + 1
+		at += 2
+	}
+	ir.BufAppendStr(code[:], &k, "  ret %"); ir.BufAppendU64(code[:], &k, u64(last)); ir.BufAppendStr(code[:], &k, "\n}\n")
+	return k
+}
+
+func TestCallsWithManyArguments(t *testing.T) {
+	sizes := [8]u32{5, 6, 7, 8, 9, 10, 17, 40}
+	for q := usize(0); q < 8; q++ {
+		n := manyArgs(sizes[q])
+		if !withMain(string(code[:n]), "root", 5, 11) { t.Error("text"); return }
+		want := evalResult()
+		if want < 1000 || !riscv64.CompileModule(&m, &rv) || !x64.CompileModule(&m, &xs, &xl, false) { t.Error("compile"); return }
+		r := tv.CheckRV64(&m, &rv)
+		if !r.OK || r.Open != 0 { say(t, "rv64", &r); return }
+		r = tv.CheckX64(&m, &xs, &xl)
+		if !r.OK || r.Open != 0 { say(t, "x64", &r); return }
+		if rvResult() != want || xResult() != want { differs(t, "many arguments", "", sizes[q], 0, want, rvResult()); return }
+	}
+	// Two arguments on the stack change places.
+	n := manyArgs(12)
+	if !withMain(string(code[:n]), "root", 5, 11) || !riscv64.CompileModule(&m, &rv) || !x64.CompileModule(&m, &xs, &xl, false) { t.Error("compile"); return }
+	var found u32 = 0
+	for i := u32(0); i < rv.CodeLen/4 && found == 0; i++ { if p := &rv.Sel[i]; p.Src != 0 && m.Insts[p.Src-1].Op == ir.OpCall && p.Op == 0x23 && p.Rs1 == riscv64.RSP && p.Imm == 8 { p.Imm = 16; found = 1 } }
+	if r := tv.CheckRV64(&m, &rv); found == 0 || r.OK || r.Bad != tval.BadCall { say(t, "rv64 stack argument", &r) }
+	found = 0
+	for i := u32(0); i < xs.MInstCount && found == 0; i++ { if p := &xs.MInsts[i]; xs.MSrc[i] != 0 && m.Insts[xs.MSrc[i]-1].Op == ir.OpCall && p.DstK == x64.MKMem && p.DstR == x64.RSP && p.Disp == 8 { p.Disp = 16; found = 1 } }
+	if r := tv.CheckX64(&m, &xs, &xl); found == 0 || r.OK || r.Bad != tval.BadCall { say(t, "x64 stack argument", &r) }
+}

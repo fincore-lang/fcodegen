@@ -106,9 +106,9 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			w.event(1, Event{Kind: EvJump, K: b, Src: src})
 			return
 		} else if r.Op == 0x6F && r.Fix == riscv64.FixCall && src != 0 {
-			e := Event{Kind: EvCall, K: r.Target, A: w.mem[1], First: u32(w.argN[1]), Count: 8, Src: src}
-			for k := usize(0); k < 8; k++ { w.arg(1, w.reg[usize(riscv64.RA0)+k]) }
-			w.event(1, e)
+			var regs [8]u32
+			for k := usize(0); k < 8; k++ { regs[k] = w.reg[usize(riscv64.RA0)+k] }
+			w.passed(m, src, r.Target, regs[:], w.reg[riscv64.RSP])
 			res, mem := w.unknown(src-1)
 			for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
 			w.reg[riscv64.RA0] = res
@@ -126,7 +126,7 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			_ = w.equal(w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), w.ra, BadFrame, src, 0)
 			_ = w.equal(w.reg[riscv64.RSP], w.X.Bin(TmAdd, w.base, w.X.Num(i64(s.FrameSize[f]))), BadFrame, src, 0)
 			return
-		} else if rvTrap(s, at-4) { w.event(1, Event{Kind: EvStop, Src: src}); return } else { w.bad(BadLimit, src, 0, false); return }
+		} else if r.Op == 0x73 && at >= 12 && rvTrap(s, at-12) { w.event(1, Event{Kind: EvStop, Src: src}); return } else { w.bad(BadLimit, src, 0, false); return }
 	}
 }
 
@@ -149,8 +149,10 @@ func (w *Checker) CheckRV64(m const *ir.Module, s const *riscv64.State) Report {
 		w.frameHi = i32(s.FrameSize[f])
 		if !stackObjects(w, m, f, w.frameLo, false) { w.bad(BadFrame, 0, 0, true); break }
 		if !w.rvSlots(m, f) { w.bad(BadFrame, 0, 0, true); break }
+		w.indexSlots()
 		w.start(0)
-		var args [8]u32
+		var args [maxPassed]u32
+		if fn.ParamCount > maxPassed { w.bad(BadLimit, 0, 0, false); break }
 		for k := usize(0); k < 8; k++ { args[k] = w.X.Var(); w.reg[usize(riscv64.RA0)+k] = args[k] }
 		w.reg[0] = w.X.Num(0)
 		w.reg[riscv64.RRA] = w.ra
@@ -159,6 +161,7 @@ func (w *Checker) CheckRV64(m const *ir.Module, s const *riscv64.State) Report {
 		w.reg[riscv64.RSP] = w.X.Bin(TmAdd, w.base, w.X.Num(i64(s.FrameSize[f])))
 		w.rvRun(m, s, f, s.FuncOff[f], s.BlockPos[fn.BlockStart])
 		if !w.equal(w.reg[riscv64.RSP], w.base, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 0), w.ra, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 8), w.closure, BadFrame, 0, 0) || !w.equal(w.mem[1], w.memIn, BadFrame, 0, 0) { break }
+		for k := u32(8); k < fn.ParamCount && k < maxPassed; k++ { args[k] = w.slotAt(m, i32(s.FrameSize[f]+(k-8)*8)) }
 		w.params(m, args[:])
 		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount && w.Rep.OK; b++ {
 			w.start(b)

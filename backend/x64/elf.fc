@@ -411,7 +411,7 @@ func LinkELF64DynamicBlobs(s *State, m const *ir.Module, blobs const []byte, out
 }
 
 func linkELF64DynamicCore(s *State, m const *ir.Module, blobs const []byte, extOut []byte, useExt bool) (usize, bool) {
-	if s.CodeOver || s.RoOver {
+	if s.CodeOver || s.RoOver || usize(s.FixupCount) >= MaxFixups {
 		return 0, false
 	}
 	s.AddDynNeeded(const []byte("libc.so.6"))
@@ -686,7 +686,7 @@ func LinkELF64WithSymbolsBlobs(s *State, m const *ir.Module, blobs const []byte,
 }
 
 func linkELF64StaticCore(s *State, m const *ir.Module, blobs const []byte, extOut []byte, useExt bool) (usize, bool) {
-	if s.CodeOver || s.RoOver {
+	if s.CodeOver || s.RoOver || usize(s.FixupCount) >= MaxFixups {
 		return 0, false
 	}
 	roBaseForBlobs := s.RoBaseForExtBlobs()

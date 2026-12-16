@@ -544,6 +544,7 @@ func (s const *State) TotalRoLen() u32 {
 
 func (s *State) NewLabel() u32 {
 	if usize(s.LabelCount) >= MaxLabels {
+		s.CodeOver = true
 		return 0
 	}
 	id := s.LabelCount
@@ -558,6 +559,8 @@ func (s *State) EmitM(ins MInst) {
 		s.MInsts[s.MInstCount] = ins
 		s.MSrc[s.MInstCount] = s.CurSrc
 		s.MInstCount++
+	} else {
+		s.CodeOver = true
 	}
 }
 

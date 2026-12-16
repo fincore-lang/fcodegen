@@ -66,7 +66,7 @@ func (w *DepthWork) DepthsOf(m const *ir.Module, frames const *[ir.MaxFuncs]u32,
 					if i.Op == ir.OpCall {
 						if !w.done[i.A] { ready = false; break }
 						if w.deep[i.A] == NoBound { ready = false; break }
-						d = w.deep[i.A] + call
+						d = w.deep[i.A] + call + above(m, &i, call)
 					} else if i.Op == ir.OpContStart || i.Op == ir.OpContResume || (i.Op == ir.OpContYield && i.Aux == 1) || (call > 0 && (i.Op == ir.OpRegionEnter || i.Op == ir.OpRegionAlloc || i.Op == ir.OpRegionExit)) { d = leaf } else if i.Op == ir.OpCallIndirect { ready = false; break }
 					if d > below { below = d }
 				}
@@ -75,6 +75,20 @@ func (w *DepthWork) DepthsOf(m const *ir.Module, frames const *[ir.MaxFuncs]u32,
 		}
 		if !changed { return }
 	}
+}
+
+// above is the stack for the argument words that do not fit in registers: 6 on x86-64, 8 on
+// RV64.
+func above(m const *ir.Module, i const *ir.Inst, call u32) u32 {
+	var regs u32 = 8
+	if call > 0 { regs = 6 }
+	var words u32 = 0
+	for k := u32(0); k < i.C; k++ {
+		n := m.Types.SizeOf(m.ValType[m.Args[i.B+k]])
+		if n > 8 && n <= 64 { words += (n + 7) / 8 } else { words++ }
+	}
+	if words <= regs { return 0 }
+	return ((words-regs)*8 + 15) & ^u32(15)
 }
 
 func (w const *DepthWork) Of(f u32) u32 { return w.deep[f] }

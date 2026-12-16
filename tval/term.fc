@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	MaxTerms  usize = 65536
-	termHash  usize = 131072
+	MaxTerms  usize = 1048576
+	termHash  usize = 2097152
 	maxBlasted usize = 512
 
 	TmVar   u8 = 1 // K = number
@@ -65,6 +65,8 @@ type Terms struct {
 	T     [MaxTerms]Term
 	N     u32
 	hash  [termHash]u32
+	home  [MaxTerms]u32 // place in hash
+	ready bool // the tables were cleared once
 	Full  bool
 	fresh i64
 	// Solver
@@ -76,19 +78,28 @@ type Terms struct {
 	at       [MaxTerms]u32 // term -> list+1
 	bits     [maxBlasted][64]u32
 	one      u32
-	deep     bool
+	pairs    [pairHash]pair // answers of align
+	asked    u32
+	visits   u32
 	Budget   u32
 	Proofs   u32 // certificates that the checker accepted
 	CertBytes u32
 }
 
 func (x *Terms) Reset() {
+	// Only the places that the last function used.
+	if x.ready {
+		for i := usize(1); i < usize(x.N) && i < MaxTerms; i++ { x.hash[x.home[i]] = 0; x.at[i] = 0 }
+	} else {
+		for i := usize(0); i < termHash; i++ { x.hash[i] = 0 }
+		for i := usize(0); i < MaxTerms; i++ { x.at[i] = 0 }
+		x.ready = true
+	}
 	x.N = 1
 	x.Full = false
 	x.fresh = 1
 	x.T[0] = Term{}
-	for i := usize(0); i < termHash; i++ { x.hash[i] = 0 }
-	for i := usize(0); i < MaxTerms; i++ { x.at[i] = 0 }
+	for i := usize(0); i < pairHash; i++ { x.pairs[i] = pair{} }
 	if x.Budget == 0 { x.Budget = 20000 }
 }
 
@@ -106,6 +117,7 @@ func (x *Terms) put(t Term) u32 {
 	if usize(x.N) >= MaxTerms-1 { x.Full = true; return 1 }
 	x.T[x.N] = t
 	x.hash[s] = x.N
+	x.home[x.N] = u32(s)
 	x.N++
 	return x.N - 1
 }
@@ -173,6 +185,8 @@ func (x *Terms) Bin(op u8, a u32, b u32) u32 {
 		if p.Op == TmAdd && x.isNum(p.B) { return x.Bin2(TmAdd, p.A, x.Num(x.T[p.B].K+k)) }
 	}
 	if op == TmMul && num { if k == 0 { return b }; if k == 1 { return a } }
+	if (op == TmDivU || op == TmDivS) && num && k == 1 { return a }
+	if (op == TmRemU || op == TmRemS) && num && k == 1 { return x.Num(0) }
 	if op == TmMul && num && (u64(k)&(u64(k)-1)) == 0 {
 		// A product with 2^n is a shift, and the solver knows shifts.
 		op = TmShl
@@ -232,7 +246,22 @@ func (x *Terms) Bin2(op u8, a u32, b u32) u32 {
 	q := x.T[b]
 	if p.Op == TmConst && q.Op == TmConst { if v, ok := Eval(op, u64(p.K), u64(q.K)); ok { return x.Num(i64(v)) } }
 	if q.Op == TmConst && q.K == 0 && (op == TmAdd || op == TmXor || op == TmOr) { return a }
+	if op == TmAdd && q.Op == TmConst && p.Op == TmAdd && x.isNum(p.B) {
+		b = x.Num(x.T[p.B].K + q.K)
+		if x.T[b].K == 0 { return p.A }
+		a = p.A
+		p = x.T[a]
+		q = x.T[b]
+	}
 	if op == TmEq && a == b { return x.Num(1) }
+	// The same forms as in Bin: a + k == m is a == m - k, and a - b == 0 is a == b.
+	if op == TmEq && q.Op == TmConst && p.Op == TmAdd && x.isNum(p.B) { return x.put(Term{Op: TmEq, Bits: 1, A: p.A, B: x.Num(q.K - x.T[p.B].K)}) }
+	if op == TmEq && q.Op == TmConst && q.K == 0 && p.Op == TmSub {
+		a = p.A
+		b = p.B
+		if a > b { c := a; a = b; b = c }
+		return x.put(Term{Op: TmEq, Bits: 1, A: a, B: b})
+	}
 	if op == TmAnd && q.Op == TmConst && (u64(q.K)&(u64(q.K)+1)) == 0 && p.Bits <= q.Bits { return a }
 	if op == TmXor && q.Op == TmConst && p.Op == TmXor && x.isNum(p.B) {
 		c := x.Num(x.T[p.B].K ^ q.K)
@@ -333,8 +362,7 @@ func opaque(x const *Terms, t const *Term) bool {
 
 // isFunction: an opaque operation on numbers. Equal operands give equal results, and the
 // formula says this for every pair of them.
-// With x.deep this includes loads and stores: a memory is then a number without a meaning.
-func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && (x.deep || (t.Op != TmLoad && t.Op != TmStore)) }
+func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && t.Op != TmLoad && t.Op != TmStore }
 
 func (x *Terms) sameBits(a const *[64]u32, b const *[64]u32) u32 {
 	e := x.one
@@ -348,12 +376,11 @@ func (x *Terms) congruence(i usize) {
 	if !isFunction(x, &q) { return }
 	for j := usize(0); j < i; j++ {
 		p := x.T[x.list[j]]
-		if p.Op != q.Op || p.K != q.K { continue }
+		if p.Op != q.Op { continue }
 		ea := x.sameBits(&x.bits[x.at[p.A]-1], &x.bits[x.at[q.A]-1])
 		if ea == x.zero() { continue }
 		eb := x.sameBits(&x.bits[x.at[p.B]-1], &x.bits[x.at[q.B]-1])
 		if eb == x.zero() { continue }
-		if q.Op == TmStore { eb = x.and2(eb, x.sameBits(&x.bits[x.at[p.C]-1], &x.bits[x.at[q.C]-1])) }
 		x.F.Add3(cnf.Not(ea), cnf.Not(eb), x.sameBits(&x.bits[j], &x.bits[i]))
 	}
 }
@@ -429,46 +456,59 @@ const (
 	Differs    u8 = 3 // the solver found values that make them different
 	NotDecided u8 = 4
 
-	deepBudget u32 = 500
+	pairHash   usize = 8192
+	maxAlign   u32 = 4000 // also the stores of one block
+	maxVisits  u32 = 200000
+	maxAsked   u32 = 200 // questions for one comparison
+	partBudget u32 = 300
 )
 
-// sameStores compares two memories store by store: the same order, and equal addresses and
-// values. Each question is small. A false answer says nothing.
-func (x *Terms) sameStores(a u32, b u32) bool {
-	x.deep = false
-	for step := u32(0); step < 64 && a != b; step++ {
-		p := x.T[a]
-		q := x.T[b]
-		if p.Op != TmStore || q.Op != TmStore || p.K != q.K { return false }
-		if p.B != q.B && x.decide(p.B, q.B) != SameProof { return false }
-		if p.C != q.C && x.decide(p.C, q.C) != SameProof { return false }
-		a = p.A
-		b = q.A
+// pair is an answer of align for two terms.
+type pair struct {
+	a   u32
+	b   u32
+	yes bool
+}
+
+// align compares two terms from the top: the same operation with equal parts is equal. Only
+// where the forms differ it asks the solver, so a question has the size of the difference and
+// not of the program. Memories are compared store by store in this way. A false answer says
+// nothing about the terms.
+func (x *Terms) align(a u32, b u32, depth u32) bool decreases(depth) {
+	if a == b { return true }
+	x.visits++
+	if depth == 0 || x.visits > maxVisits { return false }
+	if a > b { c := a; a = b; b = c }
+	s := usize((u64(a)*0x9E3779B97F4A7C15 ^ u64(b)*0xD6E8FEB86659FD93)>>40) & (pairHash - 1)
+	if x.pairs[s].a == a && x.pairs[s].b == b { return x.pairs[s].yes }
+	p := x.T[a]
+	q := x.T[b]
+	yes := false
+	if p.Op == q.Op && p.K == q.K && p.Op != TmVar && p.Op != TmConst && p.Op != TmSym {
+		yes = x.align(p.A, q.A, depth-1) && x.align(p.B, q.B, depth-1) && x.align(p.C, q.C, depth-1)
+		sym := p.Op == TmAdd || p.Op == TmMul || p.Op == TmAnd || p.Op == TmOr || p.Op == TmXor || p.Op == TmEq
+		if !yes && sym { yes = x.align(p.A, q.B, depth-1) && x.align(p.B, q.A, depth-1) }
 	}
-	return a == b
+	// The solver knows nothing more about two memories.
+	if !yes && p.Op != TmStore && q.Op != TmStore && x.asked < maxAsked {
+		x.asked++
+		most := x.Budget
+		if most > partBudget { x.Budget = partBudget }
+		yes = x.decide(a, b) == SameProof
+		x.Budget = most
+	}
+	x.pairs[s] = pair{a: a, b: b, yes: yes}
+	return yes
 }
 
 // Same decides whether two terms are equal for all values.
 func (x *Terms) Same(a u32, b u32) u8 {
 	if x.Full { return NotDecided }
 	if a == b { return SameTerm }
-	x.deep = false
-	if x.sameStores(a, b) { return SameProof }
-	r := x.decide(a, b)
-	if r != Differs { return r }
-	// Only a comparison with at least two loads or stores can gain from the rule for memory.
-	var uses u32 = 0
-	for i := usize(0); i < x.listN && i < maxBlasted; i++ { if op := x.T[x.list[i]].Op; op == TmLoad || op == TmStore { uses++ } }
-	if uses < 2 { return r }
-	// Without the rule for memory a difference can be only a missing proof.
-	x.deep = true
-	most := x.Budget
-	if most > deepBudget { x.Budget = deepBudget }
-	r = x.decide(a, b)
-	x.Budget = most
-	// The first answer stays when the second question is too large.
-	if r == NotDecided { return Differs }
-	return r
+	x.asked = 0
+	x.visits = 0
+	if x.align(a, b, maxAlign) { return SameProof }
+	return x.decide(a, b)
 }
 
 func (x *Terms) decide(a u32, b u32) u8 {

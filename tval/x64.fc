@@ -162,9 +162,9 @@ func (w *Checker) xRun(m const *ir.Module, s const *x64.State, f u32, from u32, 
 			return
 		} else if op == x64.MOpCall && src != 0 {
 			order := [6]u8{x64.RDI, x64.RSI, x64.RDX, x64.RCX, x64.R8, x64.R9}
-			e := Event{Kind: EvCall, K: u32(in.Imm), A: w.mem[1], First: u32(w.argN[1]), Count: 6, Src: src}
-			for k := usize(0); k < 6; k++ { w.arg(1, w.reg[order[k]]) }
-			w.event(1, e)
+			var regs [6]u32
+			for k := usize(0); k < 6; k++ { regs[k] = w.reg[order[k]] }
+			w.passed(m, src, u32(in.Imm), regs[:], w.reg[x64.RSP])
 			res, mem := w.unknown(src-1)
 			for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.xSet(u8(k), w.X.Var()) } }
 			w.xSet(x64.RAX, res)
@@ -221,8 +221,10 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 			}
 			if w.has[v] && (w.slot[v] >= 0 || w.slot[v] < w.frameHi) { w.bad(BadFrame, w.def[v], v, true) }
 		}
+		w.indexSlots()
 		w.start(0)
-		var args [6]u32
+		var args [maxPassed]u32
+		if fn.ParamCount > maxPassed { w.bad(BadLimit, 0, 0, false); break }
 		order := [6]u8{x64.RDI, x64.RSI, x64.RDX, x64.RCX, x64.R8, x64.R9}
 		for k := usize(0); k < 6; k++ { args[k] = w.X.Var(); w.reg[order[k]] = args[k] }
 		w.reg[x64.RSP] = w.X.Bin(TmAdd, w.base, w.X.Num(8))
@@ -232,6 +234,7 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 		w.xRun(m, s, f, s.FuncM[f], s.BlockM[fn.BlockStart]-1)
 		want := w.X.Bin(TmAdd, w.base, w.X.Num(-i64(s.FrameSize[f])))
 		if !w.equal(w.reg[x64.RBP], w.base, BadFrame, 0, 0) || !w.equal(w.reg[x64.RSP], want, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 0), w.oldBase, BadFrame, 0, 0) || !w.equal(w.mem[1], w.memIn, BadFrame, 0, 0) { break }
+		for k := u32(6); k < fn.ParamCount && k < maxPassed; k++ { args[k] = w.slotAt(m, i32(16+(k-6)*8)) }
 		w.params(m, args[:])
 		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount && w.Rep.OK; b++ {
 			w.start(b)

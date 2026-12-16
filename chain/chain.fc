@@ -398,15 +398,16 @@ func (w *Work) RunProgram(g const *highmir.Graph, f u32, target u8) bool {
 	if !build(g, f, in, true, &w.Lw, &w.M) { low.fail(WhyLower, 0); return false }
 	o := w.It.Run(g, f, none[:0], ProgramSteps)
 	t := &w.It.Out
-	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap { o = w.Mc.Run(g, f, none[:0], ProgramSteps); t = &w.Mc.Mem.Out }
-	known := o.Status == highmir.RunOk || o.Status == highmir.RunTrap
+	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap && o.Status != highmir.RunExit { o = w.Mc.Run(g, f, none[:0], ProgramSteps); t = &w.Mc.Mem.Out }
+	known := o.Status == highmir.RunOk || o.Status == highmir.RunTrap || o.Status == highmir.RunExit
 	var want i64 = 0
+	if o.Status == highmir.RunExit { want = i64(o.Value) }
 	if o.Status == highmir.RunTrap { want = 134 }
 	if known {
 		n, fits := profile.Expect(g, t, w.Text[:])
 		w.TextN = n
 		l := w.Vm.Run(&w.M, u32(w.M.EntryFunc), const []i64(w.Vm.Vals[:0]), MachineSteps)
-		if !l.OK && l.TrapCode == 5 { known = false } else if l.OK != (want == 0) || (l.Trap && l.TrapCode != 3) { low.fail(WhyEval, 0); return false } else if !w.sameCalls(t) { low.fail(WhyOutput, 0); return false }
+		if !l.OK && l.TrapCode == 5 { known = false } else if l.OK != (o.Status != highmir.RunTrap) || (l.Trap && l.TrapCode != 3) || l.Exited != (o.Status == highmir.RunExit) || (l.Exited && l.IntVal != want) { low.fail(WhyEval, 0); return false } else if !w.sameCalls(t) { low.fail(WhyOutput, 0); return false }
 		if !fits { known = false }
 	}
 	if known { low.Status = Passed; low.Count = 1 } else { low.Status = Stops; low.Why = WhyLimit }
