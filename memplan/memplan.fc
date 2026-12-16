@@ -1,0 +1,104 @@
+// Memory plans against RV64 machine code (`memplan/memplan.fc`), stages A5.5 and A5.6.
+//
+// The planner knows the objects. Only the backend knows the rest of a frame: saved registers,
+// one slot for each value, control slots and padding. Fit plans, compiles and measures; if the
+// measured stack is over the limit, it plans again with the measured sizes. It accepts only a
+// program whose measured memory fits.
+//
+// Account compares the plan with the machine code. Each byte belongs to exactly one part, so
+// the parts must give the size of each frame and of each segment.
+package memplan pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const (
+	MaxRounds u32 = 6
+	SavedBytes u32 = 16 // ra and the closure environment
+
+	FitOk      u8 = 1
+	FitRefused u8 = 2 // no plan fits; see Planner.Report
+	FitFailed  u8 = 3 // lowering or code generation failed
+	FitAccount u8 = 4 // the parts do not give the measured sizes
+	FitRounds  u8 = 5
+)
+
+type FrameParts struct {
+	Size    u32
+	Values  u32 // spill slots
+	Control u32 // slots of if, loop and counters
+	Objects u32
+	Padding u32
+}
+
+type Physical struct {
+	Frames [highmir.MaxFuncs]FrameParts
+	Leaf   u32 // deepest frames of the pool functions
+	Stack  u64 // below the caller of the root
+	Arena  u64 // with the header of the region
+	Static u64 // data segment
+	Rounds u32
+}
+
+func Target() highverify.Target {
+	t := highverify.DefaultTarget()
+	t.ArenaPage = 4096
+	t.ArenaHead = riscv64.RegionHdr
+	t.ArenaUnit = 16
+	return t
+}
+
+// Account fills `out` from the compiled module and checks every sum.
+func Account(g const *highmir.Graph, x const *highverify.Analysis, p *highverify.Planner, plan const *highmir.Plan, lw const *highmir.Lowering, s const *riscv64.State, out *Physical) bool {
+	var frames [highmir.MaxFuncs]u64
+	for f := u32(0); f < g.FuncCount; f++ {
+		q := FrameParts{Size: s.FrameSize[f], Values: s.FrameValues[f], Control: lw.FrameSlots[f], Objects: lw.FrameObjects[f]}
+		sum := SavedBytes + q.Values + q.Control + q.Objects
+		if q.Control+q.Objects != s.FrameAllocas[f] || q.Size < sum || q.Size-sum > 15 { return false }
+		q.Padding = q.Size - sum
+		out.Frames[f] = q
+		frames[f] = u64(q.Size)
+	}
+	out.Leaf = 0
+	if plan.PoolBytes > 0 {
+		out.Leaf = s.FrameSize[lw.Drop()] + s.FrameSize[lw.Free()]
+		if s.FrameSize[lw.Take()] > out.Leaf { out.Leaf = s.FrameSize[lw.Take()] }
+		if s.FrameSize[lw.Retain()] > out.Leaf { out.Leaf = s.FrameSize[lw.Retain()] }
+	}
+	out.Stack = p.StackOf(g, x, &frames)
+	if out.Stack != highverify.Endless { out.Stack += u64(out.Leaf) }
+	out.Arena = 0
+	if s.NeedRegion {
+		if s.RegionBytes < plan.ArenaBytes { return false }
+		out.Arena = u64(s.RegionBytes) + u64(riscv64.RegionHdr)
+	}
+	out.Static = u64(s.DataLen)
+	return out.Arena == p.Best.Arena && out.Static == p.Best.Static
+}
+
+// Fit finds a plan for `root` whose machine code fits the target. `x` has the analysis of the
+// graph. The module has no entry function yet.
+func Fit(g const *highmir.Graph, x *highverify.Analysis, root u32, t const *highverify.Target, p *highverify.Planner, plan *highmir.Plan, m *ir.Module, lw *highmir.Lowering, s *riscv64.State, out *Physical) u8 {
+	for f := usize(0); f < highmir.MaxFuncs; f++ { p.Base[f] = 0 }
+	p.Leaf = 0
+	for round := u32(1); round <= MaxRounds; round++ {
+		out.Rounds = round
+		if !p.Choose(g, x, root, t) { return FitRefused }
+		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, plan, m, lw, "planned") || !riscv64.CompileModule(m, s) { return FitFailed }
+		if !Account(g, x, p, plan, lw, s, out) { return FitAccount }
+		total := out.Stack + out.Arena + out.Static
+		if out.Stack == highverify.Endless { total = out.Stack }
+		if out.Stack <= t.Stack && total <= t.Total { return FitOk }
+		// The sizes only grow, so a plan that was refused once does not come back.
+		for f := u32(0); f < g.FuncCount; f++ {
+			rest := out.Frames[f].Size - out.Frames[f].Objects
+			if rest > p.Base[f] { p.Base[f] = rest }
+		}
+		if out.Leaf > p.Leaf { p.Leaf = out.Leaf }
+	}
+	return FitRounds
+}

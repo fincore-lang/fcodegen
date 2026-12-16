@@ -439,3 +439,18 @@ func TestAtomicsAndMultiResult(t *testing.T) {
 		t.Error("RV64VM atomics and multi-result checksum expected 203")
 	}
 }
+
+func TestConstantsOfAllWidths(t *testing.T) {
+	vals := [18]i64{0, 2047, 2048, -2048, -2049, 0x7FFFF7FF, 0x7FFFF800, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, -0x80000000, -0x80000001, 0xFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF, -0x7FFFFFFFFFFFFFFF, 0x123456789ABCDEF0, -0x123456789ABCDEF, 0x800000000800}
+	var none [1]u32
+	for i := usize(0); i < 18; i++ {
+		m.Reset("const", ir.LayoutX64())
+		f := m.AddFunc("main", none[:0], ir.TyI64)
+		m.EntryFunc = i32(f)
+		b := m.AddBlock(f, ir.HintNone)
+		m.EmitRet(b, m.EmitConstInt(b, ir.TyI64, vals[i]))
+		if !riscv64.CompileModule(&m, &st) { t.Error("compile") }
+		got, ok := rvm.ExecStart(&st, 1000)
+		if !ok || got != vals[i] { t.Error("a constant is loaded wrong") }
+	}
+}

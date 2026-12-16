@@ -1,0 +1,159 @@
+package memplan_test with Globals
+
+// Stages A5.5 and A5.6: one program in the High-MIR interpreter, EvalVM and RV64 code, for
+// every place, and the planned memory against the measured memory.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/memplan"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var pa highmir.Parser
+var it highmir.Interp
+var an highverify.Analysis
+var pn highverify.Planner
+var plan highmir.Plan
+var m ir.Module
+var ssa ir.SSAWork
+var lw highmir.Lowering
+var st riscv64.State
+var rvm riscv64.RV64VM
+var vm eval.VM
+var ph memplan.Physical
+
+const base i64 = 1000
+
+// addMain appends main() { return base + root(a) } and returns its number.
+func addMain(root u32, a u32) u32 {
+	var none [1]u32
+	f := m.AddFunc("main", none[:0], ir.TyI64)
+	m.EntryFunc = i32(f)
+	b := m.AddBlock(f, ir.HintNone)
+	args := [1]u32{m.EmitConstInt(b, ir.TyU8, i64(a))}
+	r := m.EmitCall(b, root, args[:], ir.TyU8)
+	w := m.NewVal(ir.TyI64)
+	_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: r})
+	m.EmitRet(b, m.EmitBin(b, ir.BinAdd, ir.TyI64, w, m.EmitConstInt(b, ir.TyI64, base)))
+	return f
+}
+
+func load(t *testing.T, code string) bool {
+	if !highmir.Parse(const []byte(code), &g, &pa) { t.Error(string(pa.Message())); return false }
+	if !an.Run(&g, 0, 20000) { t.Error("run"); return false }
+	return true
+}
+
+// runs compares the three executions for argument `a`. It returns the bytes of stack that
+// the root used.
+func runs(t *testing.T, a u32) u64 {
+	if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return 0 }
+	main := addMain(0, a)
+	vr, _ := ir.ValidateModuleStrict(&m, &ssa)
+	if !vr.OK { t.Error("strict SSA"); return 0 }
+	args := [1]u64{u64(a)}
+	h := it.Run(&g, 0, args[:], 100000)
+	var none [1]i64
+	l := vm.Run(&m, main, none[:0], 20000000)
+	if !riscv64.CompileModule(&m, &st) { t.Error("rv64"); return 0 }
+	code, done := rvm.ExecStart(&st, 50000000)
+	if !done { t.Error("the machine code did not end"); return 0 }
+	if h.Status == highmir.RunTrap {
+		if !l.Trap || l.TrapCode != 3 || code != 134 { t.Error("trap") }
+	} else if h.Status != highmir.RunOk || !l.OK || l.IntVal != base+i64(h.Value) || code != l.IntVal { t.Error("three executions differ") }
+	return riscv64.VMStackTop - rvm.LowSP - u64(st.FrameSize[main])
+}
+
+const chain = "func @f(%0: {u8 | ule(self, 12)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 24\n  write %3[%1], %0\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = call @step(%6, %5)\n    %9: u8 = add.trap %5, %2\n    next %9, %8\n  }\n  %10: u8 = read %4[%1]\n  ret %10\n}\n" +
+	"func @step(%0: ref, %1: u8) -> ref {\n  %2: u8 = const 1\n  %3: u8 = const 0\n  %4: ref = new_buf %2 x 40\n  %5: ref = new_obj 1\n  store %5, 0, %0\n  %6: ref = load %5, 0\n  %7: u8 = read %6[%3]\n  %8: u8 = add.wrap %7, %1\n  write %4[%3], %8\n  ret %4\n}\n"
+
+const down = "func @f(%0: {u8 | ule(self, 6)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 40\n  write %3[%0], %0\n  %4: bool = eq %0, %1\n  if %4 {\n    ret %0\n  } else {\n    yield\n  }\n  %5: u8 = sub.trap %0, %2\n  %6: u8 = call @f(%5)\n  %7: u8 = read %3[%0]\n  %8: u8 = add.trap %6, %7\n  ret %8\n}\n"
+
+const pair = "func @f(%0: {u8 | ule(self, 3)}) -> u8 {\n  %1: u8 = const 1\n  %2: ref = new_buf %1 x 400\n  %3: ref = new_buf %1 x 300\n  write %2[%0], %0\n  write %3[%0], %1\n  %4: u8 = read %2[%0]\n  %5: u8 = read %3[%0]\n  %6: u8 = add.trap %4, %5\n  ret %6\n}\n"
+
+const shared = "func @f(%0: {u8 | ule(self, 6)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 4\n  write %3[%1], %0\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = new_obj 2\n    store %8, 0, %3\n    store %8, 1, %3\n    global_store 0, %8\n    %9: u8 = add.trap %5, %2\n    next %9, %3\n  }\n  %10: ref = nil\n  global_store 0, %10\n  %11: u8 = read %3[%1]\n  ret %11\n}\n"
+
+const indirect = "func @f(%0: u8) -> u8 {\n  %1: u8 = const 100\n  %2: bool = ult %0, %1\n  %3: fn(u8) -> u8 = if %2 {\n    %4: fn(u8) -> u8 = func_ref @inc\n    yield %4\n  } else {\n    %5: fn(u8) -> u8 = func_ref @tail\n    yield %5\n  }\n  %6: u8 = call_indirect %3(%0)\n  ret %6\n}\nfunc @inc(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = add.trap %0, %1\n  ret %2\n}\nfunc @tail(%0: u8) -> u8 {\n  %1: u8 = const 3\n  %2: ref = new_buf %0 x 1\n  %3: ref = slice %2, %1\n  write %3[%1], %0\n  %4: u8 = const 6\n  %5: u8 = read %2[%4]\n  ret %5\n}\n"
+
+const returned = "func @f(%0: u8) -> u8 {\n  %1: u8 = const 2\n  %2: ref = call @make(%0)\n  %3: ref = call @make(%1)\n  %4: u8 = read %2[%1]\n  %5: u8 = read %3[%1]\n  %6: u8 = add.trap %4, %5\n  ret %6\n}\nfunc @make(%0: u8) -> ref {\n  %1: u8 = const 8\n  %2: u8 = const 2\n  %3: ref = new_buf %1 x 1\n  write %3[%2], %0\n  ret %3\n}\n"
+
+func codeOf(i usize) string {
+	if i == 5 { return returned }
+	if i == 0 { return chain }
+	if i == 1 { return down }
+	if i == 2 { return pair }
+	if i == 3 { return shared }
+	return indirect
+}
+
+func TestThreeExecutionsForEveryPlace(t *testing.T) {
+	var chosen [6]u32
+	tops := [6]u32{13, 7, 4, 7, 255, 255}
+	for i := usize(0); i < 6; i++ {
+		if !load(t, codeOf(i)) { return }
+		for place := highmir.PlaceFrame; place <= highmir.PlaceRC; place++ {
+			tg := memplan.Target()
+			for k := usize(1); k < 6; k++ { tg.Cost[k] = 1000 }
+			tg.Cost[place] = 1
+			if r := memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph); r != memplan.FitOk { t.Error(highverify.RejectText(pn.Why)); continue }
+			stack := ph.Stack
+			if stack > 15000 { t.Error("more than the stack window of RV64VM"); continue }
+			for k := usize(0); k < pn.SiteN; k++ { chosen[pn.Sites[k].Options[pn.Sites[k].Chosen].Place]++ }
+			var used u64 = 0
+			for a := u32(0); a <= tops[i]; a += 1 + tops[i]/20 {
+				u := runs(t, a)
+				if u > stack { t.Error("the code uses more stack than the account says") }
+				if u > used { used = u }
+			}
+			// Pool functions do not run at the deepest point of every program.
+			if used+u64(ph.Leaf) < stack { t.Error("the account of the stack is too large") }
+		}
+	}
+	for k := usize(1); k < 6; k++ { if chosen[k] == 0 { t.Error("every place must be used") } }
+}
+
+func TestEachReservationCountsOnce(t *testing.T) {
+	if !load(t, shared) { return }
+	tg := memplan.Target()
+	tg.Cost[highmir.PlaceArena] = 1
+	tg.Cost[highmir.PlaceFrame] = 2
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk { t.Error("fit"); return }
+	// Both objects are in pools: one slot of 24 bytes, and 6 slots of 32 bytes; one global cell.
+	if ph.Static != 8 + 32 + 24 + 32 + 6*32 || ph.Arena != 0 { t.Error("static memory") }
+	// The account must notice a reservation that the plan does not know.
+	lw.FrameObjects[0] += 8
+	if memplan.Account(&g, &an, &pn, &plan, &lw, &st, &ph) { t.Error("8 bytes too many") }
+	lw.FrameObjects[0] -= 8
+	st.DataLen += 8
+	if memplan.Account(&g, &an, &pn, &plan, &lw, &st, &ph) { t.Error("unknown static data") }
+	if !load(t, pair) { return }
+	tg = memplan.Target()
+	tg.Cost[highmir.PlaceArena] = 0
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Arena != 4096+16 || ph.Static != 0 { t.Error("the arena is one page with its header") }
+	q := ph.Frames[0]
+	if q.Objects != 0 || q.Size != memplan.SavedBytes+q.Values+q.Control+q.Padding || q.Values == 0 { t.Error("parts of the frame") }
+}
+
+// The objects fit in the stack limit, but the whole frame does not: the first plan is wrong
+// only after code generation, and the second one moves a buffer.
+func TestMeasuredFrameChangesThePlan(t *testing.T) {
+	if !load(t, pair) { return }
+	tg := memplan.Target()
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Rounds != 1 || plan.Sites[0].Place != highmir.PlaceFrame || plan.Sites[1].Place != highmir.PlaceFrame { t.Error("no limit") }
+	whole := ph.Stack
+	objects := pn.Best.Stack
+	if objects != 416+320 || whole <= objects { t.Error("objects and the rest") }
+	tg.Stack = whole
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Rounds != 1 { t.Error("exact limit") }
+	tg.Stack = whole - 1
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Rounds < 2 || ph.Stack > tg.Stack { t.Error("a new plan after the measurement") }
+	if plan.Sites[0].Place == highmir.PlaceFrame && plan.Sites[1].Place == highmir.PlaceFrame { t.Error("one buffer must leave the frame") }
+	for a := u32(0); a < 5; a++ { if runs(t, a) > tg.Stack { t.Error("limit") } }
+	tg.Stack = 64
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitRefused || pn.Why != highverify.RejStack { t.Error("no frame fits in 64 bytes") }
+}
