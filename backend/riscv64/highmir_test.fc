@@ -1,0 +1,92 @@
+package riscv64_test with Globals
+
+// Stage A1: each High-MIR sample gives one result in three places: the High-MIR interpreter,
+// EvalVM on the Low-MIR, and the RV64 machine code of this backend in RV64VM.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var hg highmir.Graph
+var hlw highmir.Lowering
+var hpa highmir.Parser
+var hit highmir.Interp
+var hssa ir.SSAWork
+
+// A normal exit status is hmBase + result, so it differs from the trap status 134.
+const hmBase i64 = 1000
+
+// addHighMain appends main() { return hmBase + f(a, b) }.
+func addHighMain(f u32, params u32, a u32, b u32) {
+	none := [0]u32{}
+	mainFn := m.AddFunc("main", none[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	blk := m.AddBlock(mainFn, ir.HintNone)
+	in := [2]u32{a, b}
+	var args [2]u32
+	for k := u32(0); k < params; k++ {
+		args[k] = m.EmitConstInt(blk, m.ValType[m.FuncParamVal(f, k)], i64(in[k]))
+	}
+	r := m.EmitCall(blk, f, args[:params], m.Funcs[f].RetTypeID)
+	w := m.NewVal(ir.TyI64)
+	m.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: r})
+	m.EmitRet(blk, m.EmitBin(blk, ir.BinAdd, ir.TyI64, w, m.EmitConstInt(blk, ir.TyI64, hmBase)))
+}
+
+// highAgree compares the three results for one call. `want` is checked when it is not 0xFFFF.
+func highAgree(t *testing.T, s const *samples.Sample, a u32, b u32, want u32) bool {
+	if !highmir.Lower(&hg, &m, &hlw, "a1") { t.Error("lowering"); return false }
+	f, _ := hg.FindFunc(const []byte(s.Name))
+	addHighMain(f, s.Params, a, b)
+	vr, _ := ir.ValidateModuleStrict(&m, &hssa)
+	if !vr.OK { t.Error("strict SSA"); return false }
+
+	hargs := [2]u64{u64(a), u64(b)}
+	h := hit.Run(&hg, f, hargs[:s.Params], 10000)
+	none := [0]i64{}
+	l := vm.Run(&m, u32(m.EntryFunc), none[:], 100000)
+	if !riscv64.CompileModule(&m, &st) { t.Error("rv64 codegen"); return false }
+	code, done := rvm.ExecStart(&st, 1000000)
+	if !done { t.Error("rv64 code did not exit"); return false }
+
+	if h.Status == highmir.RunTrap {
+		if want != 0xFFFF && want != samples.TrapBit|u32(h.Trap) { return false }
+		return l.Trap && l.TrapCode == 3 && code == 134
+	}
+	if h.Status != highmir.RunOk || (want != 0xFFFF && u64(want) != h.Value) { return false }
+	return l.OK && l.IntVal == hmBase+i64(h.Value) && code == hmBase+i64(h.Value)
+}
+
+func TestHighMIRSamplesAgreeInThreeExecutions(t *testing.T) {
+	for i := u32(0); i < samples.Count; i++ {
+		s := samples.Get(i)
+		if !highmir.Parse(const []byte(s.Text), &hg, &hpa) { t.Error(s.Name); return }
+		for k := usize(0); k < s.CaseN; k++ {
+			if !highAgree(t, &s, s.Cases[k].A, s.Cases[k].B, s.Cases[k].Want) { t.Error(s.Name) }
+		}
+		// Generated arguments, the same in each run.
+		var x u32 = 12345 + i
+		for k := u32(0); k < 24; k++ {
+			x = x*1103515245 + 12345
+			if !highAgree(t, &s, (x>>8)%(s.LimA+1), (x>>20)%(s.LimB+1), 0xFFFF) { t.Error(s.Name); return }
+		}
+	}
+}
+
+// The comparison itself must notice a wrong translation.
+func TestHighMIRComparisonSeesWrongMachineCode(t *testing.T) {
+	s := samples.Get(6) // add_wrap
+	if !highmir.Parse(const []byte(s.Text), &hg, &hpa) || !highmir.Lower(&hg, &m, &hlw, "a1") { t.Error("lowering") }
+	for i := u32(0); i < m.InstCount; i++ {
+		if m.Insts[i].Op == ir.OpBinary && m.Insts[i].Aux == ir.BinAdd { m.Insts[i].Aux = ir.BinSub }
+	}
+	addHighMain(0, 2, 9, 4)
+	if !riscv64.CompileModule(&m, &st) { t.Error("rv64 codegen") }
+	code, done := rvm.ExecStart(&st, 1000000)
+	args := [2]u64{9, 4}
+	if !done || code == hmBase+i64(hit.Run(&hg, 0, args[:], 100).Value) { t.Error("add and sub must give different results") }
+}
