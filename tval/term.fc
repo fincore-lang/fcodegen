@@ -1,0 +1,423 @@
+// Package tval checks the translation of Low-MIR to machine code (`tval/term.fc`), stage A7.
+//
+// Terms are 64-bit values. Equal terms have one number, and simple rules give many equal
+// values the same term: constants are folded, sums keep their constant on the right, and a
+// shift pair becomes a mask. When two terms still differ, Same asks the solver at the full
+// width of 64 bits and accepts only an answer with a certificate that fsolve/rup checks.
+//
+// Multiplication, division, loads and shifts by a variable are functions without a meaning
+// for the solver: equal operands give equal results, and nothing else is known. So a wrong
+// answer is impossible, but a correct translation can stay unproven.
+//
+// Trusted: the rules of mk, the translation to clauses, and the checker.
+package tval pure
+
+import (
+	"github.com/fincore-lang/fsolve/cdcl"
+	"github.com/fincore-lang/fsolve/cnf"
+	"github.com/fincore-lang/fsolve/rup"
+)
+
+const (
+	MaxTerms  usize = 65536
+	termHash  usize = 131072
+	maxBlasted usize = 512
+
+	TmVar   u8 = 1 // K = number
+	TmConst u8 = 2 // K
+	TmAdd   u8 = 3
+	TmSub   u8 = 4
+	TmMul   u8 = 5
+	TmDivU  u8 = 6
+	TmDivS  u8 = 7
+	TmRemU  u8 = 8
+	TmRemS  u8 = 9
+	TmAnd   u8 = 10
+	TmOr    u8 = 11
+	TmXor   u8 = 12
+	TmShl   u8 = 13
+	TmShr   u8 = 14
+	TmSar   u8 = 15
+	TmEq    u8 = 16 // 0 or 1
+	TmUlt   u8 = 17
+	TmSlt   u8 = 18
+	TmIte   u8 = 19 // A != 0 ? B : C
+	TmSext  u8 = 20 // low K bits of A, with sign
+	TmLoad  u8 = 21 // K bytes at B in memory A, without sign
+	TmStore u8 = 22 // memory A with the low K bytes of C at B
+	TmSym   u8 = 23 // address that the linker gives: A = kind, K = offset or function
+
+	SymBss  u32 = 1
+	SymRo   u32 = 2
+	SymFunc u32 = 3
+)
+
+type Term struct {
+	Op   u8
+	Bits u8 // all bits from here on are 0
+	A    u32
+	B    u32
+	C    u32
+	K    i64
+}
+
+type Terms struct {
+	T     [MaxTerms]Term
+	N     u32
+	hash  [termHash]u32
+	Full  bool
+	fresh i64
+	// Solver
+	F        cnf.Formula
+	sat      cdcl.Solver
+	chk      rup.Checker
+	list     [maxBlasted]u32
+	listN    usize
+	at       [MaxTerms]u32 // term -> list+1
+	bits     [maxBlasted][64]u32
+	one      u32
+	Budget   u32
+	Proofs   u32 // certificates that the checker accepted
+	CertBytes u32
+}
+
+func (x *Terms) Reset() {
+	x.N = 1
+	x.Full = false
+	x.fresh = 1
+	x.T[0] = Term{}
+	for i := usize(0); i < termHash; i++ { x.hash[i] = 0 }
+	for i := usize(0); i < MaxTerms; i++ { x.at[i] = 0 }
+	if x.Budget == 0 { x.Budget = 20000 }
+}
+
+func (x *Terms) put(t Term) u32 {
+	h := (u64(t.Op)*0x9E3779B97F4A7C15 ^ u64(t.A)*0xD6E8FEB86659FD93 ^ u64(t.B)*0xC2B2AE3D27D4EB4F ^ u64(t.C)*0x165667B19E3779F9 ^ u64(t.K)*0xFF51AFD7ED558CCD)
+	h = (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9
+	s := usize(h>>32) & (termHash - 1)
+	for step := usize(0); step < termHash; step++ {
+		i := x.hash[s]
+		if i == 0 { break }
+		o := x.T[i]
+		if o.Op == t.Op && o.A == t.A && o.B == t.B && o.C == t.C && o.K == t.K { return i }
+		s = (s + 1) & (termHash - 1)
+	}
+	if usize(x.N) >= MaxTerms-1 { x.Full = true; return 1 }
+	x.T[x.N] = t
+	x.hash[s] = x.N
+	x.N++
+	return x.N - 1
+}
+
+func bitsOf(k u64) u8 {
+	var n u8 = 0
+	for i := u32(0); i < 64 && k != 0; i++ { k = k >> 1; n++ }
+	return n
+}
+
+func (x *Terms) Var() u32 { x.fresh++; return x.put(Term{Op: TmVar, Bits: 64, K: x.fresh}) }
+func (x *Terms) Num(k i64) u32 { return x.put(Term{Op: TmConst, Bits: bitsOf(u64(k)), K: k}) }
+func (x *Terms) Sym(kind u32, k i64) u32 { return x.put(Term{Op: TmSym, Bits: 64, A: kind, K: k}) }
+func (x const *Terms) isNum(t u32) bool { return x.T[t].Op == TmConst }
+
+func more(a u8, b u8) u8 { if a > b { return a }; return b }
+
+// Eval is the meaning of an operation for two numbers. The rules of mk are tested against it.
+func Eval(op u8, a u64, b u64) (u64, bool) {
+	if op == TmAdd { return a + b, true }
+	if op == TmSub { return a - b, true }
+	if op == TmMul { return a * b, true }
+	if op == TmDivU && b != 0 { return a / b, true }
+	if op == TmRemU && b != 0 { return a % b, true }
+	if op == TmDivS && b != 0 && !(b == 0xFFFFFFFFFFFFFFFF && a == 0x8000000000000000) { d := i64(b); if d != 0 { return u64(i64(a) / d), true } }
+	if op == TmRemS && b != 0 && !(b == 0xFFFFFFFFFFFFFFFF && a == 0x8000000000000000) { d := i64(b); if d != 0 { return u64(i64(a) % d), true } }
+	if op == TmAnd { return a & b, true }
+	if op == TmOr { return a | b, true }
+	if op == TmXor { return a ^ b, true }
+	if op == TmShl { return a << (b & 63), true }
+	if op == TmShr { return a >> (b & 63), true }
+	if op == TmSar { return u64(i64(a) >> (b & 63)), true }
+	var r u64 = 0
+	if op == TmEq { if a == b { r = 1 }; return r, true }
+	if op == TmUlt { if a < b { r = 1 }; return r, true }
+	if op == TmSlt { if i64(a) < i64(b) { r = 1 }; return r, true }
+	return 0, false
+}
+
+func signed(v u64, n i64) u64 {
+	if n <= 0 || n >= 64 { return v }
+	sh := u64(64 - n)
+	return u64(i64(v<<sh) >> sh)
+}
+
+// Bin builds an operation with two operands. A shift amount counts modulo 64.
+func (x *Terms) Bin(op u8, a u32, b u32) u32 {
+	p := x.T[a]
+	q := x.T[b]
+	if p.Op == TmConst && q.Op == TmConst { if v, ok := Eval(op, u64(p.K), u64(q.K)); ok { return x.Num(i64(v)) } }
+	sym := op == TmAdd || op == TmMul || op == TmAnd || op == TmOr || op == TmXor || op == TmEq
+	if sym && (p.Op == TmConst || (q.Op != TmConst && a > b)) {
+		c := a; a = b; b = c
+		p = x.T[a]
+		q = x.T[b]
+	}
+	num := q.Op == TmConst
+	k := q.K
+	if op == TmSub {
+		if a == b { return x.Num(0) }
+		if num { return x.Bin2(TmAdd, a, x.Num(-k)) }
+	}
+	if op == TmAdd && num {
+		if k == 0 { return a }
+		if p.Op == TmAdd && x.isNum(p.B) { return x.Bin2(TmAdd, p.A, x.Num(x.T[p.B].K+k)) }
+	}
+	if op == TmMul && num { if k == 0 { return b }; if k == 1 { return a } }
+	if op == TmAnd {
+		if a == b { return a }
+		if num {
+			if k == 0 { return b }
+			// A mask of the low bits does nothing to a value that has no higher ones.
+			if (u64(k)&(u64(k)+1)) == 0 && p.Bits <= q.Bits { return a }
+			if p.Op == TmAnd && x.isNum(p.B) { return x.Bin2(TmAnd, p.A, x.Num(x.T[p.B].K&k)) }
+		}
+	}
+	if op == TmOr || op == TmXor {
+		if num && k == 0 { return a }
+		if a == b { if op == TmOr { return a }; return x.Num(0) }
+		if op == TmXor && num && p.Op == TmXor && x.isNum(p.B) { return x.Bin2(TmXor, p.A, x.Num(x.T[p.B].K^k)) }
+	}
+	if (op == TmShl || op == TmShr || op == TmSar) && num {
+		n := k & 63
+		if n == 0 { return a }
+		// Up and down again by one distance: a mask, or a sign.
+		if op != TmShl && p.Op == TmShl && x.isNum(p.B) && x.T[p.B].K == n {
+			if op == TmShr { return x.Bin2(TmAnd, p.A, x.Num(i64(u64(0xFFFFFFFFFFFFFFFF)>>u64(n)))) }
+			return x.Sext(p.A, 64-n)
+		}
+		b = x.Num(n)
+	}
+	if op == TmShl || op == TmShr || op == TmSar { if !num && !(q.Op == TmAnd && x.isNum(q.B) && x.T[q.B].K == 63) { b = x.put(Term{Op: TmAnd, Bits: 6, A: b, B: x.Num(63)}) } }
+	if op == TmEq {
+		if a == b { return x.Num(1) }
+		if num && k == 0 && p.Op == TmSub { return x.Bin2(TmEq, p.A, p.B) }
+		if num && p.Op == TmAdd && x.isNum(p.B) { return x.Bin2(TmEq, p.A, x.Num(k-x.T[p.B].K)) }
+		if num && p.Bits <= 1 {
+			if k == 1 { return a }
+			if k == 0 { return x.Bin2(TmXor, a, x.Num(1)) }
+			return x.Num(0)
+		}
+	}
+	if op == TmUlt {
+		if a == b || (num && k == 0) { return x.Num(0) }
+		if num && k == 1 { return x.Bin2(TmEq, a, x.Num(0)) }
+		if p.Op == TmConst && p.K == 0 { return x.Not(x.Bin2(TmEq, b, x.Num(0))) }
+	}
+	if op == TmSlt && a == b { return x.Num(0) }
+	var n u8 = 64
+	if op == TmAnd { n = p.Bits; if q.Bits < n { n = q.Bits } } else if op == TmOr || op == TmXor { n = more(p.Bits, q.Bits) } else if op == TmEq || op == TmUlt || op == TmSlt { n = 1 } else if op == TmAdd && p.Bits < 63 && q.Bits < 63 { n = more(p.Bits, q.Bits) + 1 } else if op == TmShr && num && i64(p.Bits) > k&63 { n = p.Bits - u8(k&63) } else if op == TmShr && num { return x.Num(0) } else if op == TmShl && num && i64(p.Bits)+(k&63) < 64 { n = p.Bits + u8(k&63) } else if op == TmRemU || op == TmDivU { n = p.Bits }
+	return x.put(Term{Op: op, Bits: n, A: a, B: b})
+}
+
+// Bin2 is Bin for one more rewrite. The chain ends, because each rule makes the term smaller.
+func (x *Terms) Bin2(op u8, a u32, b u32) u32 {
+	p := x.T[a]
+	q := x.T[b]
+	if p.Op == TmConst && q.Op == TmConst { if v, ok := Eval(op, u64(p.K), u64(q.K)); ok { return x.Num(i64(v)) } }
+	if q.Op == TmConst && q.K == 0 && (op == TmAdd || op == TmXor || op == TmOr) { return a }
+	if op == TmEq && a == b { return x.Num(1) }
+	if op == TmAnd && q.Op == TmConst && (u64(q.K)&(u64(q.K)+1)) == 0 && p.Bits <= q.Bits { return a }
+	if op == TmXor && q.Op == TmConst && p.Op == TmXor && x.isNum(p.B) {
+		c := x.Num(x.T[p.B].K ^ q.K)
+		if x.T[c].K == 0 { return p.A }
+		return x.put(Term{Op: TmXor, Bits: more(x.T[p.A].Bits, x.T[c].Bits), A: p.A, B: c})
+	}
+	if (op == TmEq || op == TmAdd || op == TmAnd) && q.Op != TmConst && a > b { c := a; a = b; b = c }
+	var n u8 = 64
+	if op == TmEq { n = 1 } else if op == TmAnd { n = more(0, p.Bits); if q.Bits < n { n = q.Bits } } else if op == TmXor { n = more(p.Bits, q.Bits) } else if op == TmAdd && p.Bits < 63 && q.Bits < 63 { n = more(p.Bits, q.Bits) + 1 }
+	return x.put(Term{Op: op, Bits: n, A: a, B: b})
+}
+
+func (x *Terms) Not(a u32) u32 { return x.Bin2(TmXor, a, x.Num(1)) }
+
+// IsTrue is 1 when `a` is not 0.
+func (x *Terms) IsTrue(a u32) u32 {
+	if x.T[a].Bits <= 1 { return a }
+	return x.Not(x.Bin(TmEq, a, x.Num(0)))
+}
+
+func (x *Terms) Sext(a u32, n i64) u32 {
+	p := x.T[a]
+	if n >= 64 || i64(p.Bits) < n { return a }
+	if p.Op == TmConst { return x.Num(i64(signed(u64(p.K), n))) }
+	if p.Op == TmSext && p.K <= n { return a }
+	if p.Op == TmAnd && x.isNum(p.B) && n > 0 && n < 64 {
+		m := i64((u64(1) << u64(n)) - 1)
+		if (x.T[p.B].K & m) == m { return x.Sext2(p.A, n) }
+	}
+	return x.Sext2(a, n)
+}
+
+func (x *Terms) Sext2(a u32, n i64) u32 { return x.put(Term{Op: TmSext, Bits: 64, A: a, K: n}) }
+
+func (x *Terms) Ite(c u32, a u32, b u32) u32 {
+	if x.isNum(c) { if x.T[c].K != 0 { return a }; return b }
+	if a == b { return a }
+	return x.put(Term{Op: TmIte, Bits: more(x.T[a].Bits, x.T[b].Bits), A: c, B: a, C: b})
+}
+
+func (x *Terms) Load(mem u32, addr u32, bytes u32) u32 { return x.put(Term{Op: TmLoad, Bits: u8(bytes * 8), A: mem, B: addr, K: i64(bytes)}) }
+
+func (x *Terms) Store(mem u32, addr u32, v u32, bytes u32) u32 {
+	if bytes < 8 { v = x.Bin(TmAnd, v, x.Num(i64((u64(1)<<(u64(bytes)*8))-1))) }
+	return x.put(Term{Op: TmStore, Bits: 64, A: mem, B: addr, C: v, K: i64(bytes)})
+}
+
+// Solver side
+
+func (x *Terms) zero() u32 { return cnf.Not(x.one) }
+
+func (x *Terms) and2(a u32, b u32) u32 {
+	if a == x.one || a == b { return b }
+	if b == x.one { return a }
+	if a == x.zero() || b == x.zero() || a == cnf.Not(b) { return x.zero() }
+	r := cnf.Pos(x.F.NewVar())
+	x.F.Add2(cnf.Not(r), a)
+	x.F.Add2(cnf.Not(r), b)
+	x.F.Add3(r, cnf.Not(a), cnf.Not(b))
+	return r
+}
+
+func (x *Terms) or2(a u32, b u32) u32 { return cnf.Not(x.and2(cnf.Not(a), cnf.Not(b))) }
+
+func (x *Terms) xor2(a u32, b u32) u32 {
+	if a == x.one { return cnf.Not(b) }
+	if b == x.one { return cnf.Not(a) }
+	if a == x.zero() { return b }
+	if b == x.zero() { return a }
+	if a == b { return x.zero() }
+	if a == cnf.Not(b) { return x.one }
+	r := cnf.Pos(x.F.NewVar())
+	x.F.Add3(cnf.Not(r), a, b)
+	x.F.Add3(cnf.Not(r), cnf.Not(a), cnf.Not(b))
+	x.F.Add3(r, cnf.Not(a), b)
+	x.F.Add3(r, a, cnf.Not(b))
+	return r
+}
+
+// sum writes a + b + carry and returns the last carry. `flip` negates b.
+func (x *Terms) sum(a const *[64]u32, b const *[64]u32, flip bool, r *[64]u32) u32 {
+	c := x.zero()
+	if flip { c = x.one }
+	for i := usize(0); i < 64; i++ {
+		q := b[i]
+		if flip { q = cnf.Not(q) }
+		h := x.xor2(a[i], q)
+		r[i] = x.xor2(h, c)
+		c = x.or2(x.and2(a[i], q), x.and2(h, c))
+	}
+	return c
+}
+
+func opaque(x const *Terms, t const *Term) bool {
+	if t.Op == TmVar || t.Op == TmSym || t.Op == TmMul || (t.Op >= TmDivU && t.Op <= TmRemS) || t.Op == TmLoad || t.Op == TmStore { return true }
+	return (t.Op == TmShl || t.Op == TmShr || t.Op == TmSar) && !x.isNum(t.B)
+}
+
+// collect puts the cone of `root` into list, operands first.
+func (x *Terms) collect(root u32) bool {
+	var stack [maxBlasted]u32
+	n := usize(1)
+	stack[0] = root
+	for step := usize(0); step < maxBlasted*8 && n > 0; step++ {
+		t := stack[n-1]
+		if x.at[t] != 0 { n--; continue }
+		q := x.T[t]
+		ready := true
+		if !opaque(x, &q) {
+			kids := [3]u32{q.A, q.B, q.C}
+			for k := usize(0); k < 3; k++ {
+				if kids[k] == 0 || x.at[kids[k]] != 0 { continue }
+				if n >= maxBlasted { return false }
+				stack[n] = kids[k]
+				n++
+				ready = false
+			}
+		}
+		if !ready { continue }
+		if x.listN >= maxBlasted { return false }
+		x.list[x.listN] = t
+		x.listN++
+		x.at[t] = u32(x.listN)
+		n--
+	}
+	return n == 0
+}
+
+func (x *Terms) blast(i usize) {
+	q := x.T[x.list[i]]
+	r := &x.bits[i]
+	for k := usize(0); k < 64; k++ { r[k] = x.zero() }
+	if q.Op == TmConst { for k := usize(0); k < 64; k++ { if ((u64(q.K) >> u64(k)) & 1) != 0 { r[k] = x.one } }; return }
+	if opaque(x, &q) { for k := usize(0); k < usize(q.Bits) && k < 64; k++ { r[k] = cnf.Pos(x.F.NewVar()) }; return }
+	a := x.bits[x.at[q.A]-1]
+	if q.Op == TmSext {
+		for k := usize(0); k < 64; k++ { if i64(k) < q.K { r[k] = a[k] } else if q.K > 0 { r[k] = a[q.K-1] } }
+		return
+	}
+	b := x.bits[x.at[q.B]-1]
+	if q.Op == TmAdd { _ = x.sum(&a, &b, false, r) } else if q.Op == TmSub { _ = x.sum(&a, &b, true, r) } else if q.Op == TmAnd { for k := usize(0); k < 64; k++ { r[k] = x.and2(a[k], b[k]) } } else if q.Op == TmOr { for k := usize(0); k < 64; k++ { r[k] = x.or2(a[k], b[k]) } } else if q.Op == TmXor { for k := usize(0); k < 64; k++ { r[k] = x.xor2(a[k], b[k]) } } else if q.Op == TmEq {
+		e := x.one
+		for k := usize(0); k < 64; k++ { e = x.and2(e, cnf.Not(x.xor2(a[k], b[k]))) }
+		r[0] = e
+	} else if q.Op == TmUlt || q.Op == TmSlt {
+		// a < b: no carry out of a - b. For signed numbers the top bits change places.
+		if q.Op == TmSlt { a[63] = cnf.Not(a[63]); b[63] = cnf.Not(b[63]) }
+		var d [64]u32
+		c := x.sum(&a, &b, true, &d)
+		r[0] = cnf.Not(c)
+	} else if q.Op == TmIte {
+		c := x.bits[x.at[q.C]-1]
+		t := x.zero()
+		for k := usize(0); k < 64; k++ { t = x.or2(t, a[k]) }
+		for k := usize(0); k < 64; k++ { r[k] = x.or2(x.and2(t, b[k]), x.and2(cnf.Not(t), c[k])) }
+	} else {
+		n := usize(x.T[q.B].K & 63)
+		for k := usize(0); k < 64; k++ {
+			if q.Op == TmShl { if k >= n { r[k] = a[k-n] } } else if k+n < 64 { r[k] = a[k+n] } else if q.Op == TmSar { r[k] = a[63] }
+		}
+	}
+}
+
+const (
+	SameTerm   u8 = 1 // one term
+	SameProof  u8 = 2 // a certificate
+	Differs    u8 = 3 // the solver found values that make them different
+	NotDecided u8 = 4
+)
+
+// Same decides whether two terms are equal for all values.
+func (x *Terms) Same(a u32, b u32) u8 {
+	if x.Full { return NotDecided }
+	if a == b { return SameTerm }
+	x.F.Reset()
+	x.one = cnf.Pos(x.F.NewVar())
+	x.F.Add1(x.one)
+	x.listN = 0
+	ok := x.collect(a) && x.collect(b)
+	var r u8 = NotDecided
+	if ok {
+		for i := usize(0); i < x.listN; i++ { x.blast(i) }
+		p := &x.bits[x.at[a]-1]
+		q := &x.bits[x.at[b]-1]
+		e := x.one
+		for k := usize(0); k < 64; k++ { e = x.and2(e, cnf.Not(x.xor2(p[k], q[k]))) }
+		x.F.Add1(cnf.Not(e))
+		if !x.F.Full {
+			s := x.sat.Solve(&x.F, x.Budget)
+			if s == cdcl.Unsat && x.chk.Check(&x.F, x.sat.Cert[:x.sat.CertLen]) { r = SameProof; x.Proofs++; x.CertBytes += u32(x.sat.CertLen) }
+			if s == cdcl.Sat { r = Differs }
+		}
+	}
+	for i := usize(0); i < x.listN; i++ { x.at[x.list[i]] = 0 }
+	return r
+}

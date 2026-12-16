@@ -1,0 +1,98 @@
+package chain_test with Globals
+
+import (
+	"github.com/fincore-lang/fcodegen/chain"
+	"github.com/fincore-lang/fcodegen/memplan"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/tasks"
+	"std/testing"
+)
+
+var g highmir.Graph
+var pa highmir.Parser
+var w chain.Work
+var text [8192]byte
+
+func said(name string) string {
+	n := usize(0)
+	for i := usize(0); i < chain.Lines; i++ { if n == 0 && w.Rep.Lines[i].Status != chain.Passed && w.Rep.Lines[i].Status != chain.Partial { w.RenderLine(i, name, text[:], &n) } }
+	return string(text[:n])
+}
+
+func load(t *testing.T, i u32, in *[4]chain.Input, f *u32, stack *u32) bool {
+	code := ""
+	name := "main"
+	var la u32 = 20
+	var lb u32 = 1
+	*stack = 3904
+	if i < samples.Count { s := samples.Get(i); code = s.Text; name = s.Name; la = s.LimA; lb = s.LimB } else { code = tasks.Text(i - samples.Count); if i == samples.Count { name = "echo" } }
+	if i == samples.Count+1 { *stack = 6720 }
+	if !highmir.Parse(const []byte(code), &g, &pa) { t.Error(string(pa.Message())); return false }
+	fn, ok := g.FindFunc(const []byte(name))
+	if !ok { t.Error(name); return false }
+	*f = fn
+	a := [4]u32{0, 1, 5, 255}
+	b := [4]u32{0, 5, 1, 255}
+	for k := usize(0); k < 4; k++ {
+		in[k] = chain.Input{A: a[k], B: b[k]}
+		if in[k].A > la { in[k].A = la }
+		if in[k].B > lb { in[k].B = lb }
+	}
+	return true
+}
+
+// Every program passes every line on both 64-bit targets.
+func TestEveryTransitionOfEveryProgram(t *testing.T) {
+	var in [4]chain.Input
+	var f u32 = 0
+	var stack u32 = 0
+	var passes u32 = 0
+	var certs u32 = 0
+	for i := u32(0); i < samples.Count+tasks.Count; i++ {
+		if !load(t, i, &in, &f, &stack) { return }
+		for target := chain.RV64; target <= chain.X64; target++ {
+			if !w.Run(&g, f, in[:], target, stack) { t.Error(said("program")); return }
+			if w.Rep.Lines[chain.Machine].Count != 4 || w.Rep.Lines[chain.Encoding].Open != 0 { t.Error("count") }
+			if w.Rep.Stack != memplan.NoBound && w.Rep.Used > w.Rep.Stack+64 { t.Error("stack") }
+			passes += w.Rep.Passes
+			certs += w.Rep.Lines[chain.Selection].Certs
+		}
+	}
+	if passes < 40 { t.Error("too few passes") }
+	if certs == 0 { t.Error("no certificate") }
+}
+
+// A change after one transition is found by the line of this transition, not by a later one.
+func TestEachLineFindsItsOwnDamage(t *testing.T) {
+	var in [4]chain.Input
+	var f u32 = 0
+	var stack u32 = 0
+	if !load(t, 6, &in, &f, &stack) { return }
+	place := [4]usize{chain.Selection, chain.Encoding, chain.Encoding, chain.Budget}
+	for target := chain.RV64; target <= chain.X64; target++ {
+		for b := u8(1); b <= 4; b++ {
+			w.Break = b
+			ok := w.Run(&g, f, in[:], target, stack)
+			w.Break = 0
+			at := place[usize(b-1)]
+			if ok || w.Rep.Lines[at].Status != chain.Failed || w.Rep.Lines[at+1].Status != chain.After || w.Rep.Lines[at-1].Status == chain.Failed { t.Error(said("damage")); return }
+		}
+		if !w.Run(&g, f, in[:], target, stack) { t.Error("no damage") }
+	}
+}
+
+// The path through High-MIR stops at the selection on the small targets, and the report says
+// where.
+func TestSmallTargetsStop(t *testing.T) {
+	var in [4]chain.Input
+	var f u32 = 0
+	var stack u32 = 0
+	if !load(t, 6, &in, &f, &stack) { return }
+	for target := chain.RP2040; target < chain.Targets; target++ {
+		ok := w.Run(&g, f, in[:], target, stack)
+		l := &w.Rep.Lines[chain.Selection]
+		if ok || l.Status != chain.Stops || l.Open == 0 || l.Inst == 0 || l.Kind != chain.Trusted { t.Error(said("small")) }
+		if w.Rep.Lines[chain.Lowering].Status != chain.Passed || w.Rep.Lines[chain.Encoding].Status != chain.After { t.Error("lines") }
+	}
+}

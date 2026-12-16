@@ -56,6 +56,9 @@ type State struct {
 	FixCond    [MaxFixups]u8
 	FixCount   u32
 	FuncOff    [ir.MaxFuncs]u32
+	FrameSize  [ir.MaxFuncs]u32 // with the return address
+	Gaps       u32 // instructions without code, or with code for another width; see Supported
+	FirstGap   u32
 	ValOff     [512]u32
 	ValBase    u32
 	NeedRegion  bool
@@ -67,6 +70,8 @@ func (s *State) Reset() {
 	s.UF2Len = 0
 	s.LabelCount = 1
 	s.FixCount = 0
+	s.Gaps = 0
+	s.FirstGap = 0
 	s.NeedRegion = false
 	s.RegionBytes = 0
 	for i := usize(0); i < 512; i++ { s.Flash[i] = 0 }
@@ -312,6 +317,23 @@ func (s *State) PackageUF2() bool {
 	return true
 }
 
+// Supported reports whether the backend gives the instruction its meaning: one word of 32
+// bits, and only some operations. CompileModule still accepts other instructions, because ZeroGo
+// compiles whole modules whose unused functions have them. It counts them in State.Gaps. A
+// program is right only if its functions have no gap.
+func Supported(m const *ir.Module, ins const *ir.Inst) bool {
+	op := ins.Op
+	if op == ir.OpCmp { return ins.Aux >= ir.CmpEq && ins.Aux <= ir.CmpSGe }
+	if op == ir.OpBinary { return (ins.Aux == ir.BinAdd || ins.Aux == ir.BinSub || ins.Aux == ir.BinMul || ins.Aux == ir.BinAnd || ins.Aux == ir.BinOr || ins.Aux == ir.BinXor) && m.Types.SizeOf(ins.TypeID) == 4 }
+	if op == ir.OpUnary { return ins.Aux == ir.UnNot || ins.Aux == ir.UnNeg || ins.Aux == ir.UnBitNot }
+	if op == ir.OpLoad || op == ir.OpStore {
+		n := m.Types.SizeOf(ins.TypeID)
+		return n == 4 && ((op == ir.OpLoad && ins.B == 0) || (op == ir.OpStore && ins.C == 0))
+	}
+	if op == ir.OpReturn { return ins.Aux <= 1 }
+	return op == ir.OpConstInt || op == ir.OpCopy || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpCondBr || op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpNop || op == ir.OpLoc || op == ir.OpAssume || op == ir.OpTrustBoundary || op == ir.OpEndBorrow
+}
+
 // CompileModule compiles an fMIR Module to ARMv6-M Thumb-16 machine code + RP2040 UF2!
 func CompileModule(m const *ir.Module, s *State) bool {
 	s.Reset()
@@ -325,6 +347,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		fn := m.Funcs[fi]
 		s.FuncOff[fi] = s.Pos
+		s.FrameSize[fi] = 4
 		if fn.BlockCount == 0 {
 			s.thPushLR(); s.thPopPC()
 			continue
@@ -361,6 +384,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		extra := frame.Bytes(m, fn, 4, 480 - allocaOff)
 		if extra < 0 { return false }
 		frameWords := u8(slot + u32(extra) / 4)
+		s.FrameSize[fi] = u32(frameWords)*4 + 4
+		if fn.ParamCount > 4 { s.Gaps++ }
 
 		var blkLbl [256]u32
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 256; rel++ {
@@ -379,6 +404,10 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
+				if !Supported(m, &ins) {
+					if s.Gaps == 0 { s.FirstGap = blk.InstStart + ii }
+					s.Gaps++
+				}
 				if op == ir.OpConstInt {
 					s.loadConst32(0, m.Const(ins.A))
 					s.thStrSP(0, s.slotOf(ins.Dst))
@@ -485,6 +514,7 @@ type ThumbVM struct {
 	R    [16]u32 // R13=SP, R14=LR, R15=PC
 	Sram [16384]byte
 	Trap u32 // UDF immediate of the last trap (0 = none)
+	LowSP u32 // smallest stack pointer of the run
 	N    bool
 	Z    bool
 	C    bool
@@ -522,11 +552,13 @@ func (vm *ThumbVM) ExecFunc(s const *State, funcOff u32, r0 u32, maxSteps u32) (
 	vm.Trap = 0
 	vm.R[0] = r0
 	vm.R[13] = SramTop - 16
+	vm.LowSP = vm.R[13]
 	vm.R[14] = 0xFFFFFFFE // sentinel return address
 	vm.R[15] = funcOff
 
 	for step := u32(0); step < maxSteps; step++ {
 		pc := vm.R[15]
+		if vm.R[13] < vm.LowSP { vm.LowSP = vm.R[13] }
 		if pc == 0xFFFFFFFE { return vm.R[0], true }
 		if usize(pc)+2 > MaxFlash { return 0, false }
 		hw := u16(s.Flash[pc]) | (u16(s.Flash[pc+1]) << 8)

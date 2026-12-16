@@ -46,7 +46,11 @@ type DepthWork struct {
 }
 
 // Depths computes the deepest stack below each function. Recursion gives NoBound.
-func (w *DepthWork) Depths(m const *ir.Module, s const *riscv64.State) {
+func (w *DepthWork) Depths(m const *ir.Module, s const *riscv64.State) { w.DepthsOf(m, &s.FrameSize, 0, SwitchBytes) }
+
+// DepthsOf is Depths for other frames: `call` bytes for each call, `leaf` bytes below an
+// instruction that calls the runtime.
+func (w *DepthWork) DepthsOf(m const *ir.Module, frames const *[ir.MaxFuncs]u32, call u32, leaf u32) {
 	for f := u32(0); f < m.FuncCount; f++ { w.done[f] = false; w.deep[f] = NoBound }
 	for round := u32(0); round < m.FuncCount; round++ {
 		changed := false
@@ -61,12 +65,13 @@ func (w *DepthWork) Depths(m const *ir.Module, s const *riscv64.State) {
 					var d u32 = 0
 					if i.Op == ir.OpCall {
 						if !w.done[i.A] { ready = false; break }
-						d = w.deep[i.A]
-					} else if i.Op == ir.OpContStart || i.Op == ir.OpContResume || (i.Op == ir.OpContYield && i.Aux == 1) { d = SwitchBytes } else if i.Op == ir.OpCallIndirect { ready = false; break }
+						if w.deep[i.A] == NoBound { ready = false; break }
+						d = w.deep[i.A] + call
+					} else if i.Op == ir.OpContStart || i.Op == ir.OpContResume || (i.Op == ir.OpContYield && i.Aux == 1) || (call > 0 && (i.Op == ir.OpRegionEnter || i.Op == ir.OpRegionAlloc || i.Op == ir.OpRegionExit)) { d = leaf } else if i.Op == ir.OpCallIndirect { ready = false; break }
 					if d > below { below = d }
 				}
 			}
-			if ready { w.deep[f] = s.FrameSize[f] + below; w.done[f] = true; changed = true }
+			if ready { w.deep[f] = frames[f] + below; w.done[f] = true; changed = true }
 		}
 		if !changed { return }
 	}

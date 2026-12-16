@@ -1,0 +1,738 @@
+// Low-MIR against selected instructions (`tval/low.fc`), stage A7.
+//
+// The check goes block by block. At the start of a block each live value is in its frame slot,
+// with the same term on both sides. The block runs twice with terms: once from the Low-MIR, once
+// from the selected instructions. Then these must agree, in this order:
+//   traps        the condition of each assert
+//   open         memory and operands before an instruction without a rule (see below)
+//   calls        function, arguments and memory before the call
+//   the end      next blocks and condition, or result, stack pointer and return address
+//   memory       at the end of the block
+//   live values  every value that a later block needs is in its slot
+// So each block keeps the assumption of the next one, and the proof covers all executions.
+//
+// Some instructions have no rule here: loops inside one instruction, calls of the runtime,
+// floating point and values of several words. Then both sides get the same unknown result and
+// unknown memory, and the report counts the instruction as open. Nothing is known about it.
+//
+// Assumed: a pointer never points to a value slot or to saved registers; a callee keeps the
+// stack pointer and the frame of its caller; a divisor is not 0.
+package tval pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/frame"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	RV64 u8 = 1
+	X64  u8 = 2
+	Pass u8 = 3 // Low-MIR before and after a pass
+
+	maxFnVals   usize = 8192
+	maxFnBlocks usize = 1024
+	maxEvents   usize = 256
+	maxArgs     usize = 1024
+	maxSlots    usize = 2048
+
+	EvTrap  u8 = 1 // A = condition that avoids the trap
+	EvCall  u8 = 2 // K = function, A = memory, args
+	EvJump  u8 = 3 // K = block
+	EvFork  u8 = 4 // A = condition, K and L = blocks
+	EvRet   u8 = 5 // A = result or 0, B = memory
+	EvStop  u8 = 6 // unreachable
+	EvOpen  u8 = 7 // an instruction without a rule; A = memory before it
+
+	// What a failure is about
+	BadNone   u8 = 0
+	BadTrap   u8 = 1
+	BadCall   u8 = 2
+	BadEnd    u8 = 3
+	BadResult u8 = 4
+	BadMemory u8 = 5
+	BadValue  u8 = 6
+	BadFrame  u8 = 7 // prologue, epilogue, saved registers or stack objects
+	BadShape  u8 = 8 // another number or kind of events
+	BadLimit  u8 = 9 // the function does not fit in a table, or the solver did not decide
+)
+
+type Event struct {
+	Kind  u8
+	A     u32
+	B     u32
+	K     u32
+	L     u32
+	First u32
+	Count u32
+	Src   u32 // Low-MIR instruction
+}
+
+type Report struct {
+	Funcs   u32
+	Blocks  u32
+	Insts   u32 // Low-MIR instructions with a rule
+	Open    u32 // without a rule
+	OpenOps [96]u32 // by operation
+	FirstOpen u32 // the first of them
+	Trusted u32 // asserts that the backend left out because of their proof
+	ByTerm  u32 // comparisons that gave one term
+	ByProof u32 // comparisons with a certificate
+	CertBytes u32
+	OK      bool
+	Bad     u8
+	Func    u32
+	Block   u32
+	Inst    u32 // Low-MIR instruction of the first difference, if there is one
+	Value   u32
+	Decided bool // false: the difference is only not proven to be equal
+}
+
+func BadName(b u8) string {
+	if b == BadTrap { return "the condition of a trap" }
+	if b == BadCall { return "a call" }
+	if b == BadEnd { return "the next block" }
+	if b == BadResult { return "the result" }
+	if b == BadMemory { return "the memory" }
+	if b == BadValue { return "a value in the frame" }
+	if b == BadFrame { return "the frame" }
+	if b == BadShape { return "the order of effects" }
+	if b == BadLimit { return "no decision" }
+	return "nothing"
+}
+
+type slotVal struct {
+	disp i32
+	t    u32
+}
+
+type Checker struct {
+	X     Terms
+	Rep   Report
+	arch  u8
+	ev    [2][maxEvents]Event // 0 = Low-MIR, 1 = machine
+	evN   [2]usize
+	args  [2][maxArgs]u32
+	argN  [2]usize
+	// Function
+	vals    [maxFnVals]u32
+	valN    usize
+	index   [ir.MaxVals]u32 // value -> position in vals, plus 1
+	def     [ir.MaxVals]u32 // instruction, plus 1; 0 = parameter
+	slot    [ir.MaxVals]i32
+	has     [ir.MaxVals]bool // it has a slot
+	term    [2][ir.MaxVals]u32 // meaning outside its block for each side, 0 = not computed
+	plain   [ir.MaxVals]u32 // the unknown of a value, the same on both sides
+	side    usize
+	found   [maxFnVals]u32
+	env     [ir.MaxVals]u32
+	envAt   [ir.MaxVals]u32 // block and side
+	liveIn  [maxFnVals][maxFnBlocks / 64]u64
+	alloc   [ir.MaxInsts]i32
+	result  [ir.MaxInsts]u32 // unknown result and memory after an instruction
+	after   [ir.MaxInsts]u32
+	stampOf [ir.MaxInsts]u32
+	fn      u32
+	base    u32 // rbp or sp
+	ra      u32
+	oldBase u32
+	closure u32
+	fiber   u32
+	globals [ir.MaxGlobals]u32
+	envSlot i32
+	frameLo i32 // stack objects are in frameLo..frameHi
+	frameHi i32
+	memIn   u32
+	mem     [2]u32
+	blk     u32
+	// Machine
+	reg     [32]u32
+	low8    [32]u32 // result of the last setcc, if nothing changed it
+	slots   [maxSlots]slotVal
+	slotN   usize
+	cmpA    u32
+	cmpB    u32
+	cmpAnd  bool
+	lost    bool
+}
+
+func (w *Checker) bad(what u8, inst u32, v u32, decided bool) {
+	if !w.Rep.OK { return }
+	w.Rep.OK = false
+	w.Rep.Bad = what
+	w.Rep.Func = w.fn
+	w.Rep.Block = w.blk
+	w.Rep.Inst = inst
+	w.Rep.Value = v
+	w.Rep.Decided = decided
+}
+
+// equal compares two terms and reports a difference.
+func (w *Checker) equal(a u32, b u32, what u8, inst u32, v u32) bool {
+	r := w.X.Same(a, b)
+	if r == SameTerm { w.Rep.ByTerm++; return true }
+	if r == SameProof { w.Rep.ByProof++; return true }
+	w.bad(what, inst, v, r == Differs)
+	return false
+}
+
+func (w *Checker) event(side usize, e Event) {
+	if w.evN[side] >= maxEvents { w.bad(BadLimit, e.Src, 0, false); return }
+	w.ev[side][w.evN[side]] = e
+	w.evN[side]++
+}
+
+func (w *Checker) arg(side usize, t u32) {
+	if w.argN[side] >= maxArgs { w.bad(BadLimit, 0, 0, false); return }
+	w.args[side][w.argN[side]] = t
+	w.argN[side]++
+}
+
+// unknown gives both sides the same result and memory for instruction `i`.
+func (w *Checker) unknown(i u32) (u32, u32) {
+	if w.stampOf[i] != w.fn+1 {
+		w.stampOf[i] = w.fn + 1
+		w.result[i] = w.X.Var()
+		w.after[i] = w.X.Var()
+	}
+	return w.result[i], w.after[i]
+}
+
+func wide(m const *ir.Module, v u32) bool { return v != 0 && v < m.ValCount && m.Types.SizeOf(m.ValType[v]) > 8 }
+
+func scalarInfo(m const *ir.Module, ty u32) (i64, bool) {
+	n := m.Types.SizeOf(ty)
+	if n == 0 || n > 8 { n = 8 }
+	t := m.Types.Types[ty]
+	return i64(n) * 8, t.Kind == ir.TKInt && t.B == 1
+}
+
+// norm is the canonical 64-bit form of a value of type `ty`.
+func (w *Checker) norm(m const *ir.Module, t u32, ty u32) u32 {
+	n, s := scalarInfo(m, ty)
+	if n >= 64 { return t }
+	if s { return w.X.Sext(t, n) }
+	return w.X.Bin(TmAnd, t, w.X.Num((i64(1)<<u64(n))-1))
+}
+
+func binTerm(op u8) u8 {
+	if op == ir.BinAdd { return TmAdd }
+	if op == ir.BinSub { return TmSub }
+	if op == ir.BinMul { return TmMul }
+	if op == ir.BinSDiv { return TmDivS }
+	if op == ir.BinUDiv { return TmDivU }
+	if op == ir.BinSRem { return TmRemS }
+	if op == ir.BinURem { return TmRemU }
+	if op == ir.BinAnd { return TmAnd }
+	if op == ir.BinOr { return TmOr }
+	if op == ir.BinXor { return TmXor }
+	if op == ir.BinShl { return TmShl }
+	if op == ir.BinLShr { return TmShr }
+	if op == ir.BinAShr { return TmSar }
+	return 0
+}
+
+func (w *Checker) compare(op u8, a u32, b u32) u32 {
+	if op == ir.CmpEq { return w.X.Bin(TmEq, a, b) }
+	if op == ir.CmpNe { return w.X.Not(w.X.Bin(TmEq, a, b)) }
+	if op == ir.CmpSLt { return w.X.Bin(TmSlt, a, b) }
+	if op == ir.CmpSGt { return w.X.Bin(TmSlt, b, a) }
+	if op == ir.CmpSLe { return w.X.Not(w.X.Bin(TmSlt, b, a)) }
+	if op == ir.CmpSGe { return w.X.Not(w.X.Bin(TmSlt, a, b)) }
+	if op == ir.CmpULt { return w.X.Bin(TmUlt, a, b) }
+	if op == ir.CmpUGt { return w.X.Bin(TmUlt, b, a) }
+	if op == ir.CmpULe { return w.X.Not(w.X.Bin(TmUlt, b, a)) }
+	return w.X.Not(w.X.Bin(TmUlt, a, b))
+}
+
+// hasRule: the meaning of the instruction is known here.
+func hasRule(m const *ir.Module, ins const *ir.Inst) bool {
+	op := ins.Op
+	if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary || op == ir.OpEndBorrow || op == ir.OpBr || op == ir.OpCondBr || op == ir.OpUnreachable { return true }
+	if wide(m, ins.Dst) { return false }
+	if op == ir.OpConstInt || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv { return true }
+	if op == ir.OpContYield { return ins.Aux == 2 }
+	if op == ir.OpReturn { return ins.Aux == 0 || (ins.Aux == 1 && !wide(m, ins.A)) }
+	if op == ir.OpCall {
+		if ins.Aux > 1 || m.Funcs[ins.A].CallConv == 1 || ins.C > 6 { return false }
+		for k := u32(0); k < ins.C; k++ { if wide(m, m.Args[ins.B+k]) { return false } }
+		return true
+	}
+	if op == ir.OpLoad || op == ir.OpStore { return m.Types.SizeOf(ins.TypeID) <= 8 && !wide(m, ins.A) && (op == ir.OpLoad || !wide(m, ins.B)) }
+	if op == ir.OpUnary { return ins.Aux == ir.UnNeg || ins.Aux == ir.UnNot || ins.Aux == ir.UnBitNot }
+	if op == ir.OpBinary { return binTerm(ins.Aux) != 0 }
+	if op == ir.OpCmp { return ins.Aux <= ir.CmpUGe && ins.Aux != 0 && ins.Aux < ir.CmpFEq }
+	if op == ir.OpCast { return ins.Aux == ir.CastTrunc || ins.Aux == ir.CastZExt || ins.Aux == ir.CastSExt || ins.Aux == ir.CastPtrToInt || ins.Aux == ir.CastIntToPtr || ins.Aux == ir.CastBitcast }
+	return op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpAssert
+}
+
+// pure gives the term of an instruction that depends only on its operands.
+func (w *Checker) pure(m const *ir.Module, i u32, ins const *ir.Inst, depth u32) u32 decreases(depth) {
+	if depth == 0 { return 0 }
+	op := ins.Op
+	if op == ir.OpConstInt { return w.norm(m, w.X.Num(m.Const(ins.A)), ins.TypeID) }
+	if op == ir.OpAlloca { return w.X.Bin(TmAdd, w.base, w.X.Num(i64(w.alloc[i]))) }
+	if op == ir.OpFuncAddr { return w.X.Sym(SymFunc, i64(ins.A)) }
+	if op == ir.OpAddrGlobal { return w.global(ins.A) }
+	if op == ir.OpClosureEnv { return w.closure }
+	if op == ir.OpContYield { return w.fiber }
+	a := w.read(m, ins.A, depth-1)
+	if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut { return a }
+	if op == ir.OpFieldAddr { return w.X.Bin(TmAdd, a, w.X.Num(i64(ins.B))) }
+	if op == ir.OpUnary {
+		if ins.Aux == ir.UnNot { return w.X.Bin(TmEq, a, w.X.Num(0)) }
+		if ins.Aux == ir.UnNeg { return w.norm(m, w.X.Bin(TmSub, w.X.Num(0), a), ins.TypeID) }
+		return w.norm(m, w.X.Bin(TmXor, a, w.X.Num(-1)), ins.TypeID)
+	}
+	if op == ir.OpCast {
+		if ins.Aux == ir.CastTrunc { return w.norm(m, a, ins.TypeID) }
+		if ins.Aux != ir.CastZExt && ins.Aux != ir.CastSExt { return a }
+		n, _ := scalarInfo(m, m.ValType[ins.A])
+		if n < 64 { if ins.Aux == ir.CastSExt { a = w.X.Sext(a, n) } else { a = w.X.Bin(TmAnd, a, w.X.Num((i64(1)<<u64(n))-1)) } }
+		return w.norm(m, a, ins.TypeID)
+	}
+	b := w.read(m, ins.B, depth-1)
+	if op == ir.OpIndexAddr {
+		stride := i64(ins.C)
+		if stride == 0 { stride = 8 }
+		return w.X.Bin(TmAdd, a, w.X.Bin(TmMul, b, w.X.Num(stride)))
+	}
+	if op == ir.OpCmp { return w.compare(ins.Aux, a, b) }
+	if op == ir.OpBinary { return w.norm(m, w.X.Bin(binTerm(ins.Aux), a, b), ins.TypeID) }
+	return 0
+}
+
+func isPure(op u8, aux u8) bool {
+	return op == ir.OpConstInt || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv || (op == ir.OpContYield && aux == 2) ||
+		op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFieldAddr || op == ir.OpUnary || op == ir.OpCast || op == ir.OpIndexAddr || op == ir.OpCmp || op == ir.OpBinary
+}
+
+func (w *Checker) global(g u32) u32 { return w.globals[g] }
+
+// outside is the term of `v` at the start of every block that it reaches.
+func (w *Checker) outside(m const *ir.Module, v u32, depth u32) u32 decreases(depth) {
+	if v == 0 { return w.X.Num(0) }
+	if w.term[w.side][v] != 0 { return w.term[w.side][v] }
+	var t u32 = 0
+	d := w.def[v]
+	if d != 0 && depth > 1 {
+		ins := m.Insts[d-1]
+		if isPure(ins.Op, ins.Aux) && hasRule(m, &ins) { t = w.pure(m, d-1, &ins, depth-1) }
+	}
+	if t == 0 {
+		if w.plain[v] == 0 { w.plain[v] = w.X.Var() }
+		t = w.plain[v]
+	}
+	w.term[w.side][v] = t
+	return t
+}
+
+func (w *Checker) read(m const *ir.Module, v u32, depth u32) u32 decreases(depth) {
+	if v != 0 && w.envAt[v] == w.blk*2+u32(w.side) { return w.env[v] }
+	if depth == 0 { return w.X.Var() }
+	return w.outside(m, v, depth-1)
+}
+
+func (w *Checker) set(v u32, t u32) { if v != 0 { w.env[v] = t; w.envAt[v] = w.blk*2 + u32(w.side) } }
+
+// lowBlock runs the Low-MIR of block `b` as one side.
+func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
+	w.side = side
+	blk := m.Blocks[b]
+	for k := u32(0); k < blk.InstCount; k++ {
+		i := blk.InstStart + k
+		ins := m.Insts[i]
+		op := ins.Op
+		if !hasRule(m, &ins) {
+			if w.Rep.Open == 0 { w.Rep.FirstOpen = i }
+			w.Rep.Open++
+			if op < 96 { w.Rep.OpenOps[op]++ }
+			r, mem := w.unknown(i)
+			w.event(side, Event{Kind: EvOpen, A: w.mem[side], Src: i})
+			if !wide(m, ins.Dst) { w.set(ins.Dst, r) }
+			w.mem[side] = mem
+			if op == ir.OpSwitch || op == ir.OpReturn || op == ir.OpLongJmp { w.lost = true; return }
+			continue
+		}
+		w.Rep.Insts++
+		if isPure(op, ins.Aux) { w.set(ins.Dst, w.pure(m, i, &ins, 48)); continue }
+		a := w.read(m, ins.A, 48)
+		if op == ir.OpLoad {
+			n, s := scalarInfo(m, ins.TypeID)
+			t := w.X.Load(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.B))), u32(n/8))
+			if s { t = w.X.Sext(t, n) }
+			w.set(ins.Dst, t)
+		} else if op == ir.OpStore {
+			n, _ := scalarInfo(m, ins.TypeID)
+			w.mem[side] = w.X.Store(w.mem[side], w.X.Bin(TmAdd, a, w.X.Num(i64(ins.C))), w.read(m, ins.B, 48), u32(n/8))
+		} else if op == ir.OpAssert {
+			if w.arch != RV64 && (ins.ProofFlags&ir.PFDischarged) != 0 { w.Rep.Trusted++; continue }
+			w.event(side, Event{Kind: EvTrap, A: w.X.IsTrue(a), Src: i})
+		} else if op == ir.OpCall {
+			e := Event{Kind: EvCall, K: ins.A, A: w.mem[side], First: u32(w.argN[side]), Count: ins.C, Src: i}
+			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], 48)) }
+			w.event(side, e)
+			r, mem := w.unknown(i)
+			w.set(ins.Dst, r)
+			w.mem[side] = mem
+		} else if op == ir.OpBr { w.event(side, Event{Kind: EvJump, K: ins.A, Src: i}); return } else if op == ir.OpCondBr {
+			w.event(side, Event{Kind: EvFork, A: w.X.IsTrue(a), K: ins.B, L: ins.C, Src: i})
+			return
+		} else if op == ir.OpReturn {
+			e := Event{Kind: EvRet, B: w.mem[side], Src: i}
+			if ins.Aux == 1 && ins.A != 0 { e.A = a }
+			w.event(side, e)
+			return
+		} else if op == ir.OpUnreachable { w.event(side, Event{Kind: EvStop, Src: i}); return }
+	}
+}
+
+func (w const *Checker) liveAt(v u32, rel u32) bool { return (w.liveIn[w.index[v]-1][rel/64] & (u64(1) << u64(rel%64))) != 0 }
+
+// uses calls mark for each operand; `k` selects the operand, 0xFFFFFFFF = no more.
+func operand(m const *ir.Module, ins const *ir.Inst, k u32) u32 {
+	op := ins.Op
+	if op == ir.OpCall { if k < ins.C { return m.Args[ins.B+k] }; return 0xFFFFFFFF }
+	if op == ir.OpReturn {
+		if ins.Aux == 1 { if k == 0 { return ins.A }; return 0xFFFFFFFF }
+		if ins.Aux >= 2 && k < ins.B { return m.Args[ins.A+k] }
+		return 0xFFFFFFFF
+	}
+	if op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+		if k == 0 && op != ir.OpDialectOp { return ins.A }
+		if op != ir.OpDialectOp { k-- }
+		if k < ins.C { return m.Args[ins.B+k] }
+		return 0xFFFFFFFF
+	}
+	if op == ir.OpSwitch { if k == 0 { return ins.A }; if k <= u32(ins.Aux) { return m.Args[ins.C+(k-1)*2] }; return 0xFFFFFFFF }
+	if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpNop || op == ir.OpLoc || op == ir.OpRegionEnter || op == ir.OpClosureEnv || op == ir.OpUnreachable || op == ir.OpTrustBoundary || op == ir.OpAssume || op == ir.OpEndBorrow { return 0xFFFFFFFF }
+	if k == 0 { if op == ir.OpAllocLinear || op == ir.OpRegionAlloc { return 0 }; return ins.A }
+	two := op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg || op == ir.OpAllocLinear || op == ir.OpRegionAlloc || op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpLongJmp || (op == ir.OpZeroInit && ins.Aux == 1)
+	if k == 1 && two { return ins.B }
+	if k == 2 && (op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy || op == ir.OpCmpXchg || op == ir.OpContStart || op == ir.OpContYield) { return ins.C }
+	return 0xFFFFFFFF
+}
+
+// prepare computes definitions, stack objects and live values of function `f`.
+func (w *Checker) prepare(m const *ir.Module, f u32) bool {
+	w.fn = f
+	w.X.Reset()
+	fn := m.Funcs[f]
+	if usize(fn.BlockCount) > maxFnBlocks { return false }
+	w.valN = 0
+	for i := usize(0); i < ir.MaxVals && u32(i) < m.ValCount; i++ { w.index[i] = 0; w.envAt[i] = 0; w.term[0][i] = 0; w.term[1][i] = 0; w.plain[i] = 0 }
+	w.base = w.X.Var()
+	w.ra = w.X.Var()
+	w.oldBase = w.X.Var()
+	w.closure = w.X.Var()
+	w.fiber = w.X.Var()
+	ok := true
+	for k := u32(0); k < fn.ParamCount; k++ { ok = w.value(m.ParamVals[fn.ParamStart+k], 0) && ok }
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for k := u32(0); k < blk.InstCount; k++ {
+			d := m.Insts[blk.InstStart+k].Dst
+			if d != 0 { ok = w.value(d, blk.InstStart+k+1) && ok }
+		}
+	}
+	if !ok { return false }
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for k := u32(0); k < blk.InstCount; k++ {
+			ins := m.Insts[blk.InstStart+k]
+			for q := u32(0); q < 4096; q++ {
+				v := operand(m, &ins, q)
+				if v == 0xFFFFFFFF { break }
+				if v == 0 || v >= m.ValCount || w.index[v] == 0 { continue }
+				d := w.def[v]
+				if d > blk.InstStart && d <= blk.InstStart+k { continue } // defined above in this block
+				w.reach(m, fn, v, rel)
+			}
+		}
+	}
+	return true
+}
+
+// Needed marks the instructions whose result can change what the program does. The check does
+// not compare a value that nothing uses.
+func Needed(m const *ir.Module, out *[ir.MaxInsts]bool) {
+	var defOf [ir.MaxVals]u32
+	for i := u32(0); i < m.InstCount; i++ { out[i] = false; if m.Insts[i].Dst != 0 { defOf[m.Insts[i].Dst] = i + 1 } }
+	for round := u32(0); round <= m.InstCount; round++ {
+		changed := false
+		for i := m.InstCount; i > 0; i-- {
+			ins := m.Insts[i-1]
+			if !out[i-1] && ins.Op != ir.OpNop && !isPure(ins.Op, ins.Aux) && ins.Op != ir.OpLoad { out[i-1] = true; changed = true }
+			if !out[i-1] { continue }
+			for q := u32(0); q < 4096; q++ {
+				v := operand(m, &ins, q)
+				if v == 0xFFFFFFFF { break }
+				if v != 0 && v < m.ValCount && defOf[v] != 0 && !out[defOf[v]-1] { out[defOf[v]-1] = true; changed = true }
+			}
+		}
+		if !changed { return }
+	}
+}
+
+func (w *Checker) value(v u32, def u32) bool {
+	if w.index[v] != 0 { return false } // not SSA
+	if w.valN >= maxFnVals { return false }
+	w.vals[w.valN] = v
+	for k := usize(0); k < maxFnBlocks/64; k++ { w.liveIn[w.valN][k] = 0 }
+	w.valN++
+	w.index[v] = u32(w.valN)
+	w.def[v] = def
+	return true
+}
+
+func targetOf(m const *ir.Module, b u32, to u32) bool {
+	blk := m.Blocks[b]
+	if blk.InstCount == 0 { return false }
+	t := m.Insts[blk.InstStart+blk.InstCount-1]
+	if t.Op == ir.OpBr { return t.A == to }
+	if t.Op == ir.OpCondBr { return t.B == to || t.C == to }
+	if t.Op == ir.OpSwitch {
+		if t.B == to { return true }
+		for k := u32(0); k < u32(t.Aux); k++ { if m.Args[t.C+k*2+1] == to { return true } }
+	}
+	return false
+}
+
+// reach marks `v` live at the start of block `rel` and of all blocks between its definition
+// and this block.
+func (w *Checker) reach(m const *ir.Module, fn ir.Func, v u32, rel u32) {
+	row := w.index[v] - 1
+	var work [maxFnBlocks]u32
+	n := usize(1)
+	work[0] = rel
+	for step := usize(0); step <= maxFnBlocks && n > 0; step++ {
+		n--
+		r := work[n]
+		if (w.liveIn[row][r/64] & (u64(1) << u64(r%64))) != 0 { continue }
+		w.liveIn[row][r/64] |= u64(1) << u64(r%64)
+		for p := u32(0); p < fn.BlockCount; p++ {
+			if !targetOf(m, fn.BlockStart+p, fn.BlockStart+r) { continue }
+			blk := m.Blocks[fn.BlockStart+p]
+			d := w.def[v]
+			if d > blk.InstStart && d <= blk.InstStart+blk.InstCount { continue }
+			if (w.liveIn[row][p/64]&(u64(1)<<u64(p%64))) == 0 && n < maxFnBlocks { work[n] = p; n++ }
+		}
+	}
+}
+
+func (w const *Checker) liveOut(m const *ir.Module, fn ir.Func, v u32, rel u32) bool {
+	for r := u32(0); r < fn.BlockCount; r++ { if w.liveAt(v, r) && targetOf(m, fn.BlockStart+rel, fn.BlockStart+r) { return true } }
+	return false
+}
+
+// start puts both sides at the beginning of block `b`.
+func (w *Checker) start(b u32) {
+	w.blk = b
+	w.evN[0] = 0; w.evN[1] = 0
+	w.argN[0] = 0; w.argN[1] = 0
+	w.memIn = w.X.Var()
+	w.mem[0] = w.memIn
+	w.mem[1] = w.memIn
+	w.slotN = 0
+	w.lost = false
+	w.cmpA = 0
+	for i := usize(0); i < 32; i++ { w.reg[i] = w.X.Var(); w.low8[i] = 0 }
+}
+
+// slotAt reads a frame slot of the machine.
+func (w *Checker) slotAt(m const *ir.Module, disp i32) u32 {
+	for i := w.slotN; i > 0; i-- { if w.slots[i-1].disp == disp { return w.slots[i-1].t } }
+	var t u32 = 0
+	if w.arch == RV64 { if disp == 0 { t = w.ra } else if disp == 8 { t = w.closure } } else if disp == 0 { t = w.oldBase } else if disp == 8 { t = w.ra } else if w.envSlot != 0 && disp == w.envSlot { t = w.closure }
+	if t == 0 && w.blk != 0 {
+		rel := w.blk - m.Funcs[w.fn].BlockStart
+		for i := usize(0); i < w.valN && t == 0; i++ {
+			v := w.vals[i]
+			if w.has[v] && w.slot[v] == disp && !wide(m, v) && w.liveAt(v, rel) { t = w.outside(m, v, 48) }
+		}
+	}
+	if t == 0 { t = w.X.Var() }
+	w.slotSet(disp, t)
+	return t
+}
+
+func (w *Checker) slotSet(disp i32, t u32) {
+	for i := usize(0); i < w.slotN; i++ { if w.slots[i].disp == disp { w.slots[i].t = t; return } }
+	if w.slotN >= maxSlots { w.bad(BadLimit, 0, 0, false); return }
+	w.slots[w.slotN] = slotVal{disp: disp, t: t}
+	w.slotN++
+}
+
+// place splits an address into a frame slot, or memory. Stack objects are memory.
+func (w const *Checker) place(addr u32) (i32, bool) {
+	var k i64 = 0
+	q := w.X.T[addr]
+	if addr != w.base {
+		if q.Op != TmAdd || q.A != w.base || w.X.T[q.B].Op != TmConst { return 0, false }
+		k = w.X.T[q.B].K
+	}
+	if k >= i64(w.frameLo) && k < i64(w.frameHi) { return 0, false }
+	return i32(k), true
+}
+
+func (w *Checker) loadAt(m const *ir.Module, addr u32, bytes u32) u32 {
+	if d, ok := w.place(addr); ok && bytes == 8 { return w.slotAt(m, d) }
+	return w.X.Load(w.mem[1], addr, bytes)
+}
+
+func (w *Checker) storeAt(addr u32, t u32, bytes u32) {
+	if d, ok := w.place(addr); ok && bytes == 8 { w.slotSet(d, t); return }
+	w.mem[1] = w.X.Store(w.mem[1], addr, t, bytes)
+}
+
+// forget is the machine after an instruction without a rule.
+// `direct`: the first operand is not loaded from its slot.
+func (w *Checker) forget(m const *ir.Module, i u32, direct bool) {
+	ins := m.Insts[i]
+	w.event(1, Event{Kind: EvOpen, A: w.mem[1], Src: i})
+	// Its operands must be where the instruction takes them: in their slots, or, after a
+	// peephole rule removed the store, in rax.
+	for q := u32(0); q < 4096 && w.Rep.OK; q++ {
+		v := operand(m, &ins, q)
+		if v == 0xFFFFFFFF { break }
+		if v == 0 || v >= m.ValCount || w.index[v] == 0 || !w.has[v] || wide(m, v) { continue }
+		t := w.read(m, v, 48)
+		found := false
+		if direct && q == 0 { found = w.reg[0] == t } // lower.fc stores every result from rax
+		if !found && !w.equal(t, w.slotAt(m, w.slot[v]), BadValue, i, v) { return }
+	}
+	r, mem := w.unknown(i)
+	w.mem[1] = mem
+	for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.reg[k] = w.X.Var(); w.low8[k] = 0 } }
+	w.cmpA = 0
+	if ins.Dst == 0 || wide(m, ins.Dst) { return }
+	if w.has[ins.Dst] { w.slotSet(w.slot[ins.Dst], r) }
+	if w.arch == X64 { w.reg[0] = r } // the next instruction can take it from the register
+}
+
+// compareEvents returns true when the block goes on to other blocks.
+func (w *Checker) compareEvents(m const *ir.Module, b u32) bool {
+	if !w.Rep.OK { return false }
+	if w.evN[0] != w.evN[1] { w.bad(BadShape, m.Blocks[b].InstStart, 0, true); return false }
+	for i := usize(0); i < w.evN[0]; i++ {
+		p := w.ev[0][i]
+		q := w.ev[1][i]
+		if p.Kind != q.Kind {
+			// `if c goto a else a` and a jump are the same.
+			w.bad(BadShape, p.Src, 0, true)
+			return false
+		}
+		if p.Kind == EvOpen { if p.Src != q.Src { w.bad(BadShape, p.Src, 0, true); return false }; if !w.equal(p.A, q.A, BadMemory, p.Src, 0) { return false } }
+		if p.Kind == EvTrap { if !w.equal(p.A, q.A, BadTrap, p.Src, 0) { return false } }
+		if p.Kind == EvCall {
+			if p.K != q.K || p.Count > q.Count { w.bad(BadCall, p.Src, 0, true); return false }
+			for k := u32(0); k < p.Count; k++ { if !w.equal(w.args[0][p.First+k], w.args[1][q.First+k], BadCall, p.Src, 0) { return false } }
+			if !w.equal(p.A, q.A, BadMemory, p.Src, 0) { return false }
+		}
+		if p.Kind == EvJump && p.K != q.K { w.bad(BadEnd, p.Src, 0, true); return false }
+		if p.Kind == EvFork {
+			c := q.A
+			if p.K == q.L && p.L == q.K && p.K != p.L { c = w.X.Not(c); e := q.K; q.K = q.L; q.L = e }
+			if p.K != q.K || p.L != q.L { w.bad(BadEnd, p.Src, 0, true); return false }
+			if !w.equal(p.A, c, BadEnd, p.Src, 0) { return false }
+		}
+		if p.Kind == EvRet {
+			if p.A != 0 && !w.equal(p.A, q.A, BadResult, p.Src, 0) { return false }
+			if !w.equal(p.B, q.B, BadMemory, p.Src, 0) { return false }
+		}
+	}
+	if w.evN[0] == 0 { return false }
+	last := w.ev[0][w.evN[0]-1].Kind
+	if last != EvJump && last != EvFork { return false }
+	if !w.equal(w.mem[0], w.mem[1], BadMemory, m.Blocks[b].InstStart, 0) { return false }
+	return true
+}
+
+func (w *Checker) compareBlock(m const *ir.Module, b u32) {
+	if !w.compareEvents(m, b) { return }
+	w.side = 0
+	fn := m.Funcs[w.fn]
+	for i := usize(0); i < w.valN; i++ {
+		v := w.vals[i]
+		if !w.has[v] || wide(m, v) || !w.liveOut(m, fn, v, b-fn.BlockStart) { continue }
+		if !w.equal(w.read(m, v, 48), w.slotAt(m, w.slot[v]), BadValue, w.def[v], v) { return }
+	}
+	// Saved registers stay in their slots.
+	if w.arch == RV64 {
+		if !w.equal(w.slotAt(m, 0), w.ra, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 8), w.closure, BadFrame, 0, 0) { return }
+	} else if !w.equal(w.slotAt(m, 0), w.oldBase, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 8), w.ra, BadFrame, 0, 0) || (w.envSlot != 0 && !w.equal(w.slotAt(m, w.envSlot), w.closure, BadFrame, 0, 0)) { return }
+}
+
+// params: after the prologue the parameters are in their slots.
+func (w *Checker) params(m const *ir.Module, regs const []u32) {
+	fn := m.Funcs[w.fn]
+	for k := u32(0); k < fn.ParamCount && usize(k) < len(regs); k++ {
+		v := m.ParamVals[fn.ParamStart+k]
+		if wide(m, v) { return } // the words do not match the registers any more
+		if w.has[v] && !w.equal(w.slotAt(m, w.slot[v]), regs[k], BadFrame, 0, v) { return }
+	}
+}
+
+func stackObjects(w *Checker, m const *ir.Module, f u32, from i32, down bool) bool {
+	fn := m.Funcs[f]
+	at := from
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for k := u32(0); k < blk.InstCount; k++ {
+			ins := m.Insts[blk.InstStart+k]
+			if ins.Op != ir.OpAlloca { continue }
+			n := i32(frame.Size(m, ins.TypeID, 8))
+			if down { at -= n; w.alloc[blk.InstStart+k] = at } else { w.alloc[blk.InstStart+k] = at; at += n }
+		}
+	}
+	if down { return at >= w.frameLo }
+	return at <= w.frameHi
+}
+
+// CheckPass compares a module with the result of a pass that keeps its blocks and changes
+// instructions in their places. An assert that the pass removed because of a proof counts as
+// trusted: this check does not look at the proof.
+func (w *Checker) CheckPass(old const *ir.Module, m const *ir.Module) Report {
+	w.Rep = Report{OK: true}
+	w.arch = Pass
+	w.envSlot = 0
+	w.X.Proofs = 0
+	w.X.CertBytes = 0
+	w.fn = 0
+	w.blk = 0
+	if old.FuncCount != m.FuncCount || old.BlockCount != m.BlockCount || old.InstCount != m.InstCount || old.GlobalCount != m.GlobalCount { w.bad(BadShape, 0, 0, false); return w.Rep }
+	for i := usize(0); i < ir.MaxInsts && u32(i) < m.InstCount; i++ { w.stampOf[i] = 0; w.alloc[i] = 0 }
+	for f := u32(0); f < m.FuncCount && w.Rep.OK; f++ {
+		fn := m.Funcs[f]
+		if fn.BlockCount == 0 { continue }
+		w.blk = 0
+		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
+		for g := u32(0); g < m.GlobalCount; g++ { w.globals[g] = w.X.Sym(SymBss, i64(g)) }
+		w.frameLo = 0
+		w.frameHi = 0x7FFFFFFF
+		if !stackObjects(w, m, f, 0, false) { w.bad(BadLimit, 0, 0, false); break }
+		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount && w.Rep.OK; b++ {
+			if old.Blocks[b].InstStart != m.Blocks[b].InstStart || old.Blocks[b].InstCount != m.Blocks[b].InstCount { w.bad(BadShape, 0, 0, false); break }
+			w.start(b)
+			open := w.Rep.Open
+			insts := w.Rep.Insts
+			trusted := w.Rep.Trusted
+			w.lowBlock(old, b, 0)
+			for i := usize(0); i < w.valN; i++ { if w.liveOut(m, fn, w.vals[i], b-fn.BlockStart) { w.found[i] = w.read(old, w.vals[i], 48) } }
+			w.Rep.Open = open
+			w.Rep.Insts = insts
+			w.Rep.Trusted = trusted
+			w.lowBlock(m, b, 1)
+			w.compareEvents(m, b)
+			for i := usize(0); i < w.valN && w.Rep.OK; i++ {
+				v := w.vals[i]
+				if wide(m, v) || !w.liveOut(m, fn, v, b-fn.BlockStart) { continue }
+				_ = w.equal(w.found[i], w.read(m, v, 48), BadValue, w.def[v], v)
+			}
+			w.Rep.Blocks++
+			if w.X.Full { w.bad(BadLimit, 0, 0, false) }
+		}
+		w.Rep.Funcs++
+	}
+	w.Rep.CertBytes = w.X.CertBytes
+	return w.Rep
+}

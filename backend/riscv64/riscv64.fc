@@ -66,6 +66,9 @@ const (
 type State struct {
 	Code       [MaxCode]byte
 	CodeLen    u32
+	Sel        [MaxCode / 4]RInst // Sel[i] gives the bytes at 4*i
+	CurSrc     u32
+	BlockPos   [ir.MaxBlocks]u32 // code offset of each block
 	OutBuf     [MaxOut]byte
 	OutLen     usize
 	Labels     [MaxLabels]u32
@@ -98,6 +101,7 @@ type State struct {
 
 func (s *State) Reset() {
 	s.CodeLen = 0
+	s.CurSrc = 0
 	s.OutLen = 0
 	s.LabelCount = 1
 	s.FixCount = 0
@@ -172,10 +176,70 @@ func encJ(imm i32, rd u8) u32 {
 	return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (u32(rd&31) << 7) | 0x6F
 }
 
+// RInst is a selected instruction, before it becomes bytes. A jump names its target instead of
+// a distance: the fixup kind and a label or a function. Src is the Low-MIR instruction that it
+// comes from, plus 1; 0 = prologue or runtime. memplan and tval read this list, so a check of
+// the selection does not depend on the encoder, and a check of the bytes does.
+type RInst struct {
+	Op     u8
+	F3     u8
+	F7     u8
+	Rd     u8
+	Rs1    u8
+	Rs2    u8
+	Fix    u8
+	Target u32
+	Imm    i64
+	Src    u32
+}
+
+func (s *State) sel(r RInst) {
+	r.Src = s.CurSrc
+	if usize(s.CodeLen)+4 <= MaxCode { s.Sel[s.CodeLen/4] = r }
+	s.emit32(encode(r))
+}
+
+func (s *State) selFix(op u8) {
+	r := RInst{Op: op}
+	if s.FixCount > 0 {
+		k := s.FixCount - 1
+		r.Fix = s.FixKind[k]
+		r.Target = s.FixTarget[k]
+		if op != 0x6F { r.Rd = s.FixRs1[k]; r.Rs1 = r.Rd } else if r.Fix == FixCall || r.Fix == FixCallLbl { r.Rd = RRA }
+		if op == 0x17 { r.Rs1 = 0 }
+	}
+	s.sel(r)
+}
+
+func (s *State) eR(f7 u32, rs2 u8, rs1 u8, f3 u32, rd u8, op u32) { s.sel(RInst{Op: u8(op), F7: u8(f7), F3: u8(f3), Rd: rd, Rs1: rs1, Rs2: rs2}) }
+func (s *State) eI(imm i32, rs1 u8, f3 u32, rd u8, op u32) { s.sel(RInst{Op: u8(op), F3: u8(f3), Rd: rd, Rs1: rs1, Imm: i64(imm)}) }
+func (s *State) eS(imm i32, rs2 u8, rs1 u8, f3 u32, op u32) { s.sel(RInst{Op: u8(op), F3: u8(f3), Rs1: rs1, Rs2: rs2, Imm: i64(imm)}) }
+
+// encode gives the bytes of one instruction. The distance of a jump is filled in later.
+func encode(r RInst) u32 {
+	op := u32(r.Op)
+	if r.Op == 0x33 || r.Op == 0x2F { return encR(u32(r.F7), r.Rs2, r.Rs1, u32(r.F3), r.Rd, op) }
+	if r.Op == 0x23 { return encS(i32(r.Imm), r.Rs2, r.Rs1, u32(r.F3), op) }
+	if r.Op == 0x63 { return encB(i32(r.Imm), r.Rs2, r.Rs1, u32(r.F3)) }
+	if r.Op == 0x37 { return u32(r.Imm) | (u32(r.Rd&31) << 7) | op }
+	if r.Op == 0x6F || r.Op == 0x17 || (r.Op == 0x13 && r.Fix != 0) { return op }
+	if r.Op == 0x73 { return op }
+	return encI(i32(r.Imm), r.Rs1, u32(r.F3), r.Rd, op)
+}
+
+// Reencode makes the bytes again from Sel. Tests change Sel to model a wrong selection.
+func (s *State) Reencode() bool {
+	for i := u32(0); i < s.CodeLen/4; i++ {
+		w := encode(s.Sel[i])
+		for k := u32(0); k < 4; k++ { s.Code[i*4+k] = byte(w >> (k * 8)) }
+	}
+	return s.patch()
+}
+
 func fits12(imm i32) bool { return imm >= -2048 && imm <= 2047 }
 
 func (s *State) addi(rd u8, rs1 u8, imm i32) {
-	if fits12(imm) { s.emit32(encI(imm, rs1, 0, rd, 0x13)); return }
+	if fits12(imm) { s.eI(imm, rs1, 0, rd, 0x13); return }
 	s.loadImm(RADDR, i64(imm))
 	s.add(rd, rs1, RADDR)
 }
@@ -187,44 +251,44 @@ func (s *State) bigBase(rs1 u8, imm i32) (u8, i32) {
 	s.add(RADDR, RADDR, rs1)
 	return RADDR, 0
 }
-func (s *State) lui(rd u8, imm20 u32) { s.emit32((imm20 << 12) | (u32(rd&31) << 7) | 0x37) }
-func (s *State) ld(rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encI(o, b, 3, rd, 0x03)) }
-func (s *State) sd(rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encS(o, rs2, b, 3, 0x23)) }
-func (s *State) add(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 0, rd, 0x33)) }
-func (s *State) sub(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 0, rd, 0x33)) }
-func (s *State) mul(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 0, rd, 0x33)) }
-func (s *State) div(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 4, rd, 0x33)) }
-func (s *State) and(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 7, rd, 0x33)) }
-func (s *State) or(rd u8, rs1 u8, rs2 u8)  { s.emit32(encR(0x00, rs2, rs1, 6, rd, 0x33)) }
-func (s *State) xor(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 4, rd, 0x33)) }
-func (s *State) slt(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 2, rd, 0x33)) }
-func (s *State) sltu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 3, rd, 0x33)) }
-func (s *State) xori(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 4, rd, 0x13)) }
-func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 3, rd, 0x13)) }
-func (s *State) ret() { s.emit32(encI(0, RRA, 0, RZero, 0x67)) } // JALR x0, 0(ra)
-func (s *State) ecall() { s.emit32(0x00000073) }
-func (s *State) load(f3 u32, rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encI(o, b, f3, rd, 0x03)) }
-func (s *State) store(f3 u32, rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.emit32(encS(o, rs2, b, f3, 0x23)) }
-func (s *State) sll(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 1, rd, 0x33)) }
-func (s *State) srl(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x00, rs2, rs1, 5, rd, 0x33)) }
-func (s *State) sra(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x20, rs2, rs1, 5, rd, 0x33)) }
-func (s *State) divu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 5, rd, 0x33)) }
-func (s *State) rem(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 6, rd, 0x33)) }
-func (s *State) remu(rd u8, rs1 u8, rs2 u8) { s.emit32(encR(0x01, rs2, rs1, 7, rd, 0x33)) }
-func (s *State) slli(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(sh&63), rs1, 1, rd, 0x13)) }
-func (s *State) srli(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(sh&63), rs1, 5, rd, 0x13)) }
-func (s *State) srai(rd u8, rs1 u8, sh u32) { s.emit32(encI(i32(0x400|(sh&63)), rs1, 5, rd, 0x13)) }
-func (s *State) andi(rd u8, rs1 u8, imm i32) { s.emit32(encI(imm, rs1, 7, rd, 0x13)) }
-func (s *State) jalr(rd u8, rs1 u8) { s.emit32(encI(0, rs1, 0, rd, 0x67)) }
+func (s *State) lui(rd u8, imm20 u32) { s.sel(RInst{Op: 0x37, Rd: rd, Imm: i64(i32(imm20 << 12))}) }
+func (s *State) ld(rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.eI(o, b, 3, rd, 0x03) }
+func (s *State) sd(rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.eS(o, rs2, b, 3, 0x23) }
+func (s *State) add(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 0, rd, 0x33) }
+func (s *State) sub(rd u8, rs1 u8, rs2 u8) { s.eR(0x20, rs2, rs1, 0, rd, 0x33) }
+func (s *State) mul(rd u8, rs1 u8, rs2 u8) { s.eR(0x01, rs2, rs1, 0, rd, 0x33) }
+func (s *State) div(rd u8, rs1 u8, rs2 u8) { s.eR(0x01, rs2, rs1, 4, rd, 0x33) }
+func (s *State) and(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 7, rd, 0x33) }
+func (s *State) or(rd u8, rs1 u8, rs2 u8)  { s.eR(0x00, rs2, rs1, 6, rd, 0x33) }
+func (s *State) xor(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 4, rd, 0x33) }
+func (s *State) slt(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 2, rd, 0x33) }
+func (s *State) sltu(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 3, rd, 0x33) }
+func (s *State) xori(rd u8, rs1 u8, imm i32) { s.eI(imm, rs1, 4, rd, 0x13) }
+func (s *State) sltiu(rd u8, rs1 u8, imm i32) { s.eI(imm, rs1, 3, rd, 0x13) }
+func (s *State) ret() { s.eI(0, RRA, 0, RZero, 0x67) } // JALR x0, 0(ra)
+func (s *State) ecall() { s.sel(RInst{Op: 0x73}) }
+func (s *State) load(f3 u32, rd u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.eI(o, b, f3, rd, 0x03) }
+func (s *State) store(f3 u32, rs2 u8, rs1 u8, imm i32) { b, o := s.bigBase(rs1, imm); s.eS(o, rs2, b, f3, 0x23) }
+func (s *State) sll(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 1, rd, 0x33) }
+func (s *State) srl(rd u8, rs1 u8, rs2 u8) { s.eR(0x00, rs2, rs1, 5, rd, 0x33) }
+func (s *State) sra(rd u8, rs1 u8, rs2 u8) { s.eR(0x20, rs2, rs1, 5, rd, 0x33) }
+func (s *State) divu(rd u8, rs1 u8, rs2 u8) { s.eR(0x01, rs2, rs1, 5, rd, 0x33) }
+func (s *State) rem(rd u8, rs1 u8, rs2 u8) { s.eR(0x01, rs2, rs1, 6, rd, 0x33) }
+func (s *State) remu(rd u8, rs1 u8, rs2 u8) { s.eR(0x01, rs2, rs1, 7, rd, 0x33) }
+func (s *State) slli(rd u8, rs1 u8, sh u32) { s.eI(i32(sh&63), rs1, 1, rd, 0x13) }
+func (s *State) srli(rd u8, rs1 u8, sh u32) { s.eI(i32(sh&63), rs1, 5, rd, 0x13) }
+func (s *State) srai(rd u8, rs1 u8, sh u32) { s.eI(i32(0x400|(sh&63)), rs1, 5, rd, 0x13) }
+func (s *State) andi(rd u8, rs1 u8, imm i32) { s.eI(imm, rs1, 7, rd, 0x13) }
+func (s *State) jalr(rd u8, rs1 u8) { s.eI(0, rs1, 0, rd, 0x67) }
 func (s *State) mv(rd u8, rs u8) { s.addi(rd, rs, 0) }
-func (s *State) jalLbl(lbl u32) { s.addFix(FixCallLbl, lbl, 0); s.emit32(0x6F) }
-func (s *State) jLbl(lbl u32) { s.addFix(FixJAL, lbl, 0); s.emit32(0x6F) }
+func (s *State) jalLbl(lbl u32) { s.addFix(FixCallLbl, lbl, 0); s.selFix(0x6F) }
+func (s *State) jLbl(lbl u32) { s.addFix(FixJAL, lbl, 0); s.selFix(0x6F) }
 // bnezLbl branches to lbl when rs != 0: BEQ rs, x0, +8 over a JAL (reach of +-1 MiB).
-func (s *State) bnezLbl(rs u8, lbl u32) { s.emit32(encB(8, RZero, rs, 0)); s.jLbl(lbl) }
-func (s *State) fence() { s.emit32(0x0330000F) } // fence rw, rw
+func (s *State) bnezLbl(rs u8, lbl u32) { s.sel(RInst{Op: 0x63, Rs1: rs, Rs2: RZero, Imm: 8}); s.jLbl(lbl) }
+func (s *State) fence() { s.sel(RInst{Op: 0x0F, Imm: 0x33}) } // fence rw, rw
 // amo emits an A-extension instruction with aq and rl set (sequentially consistent).
 func (s *State) amo(funct5 u32, f3 u32, rd u8, rs1 u8, rs2 u8) {
-	s.emit32((funct5 << 27) | (3 << 25) | (u32(rs2&31) << 20) | (u32(rs1&31) << 15) | (f3 << 12) | (u32(rd&31) << 7) | 0x2F)
+	s.sel(RInst{Op: 0x2F, F3: u8(f3), F7: u8((funct5 << 2) | 3), Rd: rd, Rs1: rs1, Rs2: rs2})
 }
 
 // loadImm loads any 64-bit constant. LUI and ADDI reach -0x80000000..0x7FFFF7FF, because LUI
@@ -240,17 +304,17 @@ func (s *State) loadImm(rd u8, val i64) {
 		val = (val - i64(lo)) >> 12
 	}
 	if val >= -2048 && val <= 2047 {
-		s.emit32(encI(i32(val), RZero, 0, rd, 0x13))
+		s.eI(i32(val), RZero, 0, rd, 0x13)
 	} else {
 		v32 := u32(val)
 		lo := i32(v32 & 0xFFF)
 		if lo >= 2048 { lo -= 4096 }
 		s.lui(rd, u32(i32(v32)-lo) >> 12)
-		if lo != 0 { s.emit32(encI(lo, rd, 0, rd, 0x13)) }
+		if lo != 0 { s.eI(lo, rd, 0, rd, 0x13) }
 	}
 	for k := n; k > 0; k-- {
 		s.slli(rd, rd, 12)
-		if low[k-1] != 0 { s.emit32(encI(low[k-1], rd, 0, rd, 0x13)) }
+		if low[k-1] != 0 { s.eI(low[k-1], rd, 0, rd, 0x13) }
 	}
 }
 
@@ -573,7 +637,7 @@ func (s *State) emitRegionAlloc(m const *ir.Module, ins ir.Inst) {
 	s.addi(RT6, RT6, 8)
 	s.addi(RT1, RT1, -8)
 	s.bnezLbl(RT1, zeroLoop)
-	s.addFix(FixJAL, done, 0); s.emit32(0x6F)
+	s.addFix(FixJAL, done, 0); s.selFix(0x6F)
 	s.bindLabel(trap)
 	s.addi(RA0, RZero, RegionTrapCode)
 	s.addi(RA7, RZero, 93)
@@ -596,7 +660,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 	entryFn := u32(0)
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount { entryFn = u32(m.EntryFunc) }
 	s.mv(RS11, RZero) // no fiber is running
-	s.addFix(FixCall, entryFn, 0); s.emit32(0x6F)
+	s.addFix(FixCall, entryFn, 0); s.selFix(0x6F)
 	s.addi(RA7, RZero, 93)
 	s.ecall()
 
@@ -604,6 +668,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		fn := m.Funcs[fi]
 		s.FuncOff[fi] = s.CodeLen
 		s.CurFunc = fi
+		s.CurSrc = 0
 		s.CurOp = 0
 		s.FrameSize[fi] = 0
 		s.FrameValues[fi] = 0
@@ -680,10 +745,12 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			if usize(rel) < 4096 { s.bindLabel(blkLbl[rel]) }
+			if usize(fn.BlockStart+rel) < ir.MaxBlocks { s.BlockPos[fn.BlockStart+rel] = s.CodeLen }
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
 				s.CurOp = op
+				s.CurSrc = blk.InstStart + ii + 1
 				if op == ir.OpConstInt {
 					s.loadImm(RT0, m.Const(ins.A))
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
@@ -693,7 +760,7 @@ func CompileModule(m const *ir.Module, s *State) bool {
 						s.sd(RT0, RSP, s.offOf(ins.Dst)+i32(w))
 					}
 				} else if op == ir.OpFuncAddr {
-					s.addFix(FixAddr, ins.A, RT0); s.emit32(0x17); s.emit32(0x13)
+					s.addFix(FixAddr, ins.A, RT0); s.selFix(0x17); s.selFix(0x13)
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpClosureEnv {
 					s.ld(RT0, RSP, 8)
@@ -982,17 +1049,17 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					s.sd(RT0, RSP, s.offOf(ins.Dst))
 				} else if op == ir.OpCall {
 					if !s.loadArgWords(m, ins.B, ins.C) { return false }
-					s.addFix(FixCall, ins.A, 0); s.emit32(0x6F)
+					s.addFix(FixCall, ins.A, 0); s.selFix(0x6F)
 					s.storeResultWords(m, ins.Dst)
 				} else if op == ir.OpBr {
 					trel := ins.A - fn.BlockStart
-					if usize(trel) < 4096 { s.addFix(FixJAL, blkLbl[trel], 0); s.emit32(0x6F) }
+					if usize(trel) < 4096 { s.addFix(FixJAL, blkLbl[trel], 0); s.selFix(0x6F) }
 				} else if op == ir.OpCondBr {
 					s.ld(RT0, RSP, s.offOf(ins.A))
 					trel := ins.B - fn.BlockStart
 					frel := ins.C - fn.BlockStart
 					if usize(trel) < 4096 { s.bnezLbl(RT0, blkLbl[trel]) }
-					if usize(frel) < 4096 { s.addFix(FixJAL, blkLbl[frel], 0); s.emit32(0x6F) }
+					if usize(frel) < 4096 { s.addFix(FixJAL, blkLbl[frel], 0); s.selFix(0x6F) }
 				} else if op == ir.OpReturn {
 					if ins.Aux == 1 && ins.A != 0 {
 						var rr u8 = RA0
@@ -1025,10 +1092,15 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		}
 	}
 
+	s.CurSrc = 0
 	if s.LblContStart != 0 { s.emitContRuntime() }
 	if !s.applyFuncRelocs(m) { return false }
 
-	// Patch JAL / BNE / Call fixups
+	return s.patch()
+}
+
+// patch fills the distances of jumps, calls and addresses.
+func (s *State) patch() bool {
 	for i := u32(0); i < s.FixCount; i++ {
 		pos := s.FixPos[i]
 		var target u32 = 0

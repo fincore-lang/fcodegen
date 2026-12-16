@@ -1,0 +1,130 @@
+// Memory of the final file (`memplan/file.fc`), stage A7.
+//
+// The plan and the account use the numbers of the backend. A loader uses the numbers in the
+// file. So this code reads the segments from the program headers and the size of each frame
+// from the bytes of its first instructions, and compares both with the numbers of the backend.
+package memplan pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	FileOk       u8 = 0
+	FileShape    u8 = 1 // not the file of the linker
+	FileSegments u8 = 2
+	FileFrame    u8 = 3
+)
+
+func FileName(w u8) string {
+	if w == FileShape { return "the file is not complete" }
+	if w == FileSegments { return "a segment has another size" }
+	if w == FileFrame { return "a frame has another size" }
+	return "ok"
+}
+
+type FileMemory struct {
+	Code   u64 // with constants on x86-64
+	Data   u64 // loaded from the file, writable
+	Zero   u64 // writable, filled with zeros
+	Vaddr  u64 // address of the code
+	Off    usize // offset of the code
+	Frames [ir.MaxFuncs]u32
+	Why    u8
+	Func   u32 // FileFrame: the function
+}
+
+func little(b const []byte, at usize, n usize) u64 {
+	var v u64 = 0
+	for k := usize(0); k < n && k < 8; k++ { if at+k < len(b) { v |= u64(b[at+k]) << u64(k*8) } }
+	return v
+}
+
+// segments reads the program headers of an ELF64 file for `machine`.
+func (o *FileMemory) segments(b const []byte, machine u64) bool {
+	o.Code = 0
+	o.Data = 0
+	o.Zero = 0
+	o.Why = FileShape
+	if len(b) < 64 || little(b, 0, 4) != 0x464C457F || little(b, 18, 2) != machine { return false }
+	at := little(b, 32, 8)
+	n := little(b, 56, 2)
+	if n > 8 || at > u64(len(b)) || at+n*56 > u64(len(b)) { return false }
+	for i := u64(0); i < n && i < 8; i++ {
+		p := usize(at + i*56)
+		if little(b, p, 4) != 1 { continue }
+		flags := little(b, p+4, 4)
+		off := little(b, p+8, 8)
+		file := little(b, p+32, 8)
+		mem := little(b, p+40, 8)
+		if file > mem || off > u64(len(b)) || file > u64(len(b))-off { return false }
+		if (flags & 1) != 0 {
+			if o.Code != 0 || (flags&2) != 0 || mem != file { return false } // one segment, not writable
+			o.Code = file
+			o.Vaddr = little(b, p+16, 8)
+			o.Off = usize(off)
+		} else { o.Data += file; o.Zero += mem - file }
+	}
+	o.Why = FileOk
+	return o.Code > 0
+}
+
+func (o *FileMemory) differs(why u8, f u32) bool { o.Why = why; o.Func = f; return false }
+
+// frameRV runs the first instructions until one changes sp. A large frame needs a constant in
+// another register first. 0 means that these instructions do not reserve a frame.
+func frameRV(b const []byte, at usize) u32 {
+	var val [32]i64
+	for k := usize(0); k < 6; k++ {
+		w := little(b, at+k*4, 4)
+		op := w & 0x7F
+		rd := usize((w >> 7) & 31)
+		f3 := (w >> 12) & 7
+		r1 := usize((w >> 15) & 31)
+		r2 := usize((w >> 20) & 31)
+		imm := i64(w<<32) >> 52
+		var v i64 = 0
+		if op == 0x37 { v = i64(w<<32) >> 32; v = v & ^i64(4095) } else if op == 0x13 && f3 == 0 { v = val[r1] + imm } else if op == 0x1B && f3 == 0 { v = i64(u64(val[r1]+imm)<<32) >> 32 } else if op == 0x33 && f3 == 0 && (w>>25) == 0 { v = val[r1] + val[r2] } else if op == 0x13 && f3 == 1 { v = val[r1] << u64(r2) } else { return 0 }
+		if rd == 2 { if v > 0 || v < -0x7FFFFFFF { return 0 }; return u32(-v) }
+		if rd != 0 { val[rd] = v }
+	}
+	return 0
+}
+
+// FileRV64 reads the file of riscv64.LinkELF64.
+func FileRV64(m const *ir.Module, s const *riscv64.State, o *FileMemory) bool {
+	b := s.OutBuf[:s.OutLen]
+	if !o.segments(b, 243) { return o.differs(FileShape, 0) }
+	var zero u64 = 0
+	if s.NeedRegion { zero = u64(riscv64.RegionHdr) + u64(s.RegionBytes) }
+	if o.Code != u64(s.CodeLen) || o.Data != u64(s.DataLen) || o.Zero != zero { return o.differs(FileSegments, 0) }
+	for f := u32(0); f < m.FuncCount; f++ {
+		o.Frames[f] = 0
+		if m.Funcs[f].BlockCount == 0 { continue }
+		o.Frames[f] = frameRV(b, o.Off+usize(s.FuncOff[f]))
+		if o.Frames[f] != s.FrameSize[f] { return o.differs(FileFrame, f) }
+	}
+	return true
+}
+
+// FileX64 reads the file of x64.LinkELF64.
+func FileX64(m const *ir.Module, s const *x64.State, o *FileMemory) bool {
+	b := s.OutBuf[:s.OutLen]
+	if !o.segments(b, 62) { return o.differs(FileShape, 0) }
+	code := ((u64(s.CodeLen) + 15) & ^u64(15)) + u64(s.TotalRoLen())
+	if o.Code != code || o.Data != 0 || o.Zero != u64(s.BssLen) { return o.differs(FileSegments, 0) }
+	for f := u32(0); f < m.FuncCount && usize(f) < x64.MaxFuncs; f++ {
+		o.Frames[f] = 0
+		if m.Funcs[f].BlockCount == 0 { continue }
+		at := o.Off + usize(s.Funcs[f].StartOff)
+		if little(b, at, 1) != 0x55 { return o.differs(FileFrame, f) } // push rbp
+		mov := little(b, at+1, 3)
+		if mov != 0xE58948 && mov != 0xEC8B48 { return o.differs(FileFrame, f) } // mov rbp, rsp
+		sub := little(b, at+4, 3)
+		if sub == 0xEC8148 { o.Frames[f] = u32(little(b, at+7, 4)) } else if sub == 0xEC8348 { o.Frames[f] = u32(little(b, at+7, 1)) } // sub rsp, n
+		if o.Frames[f] != u32(s.FrameSize[f]) { return o.differs(FileFrame, f) }
+	}
+	return true
+}

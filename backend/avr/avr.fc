@@ -50,6 +50,9 @@ type State struct {
 	FixBit     [MaxFixups]u8
 	FixCount   u32
 	FuncOff    [ir.MaxFuncs]u32
+	FrameTop   [ir.MaxFuncs]u32 // first free SRAM byte after the slots of the function
+	Gaps       u32 // instructions without code, or with code for another width; see Supported
+	FirstGap   u32
 	ValOff     [256]u16
 	ValBase    u32
 	NeedRegion  bool
@@ -62,6 +65,8 @@ func (s *State) Reset() {
 	s.HexLen = 0
 	s.LabelCount = 1
 	s.FixCount = 0
+	s.Gaps = 0
+	s.FirstGap = 0
 	s.NeedRegion = false
 	s.RegionBytes = 0
 	s.RegionBase = 0
@@ -279,6 +284,23 @@ func (s *State) patchFixups() bool {
 	return true
 }
 
+// Supported reports whether the backend gives the instruction its meaning: one word of 16
+// bits, and only some operations. CompileModule still accepts other instructions, because ZeroGo
+// compiles whole modules whose unused functions have them. It counts them in State.Gaps. A
+// program is right only if its functions have no gap.
+func Supported(m const *ir.Module, ins const *ir.Inst) bool {
+	op := ins.Op
+	if op == ir.OpCmp { return ins.Aux >= ir.CmpEq && ins.Aux <= ir.CmpSGe }
+	if op == ir.OpBinary { return (ins.Aux == ir.BinAdd || ins.Aux == ir.BinSub) && m.Types.SizeOf(ins.TypeID) == 2 }
+	if op == ir.OpUnary { return ins.Aux == ir.UnNot || ins.Aux == ir.UnNeg }
+	if op == ir.OpLoad || op == ir.OpStore {
+		n := m.Types.SizeOf(ins.TypeID)
+		return n == 2 && ((op == ir.OpLoad && ins.B == 0) || (op == ir.OpStore && ins.C == 0))
+	}
+	if op == ir.OpReturn { return ins.Aux <= 1 }
+	return op == ir.OpConstInt || op == ir.OpCopy || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpCondBr || op == ir.OpRegionEnter || op == ir.OpRegionAlloc || op == ir.OpRegionExit || op == ir.OpNop || op == ir.OpLoc || op == ir.OpAssume || op == ir.OpTrustBoundary || op == ir.OpEndBorrow
+}
+
 // CompileModule compiles an fMIR Module into 16-bit AVR ATmega32U4 machine code + Intel HEX!
 func CompileModule(m const *ir.Module, s *State) bool {
 	s.Reset()
@@ -324,6 +346,8 @@ func CompileModule(m const *ir.Module, s *State) bool {
 		if allocaOff > frameTop { return false }
 		extra := frame.Bytes(m, fn, 2, frameTop - allocaOff)
 		if extra < 0 { return false }
+		s.FrameTop[fi] = allocaOff + u32(extra)
+		if fn.ParamCount > 1 { s.Gaps++ }
 
 		var blkLbl [128]u32
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 128; rel++ {
@@ -341,6 +365,10 @@ func CompileModule(m const *ir.Module, s *State) bool {
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
+				if !Supported(m, &ins) {
+					if s.Gaps == 0 { s.FirstGap = blk.InstStart + ii }
+					s.Gaps++
+				}
 				if op == ir.OpConstInt {
 					v := u16(m.Const(ins.A))
 					s.ldi(24, u8(v&0xFF)); s.ldi(25, u8(v>>8))

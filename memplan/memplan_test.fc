@@ -6,6 +6,7 @@ package memplan_test with Globals
 import (
 	"std/testing"
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/memplan"
 	"github.com/fincore-lang/fmir/eval"
 	"github.com/fincore-lang/fmir/highmir"
@@ -156,4 +157,60 @@ func TestMeasuredFrameChangesThePlan(t *testing.T) {
 	for a := u32(0); a < 5; a++ { if runs(t, a) > tg.Stack { t.Error("limit") } }
 	tg.Stack = 64
 	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitRefused || pn.Why != highverify.RejStack { t.Error("no frame fits in 64 bytes") }
+}
+
+var xs x64.State
+var xl x64.LowerCtx
+var xvm x64.X64VM
+var xd memplan.DepthWork
+
+// The same on x86-64: the objects fit, the frame with its value slots does not. The machine
+// model runs the linked file and never goes below the computed stack.
+func TestMeasuredFrameChangesThePlanX64(t *testing.T) {
+	if !load(t, pair) { return }
+	tg := highverify.DefaultTarget()
+	var rounds u32 = 0
+	whole, r := memplan.FitX64(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &xs, &xl, &xd, &rounds)
+	if r != memplan.FitOk || rounds != 1 || u64(whole) <= pn.Best.Stack { t.Error("no limit"); return }
+	for k := u32(0); k < 2; k++ {
+		tg.Stack = u64(whole) - u64(k)
+		deep, q := memplan.FitX64(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &xs, &xl, &xd, &rounds)
+		if q != memplan.FitOk || u64(deep) > tg.Stack || (rounds > 1) != (k == 1) { t.Error("limit"); return }
+		for a := u32(0); a < 5; a++ {
+			if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return }
+			main := addMain(0, a)
+			if !x64.CompileModule(&m, &xs, &xl, false) || !x64.LinkELF64(&xs) { t.Error("x64"); return }
+			args := [1]u64{u64(a)}
+			h := it.Run(&g, 0, args[:], 100000)
+			got, done := xvm.Run(&xs, 3000000)
+			if !done || (h.Status == highmir.RunTrap) != (xvm.Stop == x64.StopTrap) || (h.Status == highmir.RunOk && got != base+i64(h.Value)) { t.Error("x64 result"); return }
+			if x64.VMStackTop-xvm.LowSP > u64(deep)+u64(xs.FrameSize[main])+32 { t.Error("more stack than computed"); return }
+		}
+	}
+	if plan.Sites[0].Place == highmir.PlaceFrame && plan.Sites[1].Place == highmir.PlaceFrame { t.Error("one buffer must leave the frame") }
+	tg.Stack = 40
+	if _, q := memplan.FitX64(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &xs, &xl, &xd, &rounds); q != memplan.FitRefused || pn.Why != highverify.RejStack { t.Error("no frame fits in 40 bytes") }
+}
+
+var fm memplan.FileMemory
+
+// The sizes come from the file: another frame or another segment in the bytes is a difference.
+func TestFileHasTheMeasuredMemory(t *testing.T) {
+	if !load(t, pair) { return }
+	tg := highverify.DefaultTarget()
+	var rounds u32 = 0
+	if _, r := memplan.FitX64(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &xs, &xl, &xd, &rounds); r != memplan.FitOk { t.Error("fit"); return }
+	_ = addMain(0, 1)
+	if !riscv64.CompileModule(&m, &st) || !riscv64.LinkELF64(&st) || !x64.CompileModule(&m, &xs, &xl, false) || !x64.LinkELF64(&xs) { t.Error("link"); return }
+	if !memplan.FileRV64(&m, &st, &fm) { t.Error(memplan.FileName(fm.Why)) }
+	if !memplan.FileX64(&m, &xs, &fm) { t.Error(memplan.FileName(fm.Why)) }
+	at := usize(riscv64.ELFCodeOff) + usize(st.FuncOff[0])
+	st.OutBuf[at+3] ^= 0x04
+	if memplan.FileRV64(&m, &st, &fm) || fm.Why != memplan.FileFrame || fm.Func != 0 { t.Error("frame in rv64") }
+	st.OutBuf[at+3] ^= 0x04
+	st.OutBuf[64+40] ^= 4
+	if memplan.FileRV64(&m, &st, &fm) || fm.Why == memplan.FileOk { t.Error("segment in rv64") }
+	at = usize(xs.LastTextVaddr-x64.ELFBaseVaddr) + usize(xs.Funcs[0].StartOff)
+	xs.OutBuf[at+7] ^= 0x10
+	if memplan.FileX64(&m, &xs, &fm) || fm.Why != memplan.FileFrame { t.Error("frame in x64") }
 }

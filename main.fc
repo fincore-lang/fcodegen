@@ -6,13 +6,18 @@
 //   fcodegen emit-wasm <out.wasm>
 //   fcodegen emit-rp2040 <out.uf2>
 //   fcodegen emit-avr <out.hex>
+//   fcodegen chain              evidence from High-MIR to the file, for every sample and target
 package main with Stdio, FS, Env
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
 	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/chain"
 	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/tasks"
 	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/backend/aarch64"
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
@@ -21,6 +26,48 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/avr"
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
+
+// chainReport runs every sample on every target and prints the three kinds of evidence apart.
+func chainReport() error with Stdio {
+	region r {
+		w := r.Alloc[chain.Work]()
+		g := r.Alloc[highmir.Graph]()
+		p := r.Alloc[highmir.Parser]()
+		var buf [4096]byte
+		for target := chain.RV64; target < chain.Targets; target++ {
+			var t chain.Totals
+			for i := u32(0); i < samples.Count+tasks.Count; i++ {
+				code := ""
+				name := "main"
+				var la u32 = 20
+				var lb u32 = 1
+				var stack u32 = 3904
+				if i < samples.Count { s := samples.Get(i); code = s.Text; name = s.Name; la = s.LimA; lb = s.LimB } else { code = tasks.Text(i - samples.Count); if i == samples.Count { name = "echo" } }
+				if i == samples.Count+1 { stack = 6720 }
+				if !highmir.Parse(const []byte(code), g, p) { return ErrIO }
+				f, ok := g.FindFunc(const []byte(name))
+				if !ok { return ErrIO }
+				edge := [4]u32{0, 1, 5, 255}
+				var in [4]chain.Input
+				for k := usize(0); k < 4; k++ {
+					in[k] = chain.Input{A: edge[k], B: edge[(k+k)%4]}
+					if in[k].A > la { in[k].A = la }
+					if in[k].B > lb { in[k].B = lb }
+				}
+				_ = w.Run(g, f, in[:], target, stack)
+				t.Add(&w.Rep)
+				n := usize(0)
+				w.Render(name, buf[:], &n)
+				_ = Stdio.WriteStdout(buf[:n])
+			}
+			_ = Stdio.WriteStdout(r.Fmt("TOTAL %s: programs=%d whole=%d part=%d stopped=%d failed=%d\n", chain.TargetName(target), t.Runs, t.Whole, t.Part, t.Stopped, t.Failed))
+			_ = Stdio.WriteStdout(r.Fmt("  proven: certificates=%d terms=%d instructions_against_bytes=%d open=%d passes=%d\n", t.Certs, t.Terms, t.Bytes, t.Open, t.Passes))
+			_ = Stdio.WriteStdout(r.Fmt("  tested: runs=%d\n  trusted: omitted_checks=%d, and the lowering of High-MIR, the rules for terms, the decoder, the certificate checker\n", t.Tests, t.Trust))
+			if t.Failed > 0 { return ErrIO }
+		}
+	}
+	return nil
+}
 
 func buildDemoModule(m *ir.Module) {
 	m.Reset("fcodegen_demo", ir.LayoutX64())
@@ -99,6 +146,7 @@ func main() error with Stdio, FS, Env {
 	cmd := ""
 	if argc >= 2 { cmd = Env.Arg(1) }
 	cb := const []byte(cmd)
+	if ir.BytesEqStr(cb, "chain") { return chainReport() }
 	if ir.BytesEqStr(cb, "version") {
 		_ = Stdio.WriteStdout(const []byte("fcodegen v0.7.26 (8 Zero-Toolchain Targets + Zero-GC Perceus RC, Continuations, Hash Map & Stdout Runtime + DWARF4 + SSE2 + RUP-TV)\n"))
 		return nil

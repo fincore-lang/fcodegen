@@ -354,8 +354,14 @@ func runLocalAllocElide(m *ir.Module, st *OptState) u32 {
 
 // OptimizeModule runs bounded fixpoint optimization passes over `m`, recording
 // each transformation as a composable HoTT equivalence path step `Id[IR](a, b)`.
-func OptimizeModule(m *ir.Module, st *OptState) {
+func OptimizeModule(m *ir.Module, st *OptState) { _ = OptimizeSteps(m, st, 0) }
+
+// OptimizeSteps is OptimizeModule that stops after `limit` steps that changed the module
+// (0 = no limit). It returns the number of these steps. A checker can so compare every pass
+// with its own input: the passes are the same for the same module.
+func OptimizeSteps(m *ir.Module, st *OptState, limit u32) u32 {
 	anyRecorded := false
+	var steps u32 = 0
 	h := m.Fingerprint()
 	for round := u32(0); round < 4; round++ {
 		st.reset(m.ValCount)
@@ -387,6 +393,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassOptAssertElide, ir.ProofDischarge, h, hNext, elidedCnt, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 		}
 
 		// 2. Copy propagation across operands
@@ -435,6 +443,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassOptCopyProp, ir.ProofRewrite, h, hNext, cpCnt, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 		}
 
 		// 3. Constant folding
@@ -489,6 +499,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRewrite, h, hNext, m.OptFolded-preFold, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 		}
 
 		// 4. Bounded E-Graph algebraic rewrites
@@ -498,6 +510,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h, hNext, egCnt, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 			changed = true
 		}
 
@@ -508,6 +522,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, allocElideCnt, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 			changed = true
 		}
 
@@ -581,6 +597,8 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 			_ = m.RecordProofStep(ir.PassOptDCE, ir.ProofRewrite, h, hNext, dceCnt, 0)
 			h = hNext
 			anyRecorded = true
+			steps++
+			if steps == limit { return steps }
 		}
 
 		if !changed {
@@ -590,4 +608,5 @@ func OptimizeModule(m *ir.Module, st *OptState) {
 	if !anyRecorded {
 		_ = m.RecordProofStep(ir.PassOptFold, ir.ProofRefl, h, h, 0, 0)
 	}
+	return steps
 }

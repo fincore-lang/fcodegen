@@ -742,6 +742,9 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		if !lowerOneFunc(m, s, lc, &rt, fi, win64) {
 			return false
 		}
+		s.CurSrc = 0
+		s.FuncM[fi] = fnMStart
+		s.FuncMEnd[fi] = s.MInstCount
 		_ = ApplyISLERange(s, fnMStart, s.MInstCount)
 	}
 
@@ -1169,6 +1172,13 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 		frameSz := (-curOff + 15) & ^i32(15)
 		if win64 { frameSz += 32 } // shadow space
 		lc.FrameSz = frameSz
+		if usize(fi) < MaxFuncs {
+			s.FrameSize[fi] = frameSz
+			s.AllocaTop[fi] = allocaOff
+			s.EnvOff[fi] = lc.EnvOff
+			s.SretOff[fi] = lc.SretOff
+		}
+		s.CurSrc = 0
 
 		// Allocate labels for every block (fail loudly instead of dropping branches)
 		if usize(fn.BlockCount) > ir.MaxBlocks {
@@ -1238,11 +1248,14 @@ func lowerOneFunc(m const *ir.Module, s *State, lc *LowerCtx, rt const *RuntimeL
 			bid := fn.BlockStart + rel
 			blk := m.Blocks[bid]
 			if usize(rel) < ir.MaxBlocks {
+				if usize(bid) < MaxLabels { s.BlockM[bid] = s.MInstCount + 1 }
+				s.CurSrc = 0
 				s.EmitM(MInst{Op: MOpLabel, Imm: i64(lc.BlkLbl[rel])})
 			}
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
+				s.CurSrc = blk.InstStart + ii + 1
 				if op == ir.OpNop || op == ir.OpAssume || op == ir.OpTrustBoundary || op == ir.OpEndBorrow {
 					continue
 				}

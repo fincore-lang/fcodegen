@@ -207,6 +207,16 @@ type LineEntry struct {
 type State struct {
 	MInsts     [MaxMInsts]MInst
 	MInstCount u32
+	MSrc       [MaxMInsts]u32 // Low-MIR instruction of each MInst, plus 1; 0 = prologue or runtime
+	MOff       [MaxMInsts]u32 // its code offset after EncodeMInsts
+	CurSrc     u32
+	BlockM     [MaxLabels]u32 // Low-MIR block -> MInst of its label, plus 1
+	FuncM      [MaxFuncs]u32 // first MInst of each function
+	FuncMEnd   [MaxFuncs]u32
+	FrameSize  [MaxFuncs]i32 // bytes below rbp
+	AllocaTop  [MaxFuncs]i32 // stack objects are between -FrameSize and here
+	EnvOff     [MaxFuncs]i32
+	SretOff    [MaxFuncs]i32
 
 	Code       [MaxCodeBuf]byte
 	CodeLen    u32
@@ -284,6 +294,7 @@ type State struct {
 
 func (s *State) Reset() {
 	s.MInstCount = 0
+	s.CurSrc = 0
 	s.CodeLen = 0
 	s.CodeOver = false
 	s.RoLen = 0
@@ -545,6 +556,7 @@ func (s *State) NewLabel() u32 {
 func (s *State) EmitM(ins MInst) {
 	if usize(s.MInstCount) < MaxMInsts {
 		s.MInsts[s.MInstCount] = ins
+		s.MSrc[s.MInstCount] = s.CurSrc
 		s.MInstCount++
 	}
 }
@@ -637,6 +649,7 @@ func (s *State) encodeMInstBody() {
 	for i := u32(0); i < s.MInstCount; i++ {
 		in := s.MInsts[i]
 		op := in.Op
+		s.MOff[i] = s.CodeLen
 		if op == MOpNop {
 			s.noteTVSite(&in, s.CodeLen)
 			continue
@@ -654,6 +667,7 @@ func (s *State) encodeMInstBody() {
 					if nxt.Op == MOpPop && nxt.DstK == MKReg && nxt.DstR == RBP {
 						s.emit1(0xC9)
 						i++
+						s.MOff[i] = s.CodeLen
 						continue
 					}
 				}
@@ -1022,6 +1036,10 @@ func (s *State) encodeMInstBody() {
 // and resolves all intra-module branch/call relocations.
 func (s *State) EncodeMInsts() {
 	s.encodeMInstBody()
+	s.patchCalls()
+}
+
+func (s *State) patchCalls() {
 
 	// Patch local label & function call rel32 fixups
 	for fi := u32(0); fi < s.FixupCount; fi++ {
@@ -1043,6 +1061,22 @@ func (s *State) EncodeMInsts() {
 			s.Code[p+3] = byte(rel >> 24)
 		}
 	}
+}
+
+// Reencode makes the bytes again from MInsts after CompileModule. Tests change MInsts to model
+// a wrong selection.
+func (s *State) Reencode() {
+	s.CodeLen = 0
+	s.FixupCount = 0
+	s.LineCount = 0
+	s.TVSiteCount = 0
+	// The first instruction of each function is its label.
+	s.encodeMInstBody()
+	for fi := u32(0); fi < s.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		l := s.MInsts[s.FuncM[fi]]
+		if l.Op == MOpLabel && usize(l.Imm) < MaxLabels { s.Funcs[fi].StartOff = s.Labels[u32(l.Imm)] }
+	}
+	s.patchCalls()
 }
 
 // EncodeMInstsStream encodes the current per-function MInst buffer into `s.Code`,

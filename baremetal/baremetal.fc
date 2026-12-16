@@ -1,0 +1,170 @@
+// Memory of firmware (`baremetal/baremetal.fc`), stage A7.
+//
+// Flash, RAM and stack are separate limits. An interrupt runs on the stack of the program that
+// it stops, so the stack needs room for the program and for one handler of every priority:
+// a handler can be stopped only by a higher priority. The account is valid only with a full
+// list of the handlers. Without the list the answer is Unknown, not a smaller number.
+//
+// RP2040 (Cortex-M0+): the processor saves 8 words for each interrupt, and one word more when
+// the stack was not aligned to 8 bytes. Both cores and the second stack are not included.
+// ATmega32U4: this backend gives each function fixed addresses from 0x0200 on. So a handler
+// with slots would overwrite the slots of the program, and such a program is refused.
+package baremetal pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/memplan"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxIrqs usize = 32
+
+	Fits    u8 = 1
+	Refused u8 = 2
+	Unknown u8 = 3
+
+	WhyNone   u8 = 0
+	WhyGap    u8 = 1
+	WhyFlash  u8 = 2
+	WhyRam    u8 = 3
+	WhyStack  u8 = 4
+	WhyDepth  u8 = 5
+	WhyIrqs   u8 = 6
+	WhyShared u8 = 7
+	WhyEntry  u8 = 8
+
+	irqFrame u32 = 36
+)
+
+func WhyText(w u8) string {
+	if w == WhyGap { return "the backend has no right code for an instruction" }
+	if w == WhyFlash { return "the program does not fit in flash" }
+	if w == WhyRam { return "data, arena and stack do not fit in RAM" }
+	if w == WhyStack { return "the stack limit is exceeded" }
+	if w == WhyDepth { return "the depth of calls has no bound" }
+	if w == WhyIrqs { return "the interrupt handlers are not known" }
+	if w == WhyShared { return "a handler uses the fixed addresses of the program" }
+	if w == WhyEntry { return "a handler has parameters" }
+	return "ok"
+}
+
+type Irq struct {
+	Func     u32
+	Priority u8 // equal priorities do not stop each other
+}
+
+type Limits struct {
+	Flash   u32
+	Ram     u32
+	Stack   u32
+	IrqN    usize
+	Irqs    [MaxIrqs]Irq
+	Listed  bool // Irqs has every handler that can run; IrqN == 0 means that interrupts are off
+}
+
+type Report struct {
+	Status   u8
+	Why      u8
+	Inst     u32 // WhyGap: the instruction
+	Flash    u32 // with the second stage loader
+	Data     u32 // fixed variables and fixed frames
+	Arena    u32
+	Main     u32 // stack of the program
+	Irq      u32 // stack of the handlers, all levels together
+	Levels   u32 // priorities that can be active together
+	Stack    u32 // Main + Irq
+	Ram      u32 // Data + Arena + Stack
+}
+
+func (r *Report) stop(status u8, why u8) { if r.Status == Fits { r.Status = status; r.Why = why } }
+
+// handlers adds the stack of one handler for each priority.
+func (r *Report) handlers(m const *ir.Module, l const *Limits, w const *memplan.DepthWork) {
+	var seen [256]u32
+	for i := usize(0); i < l.IrqN && i < MaxIrqs; i++ {
+		h := l.Irqs[i]
+		if h.Func >= m.FuncCount || m.Funcs[h.Func].ParamCount != 0 { r.stop(Refused, WhyEntry); return }
+		d := w.Of(h.Func)
+		if d == memplan.NoBound { r.stop(Unknown, WhyDepth); return }
+		if d+irqFrame > seen[h.Priority] { seen[h.Priority] = d + irqFrame }
+	}
+	for p := usize(0); p < 256; p++ { if seen[p] > 0 { r.Irq += seen[p]; r.Levels++ } }
+}
+
+func (r *Report) limits(l const *Limits) {
+	r.Stack = r.Main + r.Irq
+	r.Ram = r.Data + r.Arena + r.Stack
+	if r.Flash > l.Flash { r.stop(Refused, WhyFlash) }
+	if r.Stack > l.Stack { r.stop(Refused, WhyStack) }
+	if r.Ram > l.Ram { r.stop(Refused, WhyRam) }
+}
+
+// reachable marks the functions that the program or a handler can run.
+func reachable(m const *ir.Module, entry u32, l const *Limits, out *[ir.MaxFuncs]bool) {
+	for f := u32(0); f < m.FuncCount; f++ { out[f] = f == entry }
+	for i := usize(0); i < l.IrqN && i < MaxIrqs; i++ { if l.Irqs[i].Func < m.FuncCount { out[l.Irqs[i].Func] = true } }
+	for round := u32(0); round <= m.FuncCount; round++ {
+		changed := false
+		for b := u32(1); b < m.BlockCount; b++ {
+			if !out[m.Blocks[b].FuncID] { continue }
+			for k := u32(0); k < m.Blocks[b].InstCount; k++ {
+				i := m.Insts[m.Blocks[b].InstStart+k]
+				if (i.Op == ir.OpCall || i.Op == ir.OpFuncAddr) && i.A < m.FuncCount && !out[i.A] { out[i.A] = true; changed = true }
+			}
+		}
+		if !changed { return }
+	}
+}
+
+// RP2040 accounts for the module that CompileModule left in `s`.
+func RP2040(m const *ir.Module, s const *rp2040.State, entry u32, l const *Limits, w *memplan.DepthWork) Report {
+	r := Report{Status: Fits, Flash: s.Pos}
+	var run [ir.MaxFuncs]bool
+	reachable(m, entry, l, &run)
+	for b := u32(1); b < m.BlockCount; b++ {
+		f := m.Blocks[b].FuncID
+		if !run[f] { continue }
+		if m.Funcs[f].ParamCount > 4 { r.stop(Refused, WhyGap); r.Inst = m.Blocks[b].InstStart }
+		for k := u32(0); k < m.Blocks[b].InstCount; k++ {
+			i := m.Blocks[b].InstStart + k
+			if !rp2040.Supported(m, &m.Insts[i]) && r.Status == Fits { r.stop(Refused, WhyGap); r.Inst = i }
+		}
+	}
+	if s.NeedRegion { r.Arena = rp2040.RegionHdr + s.RegionBytes }
+	w.DepthsOf(m, &s.FrameSize, 0, 0)
+	r.Main = w.Of(entry)
+	if r.Main == memplan.NoBound { r.Main = 0; r.stop(Unknown, WhyDepth) }
+	if !l.Listed { r.stop(Unknown, WhyIrqs) } else { r.handlers(m, l, w) }
+	r.limits(l)
+	return r
+}
+
+// AVR accounts for an ATmega32U4 program. A call needs 2 bytes of stack; frames are fixed.
+func AVR(m const *ir.Module, s const *avr.State, entry u32, l const *Limits) Report {
+	r := Report{Status: Fits, Flash: s.Pos, Main: 2}
+	var run [ir.MaxFuncs]bool
+	reachable(m, entry, l, &run)
+	for b := u32(1); b < m.BlockCount; b++ {
+		f := m.Blocks[b].FuncID
+		if !run[f] { continue }
+		if s.FrameTop[f] > u32(avr.SramFrame)+r.Data { r.Data = s.FrameTop[f] - u32(avr.SramFrame) }
+		if m.Funcs[f].ParamCount > 1 { r.stop(Refused, WhyGap); r.Inst = m.Blocks[b].InstStart }
+		for k := u32(0); k < m.Blocks[b].InstCount; k++ {
+			i := m.Blocks[b].InstStart + k
+			if !avr.Supported(m, &m.Insts[i]) && r.Status == Fits { r.stop(Refused, WhyGap); r.Inst = i }
+		}
+	}
+	if s.NeedRegion { r.Arena = avr.RegionHdr + s.RegionBytes }
+	if !l.Listed { r.stop(Unknown, WhyIrqs) }
+	for i := usize(0); i < l.IrqN && i < MaxIrqs; i++ {
+		f := l.Irqs[i].Func
+		if f >= m.FuncCount || m.Funcs[f].ParamCount != 0 { r.stop(Refused, WhyEntry) } else if s.FrameTop[f] > u32(avr.SramFrame) { r.stop(Refused, WhyShared) }
+		// Interrupts stay off in a handler, so only one is active.
+		r.Irq = 2
+		r.Levels = 1
+	}
+	r.limits(l)
+	return r
+}

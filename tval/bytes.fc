@@ -1,0 +1,344 @@
+// Selected instructions against the bytes of the linked file (`tval/bytes.fc`), stage A7.
+//
+// Both checks read the file, not the buffer of the encoder. Each instruction is decoded, and
+// every field must be the field of the selected instruction: operation, registers, distances,
+// constants, and the addresses that the linker filled in. The RV64 decoder here is new. The
+// x86-64 check uses DecodeX64Inst of the backend; it was written apart from the encoder.
+//
+// A wrong selection passes this check, when its bytes are right. low.fc finds that.
+package tval pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+)
+
+const (
+	ByteOk       u8 = 0
+	ByteInvalid  u8 = 1 // not an instruction
+	ByteLength   u8 = 2
+	ByteOp       u8 = 3
+	ByteRegister u8 = 4
+	ByteNumber   u8 = 5 // a constant, a distance or an address
+	ByteFile     u8 = 6 // the file does not have the code
+)
+
+func ByteName(b u8) string {
+	if b == ByteInvalid { return "the bytes are not an instruction" }
+	if b == ByteLength { return "the instruction has another length" }
+	if b == ByteOp { return "the bytes are another operation" }
+	if b == ByteRegister { return "the bytes name another register" }
+	if b == ByteNumber { return "the bytes have another constant or target" }
+	if b == ByteFile { return "the file does not have the code" }
+	return "ok"
+}
+
+type ByteReport struct {
+	OK      bool
+	Why     u8
+	Checked u32
+	Open    u32 // the check has no rule for this instruction
+	Index   u32 // selected instruction
+	Offset  u32 // in the code
+	Src     u32 // Low-MIR instruction, plus 1
+}
+
+func word(b const []byte, p usize) u32 {
+	if p+4 > len(b) { return 0 }
+	return u32(b[p]) | u32(b[p+1])<<8 | u32(b[p+2])<<16 | u32(b[p+3])<<24
+}
+
+func sign(v u32, bits u32) i64 { return i64(u64(v)<<u64(64-bits)) >> u64(64-bits) }
+
+// DecodeRV reads one RV64IMA instruction.
+func DecodeRV(w u32) (riscv64.RInst, bool) {
+	var r riscv64.RInst
+	r.Op = u8(w & 127)
+	rd := u8((w >> 7) & 31)
+	f3 := u8((w >> 12) & 7)
+	a := u8((w >> 15) & 31)
+	b := u8((w >> 20) & 31)
+	if r.Op == 0x33 || r.Op == 0x2F {
+		r.Rd = rd; r.F3 = f3; r.Rs1 = a; r.Rs2 = b; r.F7 = u8(w >> 25)
+		if r.Op == 0x33 { return r, r.F7 == 0 || r.F7 == 1 || (r.F7 == 0x20 && (f3 == 0 || f3 == 5)) }
+		return r, f3 == 2 || f3 == 3
+	}
+	if r.Op == 0x13 || r.Op == 0x03 || r.Op == 0x67 {
+		r.Rd = rd; r.F3 = f3; r.Rs1 = a; r.Imm = sign(w>>20, 12)
+		if r.Op == 0x13 && f3 == 1 { return r, (w >> 26) == 0 }
+		if r.Op == 0x13 && f3 == 5 { return r, (w>>26) == 0 || (w>>26) == 16 }
+		return r, (r.Op != 0x03 || f3 != 7) && (r.Op != 0x67 || f3 == 0)
+	}
+	if r.Op == 0x23 { r.F3 = f3; r.Rs1 = a; r.Rs2 = b; r.Imm = sign(((w>>25)<<5)|((w>>7)&31), 12); return r, f3 < 4 }
+	if r.Op == 0x63 { r.F3 = f3; r.Rs1 = a; r.Rs2 = b; r.Imm = sign((w>>31)<<12|((w>>7)&1)<<11|((w>>25)&63)<<5|((w>>8)&15)<<1, 13); return r, f3 != 2 && f3 != 3 }
+	if r.Op == 0x37 || r.Op == 0x17 { r.Rd = rd; r.Imm = sign(w&0xFFFFF000, 32); return r, true }
+	if r.Op == 0x6F { r.Rd = rd; r.Imm = sign((w>>31)<<20|((w>>12)&255)<<12|((w>>20)&1)<<11|((w>>21)&1023)<<1, 21); return r, true }
+	if r.Op == 0x73 { return r, w == 0x73 }
+	if r.Op == 0x0F { r.Imm = i64((w >> 20) & 255); return r, f3 == 0 }
+	return r, false
+}
+
+// CheckBytesRV64 compares the file of LinkELF64 with the selected instructions.
+func CheckBytesRV64(s const *riscv64.State) ByteReport {
+	rep := ByteReport{OK: true}
+	out := s.OutBuf[:s.OutLen]
+	base := usize(riscv64.ELFCodeOff)
+	if base+usize(s.CodeLen) > len(out) { rep.OK = false; rep.Why = ByteFile; return rep }
+	for i := u32(0); i < s.CodeLen/4; i++ {
+		want := s.Sel[i]
+		at := i * 4
+		got, ok := DecodeRV(word(out, base+usize(at)))
+		why := ByteOk
+		if !ok { why = ByteInvalid } else if got.Op != want.Op || got.F3 != want.F3 || got.F7 != want.F7 { why = ByteOp } else if got.Rd != want.Rd || got.Rs1 != want.Rs1 || got.Rs2 != want.Rs2 { why = ByteRegister } else if want.Fix == riscv64.FixAddr {
+			// Two instructions give one address, relative to the first one.
+			if want.Op == 0x17 {
+				low, okL := DecodeRV(word(out, base+usize(at)+4))
+				if !okL || got.Imm+low.Imm != i64(s.FuncOff[want.Target])-i64(at) { why = ByteNumber }
+			}
+		} else if want.Op == 0x6F { if got.Imm != i64(rvTarget(s, &want))-i64(at) { why = ByteNumber } } else if got.Imm != want.Imm { why = ByteNumber }
+		if why != ByteOk {
+			rep.OK = false
+			rep.Why = why
+			rep.Index = i
+			rep.Offset = at
+			rep.Src = want.Src
+			return rep
+		}
+		rep.Checked++
+	}
+	return rep
+}
+
+// memIs: the operand is [base + disp].
+func memIs(d const *x64.DecodedX64, base u8, disp i32) u8 {
+	if !d.HasModRM || d.Mod == 3 { return ByteOp }
+	if d.Mod == 0 && !d.HasSIB && (d.RM&7) == 5 { return ByteOp }
+	if d.RM != base { return ByteRegister }
+	if d.Disp != disp { return ByteNumber }
+	return ByteOk
+}
+
+func regs(d const *x64.DecodedX64, reg u8, rm u8) u8 {
+	if !d.HasModRM || d.Mod != 3 { return ByteOp }
+	if d.Reg != reg || d.RM != rm { return ByteRegister }
+	return ByteOk
+}
+
+// unary checks an opcode with an operation number in place of a register.
+func unary(d const *x64.DecodedX64, ext u8, rm u8) u8 {
+	if !d.HasModRM || d.Mod != 3 || (d.Reg&7) != ext { return ByteOp }
+	if d.RM != rm { return ByteRegister }
+	return ByteOk
+}
+
+func is(ok bool) u8 { if ok { return ByteOk }; return ByteNumber }
+
+const noRule u8 = 255
+
+func aluNumber(op u8) u8 {
+	if op == x64.MOpAdd { return 0 }
+	if op == x64.MOpOr { return 1 }
+	if op == x64.MOpAnd { return 4 }
+	if op == x64.MOpSub { return 5 }
+	if op == x64.MOpXor { return 6 }
+	if op == x64.MOpCmp { return 7 }
+	return 255
+}
+
+// matchX compares one decoded instruction with a selected one.
+func matchX(s const *x64.State, in const *x64.MInst, d const *x64.DecodedX64, off u32) u8 {
+	op := in.Op
+	one := !d.TwoByte
+	w := (d.Rex & 8) != 0
+	end := off + d.Length
+	if op != x64.MOpLoadW && op != x64.MOpStoreW && d.Prefix != 0 { return ByteOp }
+	if op == x64.MOpMov {
+		if in.SrcK == x64.MKImm && in.DstK == x64.MKReg {
+			if in.Imm == 0 { if !one || d.Op != 0x31 || w { return ByteOp }; return regs(d, in.DstR, in.DstR) }
+			if one && d.Op >= 0xB8 && d.Op <= 0xBF {
+				if d.RM != in.DstR { return ByteRegister }
+				if w { return is(d.Imm == in.Imm) }
+				return is((d.Imm & 0xFFFFFFFF) == in.Imm)
+			}
+			if !one || d.Op != 0xC7 || !w || d.Mod != 3 || (d.Reg&7) != 0 { return ByteOp }
+			if d.RM != in.DstR { return ByteRegister }
+			return is(d.Imm == in.Imm)
+		}
+		if !one || !w { return ByteOp }
+		if in.DstK == x64.MKReg && in.SrcK == x64.MKReg { if d.Op != 0x89 { return ByteOp }; return regs(d, in.SrcR, in.DstR) }
+		if in.DstK == x64.MKReg {
+			if d.Op != 0x8B { return ByteOp }
+			if d.Reg != in.DstR { return ByteRegister }
+			if in.SrcK == x64.MKFrame { return memIs(d, x64.RBP, in.Disp) }
+			return memIs(d, in.SrcR, in.Disp)
+		}
+		b := in.DstR
+		if in.DstK == x64.MKFrame { b = x64.RBP }
+		if in.SrcK == x64.MKImm { if d.Op != 0xC7 { return ByteOp }; m := memIs(d, b, in.Disp); if m != ByteOk { return m }; return is(d.Imm == in.Imm) }
+		if d.Op != 0x89 { return ByteOp }
+		if d.Reg != in.SrcR { return ByteRegister }
+		return memIs(d, b, in.Disp)
+	}
+	if op == x64.MOpLea {
+		if !one || d.Op != 0x8D || !w { return ByteOp }
+		if d.Reg != in.DstR { return ByteRegister }
+		if in.SrcK == x64.MKMem { return memIs(d, in.SrcR, in.Disp) }
+		return memIs(d, x64.RBP, in.Disp)
+	}
+	if k := aluNumber(op); k != 255 {
+		if !one || !w { return ByteOp }
+		if in.SrcK == x64.MKReg { if d.Op != k*8+1 { return ByteOp }; return regs(d, in.SrcR, in.DstR) }
+		if d.Op == k*8+5 { if in.DstR != x64.RAX { return ByteRegister }; return is(d.Imm == in.Imm) }
+		if d.Op != 0x81 && d.Op != 0x83 { return ByteOp }
+		u := unary(d, k, in.DstR)
+		if u != ByteOk { return u }
+		return is(d.Imm == in.Imm)
+	}
+	if op == x64.MOpImul {
+		if !w { return ByteOp }
+		if in.SrcK == x64.MKReg { if one || d.Op != 0xAF { return ByteOp }; return regs(d, in.DstR, in.SrcR) }
+		if one && (d.Op == 0x6B || d.Op == 0x69) { r := regs(d, in.DstR, in.DstR); if r != ByteOk { return r }; return is(d.Imm == in.Imm) }
+		if !one || (d.Op != 0xC1 && d.Op != 0xD1) { return ByteOp }
+		u := unary(d, 4, in.DstR)
+		if u != ByteOk { return u }
+		var n i64 = 1
+		if d.Op == 0xC1 { n = d.Imm }
+		return is(n > 0 && n < 63 && i64(1)<<u64(n) == in.Imm)
+	}
+	if op == x64.MOpShl || op == x64.MOpShr || op == x64.MOpSar {
+		var ext u8 = 4
+		if op == x64.MOpShr { ext = 5 } else if op == x64.MOpSar { ext = 7 }
+		if !one || !w || (d.Op != 0xC1 && d.Op != 0xD1 && d.Op != 0xD3) || (d.Op == 0xD3) != (in.SrcK == x64.MKReg) { return ByteOp }
+		u := unary(d, ext, in.DstR)
+		if u != ByteOk || d.Op == 0xD3 { return u }
+		var n i64 = 1
+		if d.Op == 0xC1 { n = d.Imm }
+		return is(n == (in.Imm & 63))
+	}
+	if op == x64.MOpCqo { if one && d.Op == 0x99 && w { return ByteOk }; return ByteOp }
+	if op == x64.MOpIdiv || op == x64.MOpDiv || op == x64.MOpNeg || op == x64.MOpNot {
+		if !one || d.Op != 0xF7 || !w { return ByteOp }
+		if op == x64.MOpIdiv { return unary(d, 7, in.SrcR) }
+		if op == x64.MOpDiv { return unary(d, 6, in.SrcR) }
+		if op == x64.MOpNeg { return unary(d, 3, in.DstR) }
+		return unary(d, 2, in.DstR)
+	}
+	if op == x64.MOpTest { if !one || d.Op != 0x85 || !w { return ByteOp }; return regs(d, in.SrcR, in.DstR) }
+	if op == x64.MOpSetcc {
+		if one || d.Op != 0x90+in.Aux || d.Mod != 3 { return ByteOp }
+		if d.RM != in.DstR || (in.DstR >= 4 && !d.HasRex) { return ByteRegister }
+		return ByteOk
+	}
+	if op == x64.MOpMovzx8 {
+		if one || d.Op != 0xB6 { return ByteOp }
+		if in.SrcR >= 4 && !d.HasRex { return ByteRegister }
+		return regs(d, in.DstR, in.SrcR)
+	}
+	if op == x64.MOpPush { if !one || d.Op < 0x50 || d.Op > 0x57 { return ByteOp }; if d.RM != in.SrcR { return ByteRegister }; return ByteOk }
+	if op == x64.MOpPop { if !one || d.Op < 0x58 || d.Op > 0x5F { return ByteOp }; if d.RM != in.DstR { return ByteRegister }; return ByteOk }
+	if op == x64.MOpJmp || op == x64.MOpCallLbl { if !one || (op == x64.MOpJmp && d.Op != 0xE9) || (op == x64.MOpCallLbl && d.Op != 0xE8) { return ByteOp }; return is(i64(end)+d.Imm == i64(s.Labels[u32(in.Imm)])) }
+	if op == x64.MOpJcc { if one || d.Op != 0x80+in.Aux { return ByteOp }; return is(i64(end)+d.Imm == i64(s.Labels[u32(in.Imm)])) }
+	if op == x64.MOpCall { if !one || d.Op != 0xE8 { return ByteOp }; return is(i64(end)+d.Imm == i64(s.Funcs[u32(in.Imm)].StartOff)) }
+	if op == x64.MOpRet { if one && d.Op == 0xC3 { return ByteOk }; return ByteOp }
+	if op == x64.MOpSyscall { if !one && d.Op == 0x05 { return ByteOk }; return ByteOp }
+	if op == x64.MOpUd2 { if !one && d.Op == 0x0B { return ByteOk }; return ByteOp }
+	if op == x64.MOpCallReg { if !one || d.Op != 0xFF { return ByteOp }; return unary(d, 2, in.SrcR) }
+	if op == x64.MOpMovBss || op == x64.MOpMovRo || op == x64.MOpMovFunc || op == x64.MOpMovLbl {
+		if !one || d.Op < 0xB8 || d.Op > 0xBF || !w { return ByteOp }
+		if d.RM != in.DstR { return ByteRegister }
+		text := s.LastTextVaddr
+		if op == x64.MOpMovBss { return is(u64(d.Imm) == s.LastBssVaddr+u64(in.Imm)) }
+		if op == x64.MOpMovFunc { return is(u64(d.Imm) == text+u64(s.Funcs[u32(in.Imm)].StartOff)) }
+		if op == x64.MOpMovLbl { return is(u64(d.Imm) == text+u64(s.Labels[u32(in.Imm)])) }
+		return is(u64(d.Imm) == ((text+u64(s.CodeLen)+15) & ^u64(15))+u64(in.Imm))
+	}
+	if op == x64.MOpLoadW {
+		n := in.Aux
+		wantOp := u8(0xB6)
+		if n == 2 { wantOp = 0xB7 }
+		if in.Pad != 0 { wantOp += 8 }
+		if n == 4 { wantOp = 0x8B; if in.Pad != 0 { wantOp = 0x63 } }
+		if d.Prefix != 0 || d.Op != wantOp || one != (n == 4) || w != (n != 4 || in.Pad != 0) { return ByteOp }
+		if d.Reg != in.DstR { return ByteRegister }
+		return memIs(d, in.SrcR, in.Disp)
+	}
+	if op == x64.MOpStoreW {
+		n := in.Aux
+		if n == 1 && (d.Op != 0x88 || (in.SrcR >= 4 && !d.HasRex)) { return ByteOp }
+		if n != 1 && d.Op != 0x89 { return ByteOp }
+		if !one || w || (d.Prefix == 0x66) != (n == 2) { return ByteOp }
+		if d.Reg != in.SrcR { return ByteRegister }
+		return memIs(d, in.DstR, in.Disp)
+	}
+	return noRule
+}
+
+// atomicBytes compares the two atomic operations that the runtime uses: compare and exchange,
+// and add, both with 8 bytes at [rcx]. The other forms have no rule.
+func atomicBytes(in const *x64.MInst, b const []byte) u8 {
+	swap := [8]u8{0xF0, 0x48, 0x0F, 0xB1, 0x11, 0, 0, 0} // lock cmpxchg [rcx], rdx
+	add := [8]u8{0xF0, 0x48, 0x0F, 0xC1, 0x11, 0x48, 0x89, 0xD0} // lock xadd [rcx], rdx; mov rax, rdx
+	if in.Pad != 8 || in.Imm != 0 || (in.Aux != 0 && in.Aux != ir.AtAdd) { return noRule }
+	n := usize(5)
+	if in.Aux != 0 { n = 8 }
+	if len(b) != n { return ByteLength }
+	for i := usize(0); i < n && i < 8; i++ {
+		want := swap[i]
+		if in.Aux != 0 { want = add[i] }
+		if b[i] != want { return ByteOp }
+	}
+	return ByteOk
+}
+
+// CheckBytesX64 compares the file of LinkELF64 with MInsts.
+func CheckBytesX64(s const *x64.State) ByteReport {
+	rep := ByteReport{OK: true}
+	base := usize(s.LastTextVaddr - x64.ELFBaseVaddr)
+	if base+usize(s.CodeLen) > s.OutLen { rep.OK = false; rep.Why = ByteFile; return rep }
+	code := s.OutBuf[base : base+usize(s.CodeLen)]
+	leave := false
+	for i := u32(0); i < s.MInstCount; i++ {
+		in := s.MInsts[i]
+		off := s.MOff[i]
+		end := s.CodeLen
+		if i+1 < s.MInstCount { end = s.MOff[i+1] }
+		why := ByteOk
+		if in.Op == x64.MOpNop || in.Op == x64.MOpLabel || in.Op == x64.MOpLoc || (leave && in.Op == x64.MOpPop) {
+			leave = false
+			if end != off { why = ByteLength }
+		} else {
+			d := x64.DecodeX64Inst(code, usize(off))
+			if in.Op == x64.MOpAtomic {
+				why = atomicBytes(&in, code[usize(off):usize(end)])
+				if why == noRule { rep.Open++; why = ByteOk } else { rep.Checked++ }
+			} else if !d.Valid { why = ByteInvalid } else if in.Op == x64.MOpRepStosb || in.Op == x64.MOpRepMovsb {
+				e := x64.DecodeX64Inst(code, usize(off)+1)
+				want := u8(0xAA)
+				if in.Op == x64.MOpRepMovsb { want = 0xA4 }
+				if d.Op != 0xFC || !e.Valid || e.Op != want || e.Prefix != 0xF3 || e.TwoByte { why = ByteOp } else if off+1+e.Length != end { why = ByteLength }
+			} else if in.Op == x64.MOpMov && in.DstK == x64.MKReg && in.SrcK == x64.MKReg && in.DstR == x64.RSP && in.SrcR == x64.RBP && d.Op == 0xC9 && !d.TwoByte {
+				// leave is this move and the pop after it
+				leave = true
+				if i+1 >= s.MInstCount || s.MInsts[i+1].Op != x64.MOpPop || s.MInsts[i+1].DstR != x64.RBP { why = ByteOp }
+				if off+d.Length != end { why = ByteLength }
+			} else {
+				why = matchX(s, &in, &d, off)
+				if why == noRule { rep.Open++; why = ByteOk } else {
+					if why == ByteOk && d.HasSIB && !x64.SibIsPlain(code, usize(off), &d) { why = ByteRegister }
+					if why == ByteOk && off+d.Length != end { why = ByteLength }
+					rep.Checked++
+				}
+			}
+		}
+		if why != ByteOk {
+			rep.OK = false
+			rep.Why = why
+			rep.Index = i
+			rep.Offset = off
+			rep.Src = s.MSrc[i]
+			return rep
+		}
+	}
+	return rep
+}

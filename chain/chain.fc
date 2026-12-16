@@ -1,0 +1,480 @@
+// From the graph to the file (`chain/chain.fc`), stage A7.
+//
+// Run takes one High-MIR program and one target and gives one line for each transition. Each
+// line has its subject and one of three kinds of evidence:
+//
+//   Proven   holds for every input of this program: a term or certificate for each comparison,
+//            or a comparison of every byte
+//   Tested   holds for the inputs of this run
+//   Trusted  nothing checks it here
+//
+// If a target has no check, the line says where the guarantee stops and why. The lines after
+// it do not count as passed.
+package chain pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/memplan"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/tval"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	RV64    u8 = 0
+	X64     u8 = 1
+	RP2040  u8 = 2
+	AVR     u8 = 3
+	Targets u8 = 4
+
+	Proven  u8 = 1
+	Tested  u8 = 2
+	Trusted u8 = 3
+
+	Passed  u8 = 1
+	Partial u8 = 2 // passed, except for the instructions that the line counts as open
+	Failed  u8 = 3
+	Stops   u8 = 4 // no check, or no right translation, for this target
+	After   u8 = 5 // behind a line that failed or stops
+
+	Lowering  usize = 0
+	Optimizer usize = 1
+	Selection usize = 2
+	Encoding  usize = 3
+	Budget    usize = 4
+	Machine   usize = 5
+	Lines     usize = 6
+
+	MaxPasses u32 = 24
+	MaxInputs usize = 8
+	MaxSteps  u32 = 3000000
+	base      i64 = 1000 // results are above the exit status of a trap
+)
+
+func TargetName(t u8) string {
+	if t == RV64 { return "rv64" }
+	if t == X64 { return "x64" }
+	if t == RP2040 { return "rp2040" }
+	return "avr"
+}
+
+func LineName(l usize) string {
+	if l == Lowering { return "High-MIR to Low-MIR" }
+	if l == Optimizer { return "each optimizer pass" }
+	if l == Selection { return "Low-MIR to instructions" }
+	if l == Encoding { return "instructions to bytes" }
+	if l == Budget { return "memory of the file" }
+	return "run of the file"
+}
+
+func KindName(k u8) string {
+	if k == Proven { return "proven" }
+	if k == Tested { return "tested" }
+	return "trusted"
+}
+
+func StatusName(s u8) string {
+	if s == Passed { return "passed" }
+	if s == Partial { return "passed in part" }
+	if s == Failed { return "failed" }
+	if s == Stops { return "stops here" }
+	return "not reached"
+}
+
+const (
+	WhyLower u8 = 1
+	WhyPasses u8 = 2
+	WhyCode u8 = 3
+	WhyFile u8 = 4
+	WhyInputs u8 = 5
+	WhyResult u8 = 6
+	WhyEval u8 = 7
+	WhyRun u8 = 8
+	WhyStack u8 = 9
+	WhyRefused u8 = 10
+	WhyNoCheck u8 = 11
+	WhyGaps u8 = 12
+
+	FromSelection u8 = 32 // plus the number of the checker
+	FromBytes     u8 = 64
+	FromFile      u8 = 96
+)
+
+func WhyText(w u8) string {
+	if w >= FromFile { return memplan.FileName(w - FromFile) }
+	if w >= FromBytes { return tval.ByteName(w - FromBytes) }
+	if w >= FromSelection { return tval.BadName(w - FromSelection) }
+	if w == WhyLower { return "lowering" }
+	if w == WhyPasses { return "more passes than the limit" }
+	if w == WhyCode { return "no code" }
+	if w == WhyFile { return "no file" }
+	if w == WhyInputs { return "no inputs" }
+	if w == WhyResult { return "the program has no result" }
+	if w == WhyEval { return "EvalVM gives another result" }
+	if w == WhyRun { return "the machine model gives another result" }
+	if w == WhyStack { return "the run used more stack than the file allows" }
+	if w == WhyRefused { return "the backend refuses the module" }
+	if w == WhyNoCheck { return "no comparison with the Low-MIR and no decoder for this target" }
+	if w == WhyGaps { return "the backend has no right code for these instructions" }
+	return ""
+}
+
+type Line struct {
+	Kind   u8
+	Status u8
+	Count  u32 // comparisons, instructions, functions or inputs
+	Certs  u32 // comparisons with a certificate
+	Open   u32 // instructions without a rule
+	Trust  u32 // checks that the code leaves out because of an earlier proof
+	Inst   u32 // Low-MIR instruction of the first difference or the first open one, plus 1
+	Why    u8 // see WhyText
+	Gap    string // what the line does not cover
+}
+
+type Input struct {
+	A u32
+	B u32
+}
+
+type Report struct {
+	Target u8
+	Lines  [Lines]Line
+	Passes u32
+	Stack  u32 // computed for the entry; memplan.NoBound if the calls have no bound
+	Used   u32 // most stack of the runs
+	Memory memplan.FileMemory
+}
+
+// Whole: every line passed, and the proven lines have no open instruction.
+func (r const *Report) Whole() bool {
+	for i := usize(0); i < Lines; i++ { if r.Lines[i].Status != Passed { return false } }
+	return true
+}
+
+type Work struct {
+	It     highmir.Interp
+	Mc     highmir.Machine
+	Lw     highmir.Lowering
+	M      ir.Module
+	Before ir.Module
+	Opt    opt.OptState
+	Vm     eval.VM
+	Tv     tval.Checker
+	Rv     riscv64.State
+	Rvm    riscv64.RV64VM
+	X      x64.State
+	Xl     x64.LowerCtx
+	Xvm    x64.X64VM
+	Rp     rp2040.State
+	Av     avr.State
+	Depth  memplan.DepthWork
+	Rep    Report
+	// Break changes the result of one transition; the tests use it. 0 = none.
+	Break  u8
+}
+
+const (
+	BreakSelection u8 = 1 // an addition becomes a subtraction before encoding
+	BreakBytes     u8 = 2 // another register in the file
+	BreakFrame     u8 = 3 // the file reserves another frame
+	BreakSegment   u8 = 4 // the file asks for another size of memory
+)
+
+// build lowers the graph and adds main() { return base + f(a, b) }.
+func build(g const *highmir.Graph, f u32, in Input, lw *highmir.Lowering, m *ir.Module) bool {
+	if !highmir.Lower(g, m, lw, "chain") { return false }
+	none := [0]u32{}
+	main := m.AddFunc("main", none[:], ir.TyI64)
+	m.EntryFunc = i32(main)
+	blk := m.AddBlock(main, ir.HintNone)
+	vals := [2]u32{in.A, in.B}
+	var args [2]u32
+	n := g.Funcs[f].ParamCount
+	if n > 2 { return false }
+	for k := u32(0); k < n && k < 2; k++ { args[k] = m.EmitConstInt(blk, m.ValType[m.FuncParamVal(f, k)], i64(vals[k])) }
+	r := m.EmitCall(blk, f, args[:n], m.Funcs[f].RetTypeID)
+	w := m.NewVal(ir.TyI64)
+	_ = m.Emit(blk, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: r})
+	m.EmitRet(blk, m.EmitBin(blk, ir.BinAdd, ir.TyI64, w, m.EmitConstInt(blk, ir.TyI64, base)))
+	return true
+}
+
+func (l *Line) fail(why u8, inst u32) { l.Status = Failed; l.Why = why; l.Inst = inst }
+
+// add joins a report of one comparison into the line. It returns false after a difference.
+func (l *Line) add(r const *tval.Report) bool {
+	l.Count += r.ByTerm + r.ByProof
+	l.Certs += r.ByProof
+	l.Trust += r.Trusted
+	if r.Open > 0 && l.Open == 0 { l.Inst = r.FirstOpen + 1 }
+	l.Open += r.Open
+	if r.OK { return true }
+	l.fail(FromSelection+r.Bad, r.Inst+1)
+	return false
+}
+
+// expected gives the result of the graph: a number, or the exit status of a trap.
+func (w *Work) expected(g const *highmir.Graph, f u32, in Input) (i64, bool) {
+	args := [2]u64{u64(in.A), u64(in.B)}
+	n := g.Funcs[f].ParamCount
+	if n > 2 { return 0, false }
+	o := w.It.Run(g, f, args[:n], 200000)
+	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap { o = w.Mc.Run(g, f, args[:n], 200000) }
+	if o.Status == highmir.RunTrap { return 134, true }
+	return base + i64(o.Value), o.Status == highmir.RunOk
+}
+
+func (w *Work) evalVM() i64 {
+	none := [0]i64{}
+	r := w.Vm.Run(&w.M, u32(w.M.EntryFunc), none[:], MaxSteps)
+	if r.OK { return r.IntVal }
+	if r.Trap && r.TrapCode == 3 { return 134 }
+	return -1
+}
+
+func (w *Work) start(target u8) {
+	r := &w.Rep
+	r.Target = target
+	r.Passes = 0
+	r.Stack = 0
+	r.Used = 0
+	for i := usize(0); i < Lines; i++ { r.Lines[i] = Line{Kind: Proven, Status: After} }
+	r.Lines[Lowering].Kind = Tested
+	r.Lines[Lowering].Gap = "other inputs; the lowering itself is trusted"
+	r.Lines[Optimizer].Gap = "the rules for terms"
+	r.Lines[Selection].Gap = "the rules for terms; the entry code and the runtime"
+	r.Lines[Encoding].Gap = "the decoder"
+	r.Lines[Budget].Gap = "the stack of the operating system"
+	r.Lines[Machine].Kind = Tested
+	r.Lines[Machine].Gap = "other inputs; a real processor"
+}
+
+// passes compares every step of the optimizer with its own input.
+func (w *Work) passes(g const *highmir.Graph, f u32, in Input) {
+	l := &w.Rep.Lines[Optimizer]
+	for k := u32(1); k <= MaxPasses; k++ {
+		if !build(g, f, in, &w.Lw, &w.Before) || !build(g, f, in, &w.Lw, &w.M) { l.fail(WhyLower, 0); return }
+		if k > 1 { _ = opt.OptimizeSteps(&w.Before, &w.Opt, k-1) }
+		if opt.OptimizeSteps(&w.M, &w.Opt, k) < k { l.Status = Passed; break }
+		r := w.Tv.CheckPass(&w.Before, &w.M)
+		if !l.add(&r) { return }
+		w.Rep.Passes = k
+	}
+	if l.Status != Passed { l.fail(WhyPasses, 0); return }
+	if l.Open > 0 { l.Status = Partial }
+}
+
+func (w *Work) damage() {
+	if w.Break == BreakSelection {
+		if w.Rep.Target == RV64 {
+			for i := u32(0); i < w.Rv.CodeLen/4; i++ {
+				r := &w.Rv.Sel[i]
+				if r.Src != 0 && r.Op == 0x33 && r.F3 == 0 && r.F7 == 0 && w.M.Insts[r.Src-1].Op == ir.OpBinary { r.F7 = 0x20; break }
+			}
+			_ = w.Rv.Reencode()
+		} else {
+			for i := u32(0); i < w.X.MInstCount; i++ { if w.X.MSrc[i] != 0 && w.X.MInsts[i].Op == x64.MOpAdd && w.M.Insts[w.X.MSrc[i]-1].Op == ir.OpBinary { w.X.MInsts[i].Op = x64.MOpSub; break } }
+			w.X.Reencode()
+		}
+	}
+}
+
+func (w *Work) damageFile() {
+	if w.Rep.Target == RV64 {
+		at := usize(riscv64.ELFCodeOff) + usize(w.Rv.FuncOff[0])
+		if w.Break == BreakBytes {
+			for i := u32(0); i < w.Rv.CodeLen/4; i++ { if w.Rv.Sel[i].Src != 0 && w.Rv.Sel[i].Op == 0x33 { w.Rv.OutBuf[usize(riscv64.ELFCodeOff)+usize(i)*4+2] ^= 0x10; break } }
+		}
+		if w.Break == BreakFrame { w.Rv.OutBuf[at+3] ^= 0x04 }
+		if w.Break == BreakSegment { w.Rv.OutBuf[64+41] ^= 0x10 }
+	} else {
+		text := usize(w.X.LastTextVaddr - x64.ELFBaseVaddr)
+		if w.Break == BreakBytes {
+			for i := u32(0); i < w.X.MInstCount; i++ { if w.X.MSrc[i] != 0 && w.X.MInsts[i].Op == x64.MOpAdd { w.X.OutBuf[text+usize(w.X.MOff[i])+2] ^= 0x08; break } }
+		}
+		if w.Break == BreakFrame { w.X.OutBuf[text+usize(w.X.Funcs[0].StartOff)+8] ^= 0x01 }
+		if w.Break == BreakSegment { w.X.OutBuf[64+41] ^= 0x10 }
+	}
+}
+
+// compile makes the file of the module in w.M and checks the lines from Selection to Budget.
+func (w *Work) compile() bool {
+	r := &w.Rep
+	s := &r.Lines[Selection]
+	if r.Target == RV64 { if !riscv64.CompileModule(&w.M, &w.Rv) { s.fail(WhyCode, 0); return false } } else if !x64.CompileModule(&w.M, &w.X, &w.Xl, false) { s.fail(WhyCode, 0); return false }
+	w.damage()
+	if r.Target == RV64 { if !riscv64.LinkELF64(&w.Rv) { s.fail(WhyFile, 0); return false } } else if !x64.LinkELF64(&w.X) { s.fail(WhyFile, 0); return false }
+	w.damageFile()
+	var q tval.Report
+	if r.Target == RV64 { q = w.Tv.CheckRV64(&w.M, &w.Rv) } else { q = w.Tv.CheckX64(&w.M, &w.X, &w.Xl) }
+	if !s.add(&q) { return false }
+	s.Status = Passed
+	if s.Open > 0 { s.Status = Partial }
+
+	e := &r.Lines[Encoding]
+	var b tval.ByteReport
+	if r.Target == RV64 { b = tval.CheckBytesRV64(&w.Rv) } else { b = tval.CheckBytesX64(&w.X) }
+	e.Count += b.Checked
+	e.Open += b.Open
+	if !b.OK { e.fail(FromBytes+b.Why, b.Src); return false }
+	e.Status = Passed
+	if e.Open > 0 { e.Status = Partial }
+
+	p := &r.Lines[Budget]
+	ok := false
+	if r.Target == RV64 { ok = memplan.FileRV64(&w.M, &w.Rv, &r.Memory) } else { ok = memplan.FileX64(&w.M, &w.X, &r.Memory) }
+	if !ok { p.fail(FromFile+r.Memory.Why, 0); return false }
+	p.Count = w.M.FuncCount
+	p.Status = Passed
+	// The stack below the entry, from the frames in the file.
+	if r.Target == RV64 { w.Depth.DepthsOf(&w.M, &r.Memory.Frames, 0, memplan.SwitchBytes) } else { w.Depth.DepthsOf(&w.M, &r.Memory.Frames, memplan.X64Call, memplan.X64Leaf) }
+	d := w.Depth.Of(u32(w.M.EntryFunc))
+	if d != memplan.NoBound && r.Target == X64 { d += memplan.X64Call }
+	if r.Stack != memplan.NoBound && (d == memplan.NoBound || d > r.Stack) { r.Stack = d }
+	return true
+}
+
+// Small targets: the backend takes the module, but nothing compares its code with it.
+func (w *Work) small(g const *highmir.Graph) {
+	l := &w.Rep.Lines[Selection]
+	l.Kind = Trusted
+	if !highmir.Lower(g, &w.M, &w.Lw, "chain") { l.fail(WhyLower, 0); return }
+	var gaps u32 = 0
+	var first u32 = 0
+	if w.Rep.Target == RP2040 {
+		if !rp2040.CompileModule(&w.M, &w.Rp) { l.Status = Stops; l.Why = WhyRefused; return }
+		gaps = w.Rp.Gaps
+		first = w.Rp.FirstGap
+	} else {
+		if !avr.CompileModule(&w.M, &w.Av) { l.Status = Stops; l.Why = WhyRefused; return }
+		gaps = w.Av.Gaps
+		first = w.Av.FirstGap
+	}
+	l.Status = Stops
+	l.Why = WhyNoCheck
+	if gaps > 0 { l.Open = gaps; l.Inst = first + 1; l.Why = WhyGaps }
+}
+
+// Run checks function `f` of `g` for one target. Every input gives its own file, and each file
+// goes through every check. `stack` is the stack of each task.
+func (w *Work) Run(g const *highmir.Graph, f u32, inputs const []Input, target u8, stack u32) bool {
+	w.start(target)
+	r := &w.Rep
+	w.Lw.StackBytes = stack
+	low := &r.Lines[Lowering]
+	if len(inputs) == 0 || len(inputs) > MaxInputs || f >= g.FuncCount { low.fail(WhyInputs, 0); return false }
+	var want [MaxInputs]i64
+	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
+		v, ok := w.expected(g, f, inputs[k])
+		if !ok || !build(g, f, inputs[k], &w.Lw, &w.M) { low.fail(WhyResult, 0); return false }
+		want[k] = v
+		if w.evalVM() != v { low.fail(WhyEval, 0); return false }
+		low.Count++
+	}
+	low.Status = Passed
+	w.passes(g, f, inputs[0])
+	if r.Lines[Optimizer].Status == Failed { return false }
+	if target != RV64 && target != X64 { w.small(g); return false }
+	run := &r.Lines[Machine]
+	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
+		if !build(g, f, inputs[k], &w.Lw, &w.M) { return false }
+		_ = opt.OptimizeSteps(&w.M, &w.Opt, 0)
+		if w.evalVM() != want[k] { r.Lines[Optimizer].fail(WhyEval, 0); return false }
+		if !w.compile() { return false }
+		var got i64 = -2
+		var used u64 = 0
+		if target == RV64 {
+			v, done := w.Rvm.ExecStart(&w.Rv, MaxSteps)
+			if done { got = v }
+			used = riscv64.VMStackTop - w.Rvm.LowSP
+		} else {
+			v, done := w.Xvm.Run(&w.X, MaxSteps)
+			if done { got = v }
+			if done && w.Xvm.Stop == x64.StopTrap { got = 134 }
+			used = x64.VMStackTop - w.Xvm.LowSP
+		}
+		if got != want[k] { run.fail(WhyRun, 0); return false }
+		if used > u64(r.Used) { r.Used = u32(used) }
+		if r.Stack != memplan.NoBound && used > u64(r.Stack)+64 { run.fail(WhyStack, 0); return false }
+		run.Count++
+	}
+	run.Status = Passed
+	return true
+}
+
+// RenderLine writes one line of the report as text.
+func (w const *Work) RenderLine(i usize, name string, buf []byte, n *usize) {
+	if i >= Lines { return }
+	r := &w.Rep
+	l := r.Lines[i]
+	ir.BufAppendStr(buf, n, name)
+	ir.BufAppendStr(buf, n, " ")
+	ir.BufAppendStr(buf, n, TargetName(r.Target))
+	ir.BufAppendStr(buf, n, " | ")
+	ir.BufAppendStr(buf, n, LineName(i))
+	ir.BufAppendStr(buf, n, " | ")
+	ir.BufAppendStr(buf, n, KindName(l.Kind))
+	ir.BufAppendStr(buf, n, " | ")
+	ir.BufAppendStr(buf, n, StatusName(l.Status))
+	ir.BufAppendStr(buf, n, " | count ")
+	ir.BufAppendU64(buf, n, u64(l.Count))
+	ir.BufAppendStr(buf, n, " certificates ")
+	ir.BufAppendU64(buf, n, u64(l.Certs))
+	ir.BufAppendStr(buf, n, " open ")
+	ir.BufAppendU64(buf, n, u64(l.Open))
+	ir.BufAppendStr(buf, n, " trusted ")
+	ir.BufAppendU64(buf, n, u64(l.Trust))
+	if l.Inst > 0 && l.Inst <= w.M.InstCount {
+		ir.BufAppendStr(buf, n, " at ")
+		ir.BufAppendStr(buf, n, ir.OpName(w.M.Insts[l.Inst-1].Op))
+	}
+	if l.Why != 0 { ir.BufAppendStr(buf, n, " | "); ir.BufAppendStr(buf, n, WhyText(l.Why)) }
+	if l.Status != After { ir.BufAppendStr(buf, n, " | not covered: "); ir.BufAppendStr(buf, n, l.Gap) }
+	ir.BufAppendStr(buf, n, "\n")
+}
+
+func (w const *Work) Render(name string, buf []byte, n *usize) {
+	for i := usize(0); i < Lines; i++ { w.RenderLine(i, name, buf, n) }
+}
+
+// Totals joins reports. The three kinds of evidence never share a number.
+type Totals struct {
+	Runs    u32 // pairs of a program and a target
+	Whole   u32 // every line passed, without an open instruction
+	Part    u32 // every line passed, some instructions are open
+	Stopped u32
+	Failed  u32
+	Certs   u32 // comparisons with a certificate
+	Terms   u32 // comparisons that gave one term
+	Bytes   u32 // instructions compared with their bytes
+	Open    u32 // Low-MIR instructions without a rule
+	Tests   u32 // runs of EvalVM and of the machine models
+	Trust   u32 // checks left out because of an earlier proof
+	Passes  u32
+}
+
+func (t *Totals) Add(r const *Report) {
+	t.Runs++
+	failed := false
+	stopped := false
+	for i := usize(0); i < Lines; i++ {
+		if r.Lines[i].Status == Failed { failed = true }
+		if r.Lines[i].Status == Stops { stopped = true }
+	}
+	if failed { t.Failed++ } else if stopped { t.Stopped++ } else if r.Whole() { t.Whole++ } else { t.Part++ }
+	for i := Optimizer; i <= Selection; i++ {
+		if r.Lines[i].Kind != Proven { continue }
+		t.Certs += r.Lines[i].Certs
+		t.Terms += r.Lines[i].Count - r.Lines[i].Certs
+		t.Open += r.Lines[i].Open
+		t.Trust += r.Lines[i].Trust
+	}
+	t.Bytes += r.Lines[Encoding].Count
+	t.Tests += r.Lines[Lowering].Count + r.Lines[Machine].Count
+	t.Passes += r.Passes
+}

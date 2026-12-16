@@ -11,6 +11,7 @@ package memplan pure
 
 import (
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/highverify"
@@ -19,6 +20,8 @@ import (
 const (
 	MaxRounds u32 = 6
 	SavedBytes u32 = 16 // ra and the closure environment
+	X64Call    u32 = 16 // return address and rbp
+	X64Leaf    u32 = 128 // at most, below a call of the runtime
 
 	FitOk      u8 = 1
 	FitRefused u8 = 2 // no plan fits; see Planner.Report
@@ -101,4 +104,29 @@ func Fit(g const *highmir.Graph, x *highverify.Analysis, root u32, t const *high
 		if out.Leaf > p.Leaf { p.Leaf = out.Leaf }
 	}
 	return FitRounds
+}
+
+// FitX64 is Fit for the stack on x86-64 Linux. This backend keeps a value in its frame only if
+// a register cannot hold it, so the frame is known only after that choice. The sizes of the
+// arena and of static data are not compared here.
+func FitX64(g const *highmir.Graph, x *highverify.Analysis, root u32, t const *highverify.Target, p *highverify.Planner, plan *highmir.Plan, m *ir.Module, lw *highmir.Lowering, s *x64.State, lc *x64.LowerCtx, w *DepthWork, rounds *u32) (u32, u8) {
+	for f := usize(0); f < highmir.MaxFuncs; f++ { p.Base[f] = 0 }
+	p.Leaf = 0
+	for round := u32(1); round <= MaxRounds; round++ {
+		*rounds = round
+		if !p.Choose(g, x, root, t) { return 0, FitRefused }
+		if !p.Write(g, x, t, plan) || !highmir.LowerPlanned(g, plan, m, lw, "planned") || !x64.CompileModule(m, s, lc, false) { return 0, FitFailed }
+		var frames [ir.MaxFuncs]u32
+		for f := u32(0); f < m.FuncCount; f++ { frames[f] = u32(s.FrameSize[f]) }
+		w.DepthsOf(m, &frames, X64Call, X64Leaf)
+		deep := w.Of(root)
+		if deep != NoBound && u64(deep) <= t.Stack { return deep, FitOk }
+		if deep == NoBound && t.Stack == highverify.Endless { return deep, FitOk }
+		if deep == NoBound { return deep, FitRefused }
+		for f := u32(0); f < g.FuncCount; f++ {
+			rest := frames[f] + X64Call - lw.FrameObjects[f]
+			if rest > p.Base[f] { p.Base[f] = rest }
+		}
+	}
+	return 0, FitRounds
 }

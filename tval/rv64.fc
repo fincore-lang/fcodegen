@@ -1,0 +1,189 @@
+// RV64 side of the checks (`tval/rv64.fc`).
+package tval pure
+
+import (
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// keeps: the register survives an instruction without a rule.
+func (w const *Checker) keeps(r u8) bool {
+	if w.arch == RV64 { return r == 0 || r == riscv64.RSP || r == riscv64.RS11 }
+	return r == 4 || r == 5 || r == 15 // rsp, rbp, r15 = fiber
+}
+
+func (w *Checker) rvSet(r u8, t u32) { if r != 0 { w.reg[r] = t } }
+
+// rvAlu runs a register or immediate operation.
+func (w *Checker) rvAlu(r riscv64.RInst) bool {
+	a := w.reg[r.Rs1]
+	imm := r.Op == 0x13
+	b := w.reg[r.Rs2]
+	if imm { b = w.X.Num(r.Imm) }
+	var op u8 = 0
+	if r.Op == 0x33 && r.F7 == 1 {
+		if r.F3 == 0 { op = TmMul } else if r.F3 == 4 { op = TmDivS } else if r.F3 == 5 { op = TmDivU } else if r.F3 == 6 { op = TmRemS } else if r.F3 == 7 { op = TmRemU }
+	} else if r.Op == 0x33 && r.F7 != 0 && r.F7 != 0x20 { return false } else {
+		alt := (!imm && r.F7 == 0x20) || (imm && r.F3 == 5 && (r.Imm&0x400) != 0)
+		if r.F3 == 0 { op = TmAdd; if alt { op = TmSub } } else if r.F3 == 1 { op = TmShl } else if r.F3 == 2 { op = TmSlt } else if r.F3 == 3 { op = TmUlt } else if r.F3 == 4 { op = TmXor } else if r.F3 == 5 { op = TmShr; if alt { op = TmSar } } else if r.F3 == 6 { op = TmOr } else { op = TmAnd }
+		if imm && (r.F3 == 1 || r.F3 == 5) { b = w.X.Num(r.Imm & 63) }
+	}
+	if op == 0 { return false }
+	w.rvSet(r.Rd, w.X.Bin(op, a, b))
+	return true
+}
+
+// rvTrap reports whether the code at `at` ends the program with the trap status.
+func rvTrap(s const *riscv64.State, at u32) bool {
+	if at+12 > s.CodeLen || (at&3) != 0 { return false }
+	a := s.Sel[at/4]
+	b := s.Sel[at/4+1]
+	return a.Op == 0x13 && a.F3 == 0 && a.Rd == riscv64.RA0 && a.Rs1 == 0 && a.Imm == i64(riscv64.TrapCode) &&
+		b.Op == 0x13 && b.F3 == 0 && b.Rd == riscv64.RA7 && b.Rs1 == 0 && b.Imm == 93 && s.Sel[at/4+2].Op == 0x73
+}
+
+func blockAt(m const *ir.Module, s const *riscv64.State, f u32, pos u32) u32 {
+	fn := m.Funcs[f]
+	for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ { if s.BlockPos[b] == pos { return b } }
+	return 0
+}
+
+func rvTarget(s const *riscv64.State, r const *riscv64.RInst) u32 {
+	if r.Fix == riscv64.FixCall { return s.FuncOff[r.Target] }
+	if usize(r.Target) < riscv64.MaxLabels { return s.Labels[r.Target] }
+	return 0xFFFFFFFF
+}
+
+// rvRun runs selected instructions from `pos` to the end of the block, or to `stop`.
+func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u32, stop u32) {
+	at := pos
+	for step := usize(0); step < riscv64.MaxCode/4 && w.Rep.OK; step++ {
+		if at == stop || at >= s.CodeLen { if at != stop { w.bad(BadShape, 0, 0, true) }; return }
+		r := s.Sel[at/4]
+		src := r.Src
+		if src != 0 && !hasRule(m, &m.Insts[src-1]) {
+			w.forget(m, src-1, false)
+			op := m.Insts[src-1].Op
+			for usize(at/4) < riscv64.MaxCode/4 && at < s.CodeLen && s.Sel[at/4].Src == src { at += 4 }
+			if op == ir.OpSwitch || op == ir.OpReturn || op == ir.OpLongJmp { return }
+			continue
+		}
+		at += 4
+		if r.Op == 0x33 || (r.Op == 0x13 && r.Fix == 0) {
+			if !w.rvAlu(r) { w.bad(BadLimit, src, 0, false) }
+		} else if r.Op == 0x13 {
+			// second half of an address: nothing to add to the symbol
+		} else if r.Op == 0x17 && r.Fix == riscv64.FixAddr { w.rvSet(r.Rd, w.X.Sym(SymFunc, i64(r.Target))) } else if r.Op == 0x37 { w.rvSet(r.Rd, w.X.Num(r.Imm)) } else if r.Op == 0x03 {
+			bytes := u32(1) << u32(r.F3&3)
+			t := w.loadAt(m, w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), bytes)
+			if r.F3 < 3 { t = w.X.Sext(t, i64(bytes)*8) }
+			w.rvSet(r.Rd, t)
+		} else if r.Op == 0x23 {
+			w.storeAt(w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), w.reg[r.Rs2], u32(1)<<u32(r.F3&3))
+		} else if r.Op == 0x63 {
+			// beq a, b, +8 over a jump
+			c := w.X.Bin(TmEq, w.reg[r.Rs1], w.reg[r.Rs2])
+			if r.F3 != 0 { w.bad(BadLimit, src, 0, false); return }
+			taken := at - 4 + u32(r.Imm)
+			j := s.Sel[at/4]
+			if j.Op != 0x6F || j.Rd != 0 || taken != at+4 { w.bad(BadLimit, src, 0, false); return }
+			other := rvTarget(s, &j)
+			if rvTrap(s, taken) {
+				w.event(1, Event{Kind: EvTrap, A: w.X.Not(c), Src: src})
+				at = other
+				continue
+			}
+			// The other way continues with a jump too: the end of the block.
+			k := s.Sel[taken/4]
+			yes := blockAt(m, s, f, other)
+			no := blockAt(m, s, f, rvTarget(s, &k))
+			if k.Op != 0x6F || k.Rd != 0 || yes == 0 || no == 0 { w.bad(BadLimit, src, 0, false); return }
+			w.event(1, Event{Kind: EvFork, A: w.X.Not(c), K: yes, L: no, Src: src})
+			return
+		} else if r.Op == 0x6F && r.Rd == 0 {
+			b := blockAt(m, s, f, rvTarget(s, &r))
+			if b == 0 { w.bad(BadShape, src, 0, true); return }
+			w.event(1, Event{Kind: EvJump, K: b, Src: src})
+			return
+		} else if r.Op == 0x6F && r.Fix == riscv64.FixCall && src != 0 {
+			e := Event{Kind: EvCall, K: r.Target, A: w.mem[1], First: u32(w.argN[1]), Count: 8, Src: src}
+			for k := usize(0); k < 8; k++ { w.arg(1, w.reg[usize(riscv64.RA0)+k]) }
+			w.event(1, e)
+			res, mem := w.unknown(src-1)
+			for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
+			w.reg[riscv64.RA0] = res
+			w.mem[1] = mem
+		} else if r.Op == 0x67 && r.Rd == 0 {
+			w.event(1, Event{Kind: EvRet, A: w.reg[riscv64.RA0], B: w.mem[1], Src: src})
+			_ = w.equal(w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), w.ra, BadFrame, src, 0)
+			_ = w.equal(w.reg[riscv64.RSP], w.X.Bin(TmAdd, w.base, w.X.Num(i64(s.FrameSize[f]))), BadFrame, src, 0)
+			return
+		} else if rvTrap(s, at-4) { w.event(1, Event{Kind: EvStop, Src: src}); return } else { w.bad(BadLimit, src, 0, false); return }
+	}
+}
+
+// CheckRV64 compares every function of `m` with the instructions that CompileModule selected.
+func (w *Checker) CheckRV64(m const *ir.Module, s const *riscv64.State) Report {
+	w.Rep = Report{OK: true}
+	w.arch = RV64
+	w.envSlot = 0
+	w.X.Proofs = 0
+	w.X.CertBytes = 0
+	for i := usize(0); i < ir.MaxInsts && u32(i) < m.InstCount; i++ { w.stampOf[i] = 0 }
+	for f := u32(0); f < m.FuncCount && w.Rep.OK; f++ {
+		fn := m.Funcs[f]
+		if fn.BlockCount == 0 { continue }
+		w.blk = 0
+		if !w.prepare(m, f) { w.bad(BadLimit, 0, 0, false); break }
+		for g := u32(0); g < m.GlobalCount; g++ { w.globals[g] = w.X.Num(i64(riscv64.DataVaddr) + i64(s.GlobOff[g])) }
+		// The layout is computed again: one slot for each value from 16 on, then the objects.
+		w.frameLo = i32(16 + s.FrameValues[f])
+		w.frameHi = i32(s.FrameSize[f])
+		if !stackObjects(w, m, f, w.frameLo, false) { w.bad(BadFrame, 0, 0, true); break }
+		if !w.rvSlots(m, f) { w.bad(BadFrame, 0, 0, true); break }
+		w.start(0)
+		var args [8]u32
+		for k := usize(0); k < 8; k++ { args[k] = w.X.Var(); w.reg[usize(riscv64.RA0)+k] = args[k] }
+		w.reg[0] = w.X.Num(0)
+		w.reg[riscv64.RRA] = w.ra
+		w.reg[riscv64.RS11] = w.fiber
+		w.reg[riscv64.RENV] = w.closure
+		w.reg[riscv64.RSP] = w.X.Bin(TmAdd, w.base, w.X.Num(i64(s.FrameSize[f])))
+		w.rvRun(m, s, f, s.FuncOff[f], s.BlockPos[fn.BlockStart])
+		if !w.equal(w.reg[riscv64.RSP], w.base, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 0), w.ra, BadFrame, 0, 0) || !w.equal(w.slotAt(m, 8), w.closure, BadFrame, 0, 0) || !w.equal(w.mem[1], w.memIn, BadFrame, 0, 0) { break }
+		w.params(m, args[:])
+		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount && w.Rep.OK; b++ {
+			w.start(b)
+			w.reg[0] = w.X.Num(0)
+			w.reg[riscv64.RSP] = w.base
+			w.reg[riscv64.RS11] = w.fiber
+			w.lowBlock(m, b, 0)
+			w.side = 0
+			w.rvRun(m, s, f, s.BlockPos[b], 0xFFFFFFFF)
+			w.compareBlock(m, b)
+			w.Rep.Blocks++
+			if w.X.Full { w.bad(BadLimit, 0, 0, false) }
+		}
+		w.Rep.Funcs++
+	}
+	w.Rep.CertBytes = w.X.CertBytes
+	return w.Rep
+}
+
+// rvSlots gives each value its slot: values in the order of their numbers, from 16 on.
+func (w *Checker) rvSlots(m const *ir.Module, f u32) bool {
+	var lo u32 = 0xFFFFFFFF
+	var hi u32 = 0
+	for i := usize(0); i < w.valN; i++ { if w.vals[i] < lo { lo = w.vals[i] }; if w.vals[i] > hi { hi = w.vals[i] } }
+	if w.valN == 0 { return true }
+	var at i32 = 16
+	for v := lo; v <= hi && v < m.ValCount; v++ {
+		w.slot[v] = at
+		w.has[v] = w.index[v] != 0
+		n := m.Types.SizeOf(m.ValType[v])
+		if n < 8 || n > 64 { n = 8 }
+		at += i32((n + 7) & ^u32(7))
+	}
+	// Values with more words move the slots after them; then this order does not hold.
+	return at == w.frameLo
+}
