@@ -76,6 +76,7 @@ type Terms struct {
 	at       [MaxTerms]u32 // term -> list+1
 	bits     [maxBlasted][64]u32
 	one      u32
+	deep     bool
 	Budget   u32
 	Proofs   u32 // certificates that the checker accepted
 	CertBytes u32
@@ -172,6 +173,13 @@ func (x *Terms) Bin(op u8, a u32, b u32) u32 {
 		if p.Op == TmAdd && x.isNum(p.B) { return x.Bin2(TmAdd, p.A, x.Num(x.T[p.B].K+k)) }
 	}
 	if op == TmMul && num { if k == 0 { return b }; if k == 1 { return a } }
+	if op == TmMul && num && (u64(k)&(u64(k)-1)) == 0 {
+		// A product with 2^n is a shift, and the solver knows shifts.
+		op = TmShl
+		k = i64(bitsOf(u64(k))) - 1
+		b = x.Num(k)
+		q = x.T[b]
+	}
 	if op == TmAnd {
 		if a == b { return a }
 		if num {
@@ -325,7 +333,8 @@ func opaque(x const *Terms, t const *Term) bool {
 
 // isFunction: an opaque operation on numbers. Equal operands give equal results, and the
 // formula says this for every pair of them.
-func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && t.Op != TmLoad && t.Op != TmStore }
+// With x.deep this includes loads and stores: a memory is then a number without a meaning.
+func isFunction(x const *Terms, t const *Term) bool { return opaque(x, t) && t.Op != TmVar && t.Op != TmSym && (x.deep || (t.Op != TmLoad && t.Op != TmStore)) }
 
 func (x *Terms) sameBits(a const *[64]u32, b const *[64]u32) u32 {
 	e := x.one
@@ -339,11 +348,12 @@ func (x *Terms) congruence(i usize) {
 	if !isFunction(x, &q) { return }
 	for j := usize(0); j < i; j++ {
 		p := x.T[x.list[j]]
-		if p.Op != q.Op { continue }
+		if p.Op != q.Op || p.K != q.K { continue }
 		ea := x.sameBits(&x.bits[x.at[p.A]-1], &x.bits[x.at[q.A]-1])
 		if ea == x.zero() { continue }
 		eb := x.sameBits(&x.bits[x.at[p.B]-1], &x.bits[x.at[q.B]-1])
 		if eb == x.zero() { continue }
+		if q.Op == TmStore { eb = x.and2(eb, x.sameBits(&x.bits[x.at[p.C]-1], &x.bits[x.at[q.C]-1])) }
 		x.F.Add3(cnf.Not(ea), cnf.Not(eb), x.sameBits(&x.bits[j], &x.bits[i]))
 	}
 }
@@ -418,12 +428,50 @@ const (
 	SameProof  u8 = 2 // a certificate
 	Differs    u8 = 3 // the solver found values that make them different
 	NotDecided u8 = 4
+
+	deepBudget u32 = 500
 )
+
+// sameStores compares two memories store by store: the same order, and equal addresses and
+// values. Each question is small. A false answer says nothing.
+func (x *Terms) sameStores(a u32, b u32) bool {
+	x.deep = false
+	for step := u32(0); step < 64 && a != b; step++ {
+		p := x.T[a]
+		q := x.T[b]
+		if p.Op != TmStore || q.Op != TmStore || p.K != q.K { return false }
+		if p.B != q.B && x.decide(p.B, q.B) != SameProof { return false }
+		if p.C != q.C && x.decide(p.C, q.C) != SameProof { return false }
+		a = p.A
+		b = q.A
+	}
+	return a == b
+}
 
 // Same decides whether two terms are equal for all values.
 func (x *Terms) Same(a u32, b u32) u8 {
 	if x.Full { return NotDecided }
 	if a == b { return SameTerm }
+	x.deep = false
+	if x.sameStores(a, b) { return SameProof }
+	r := x.decide(a, b)
+	if r != Differs { return r }
+	// Only a comparison with at least two loads or stores can gain from the rule for memory.
+	var uses u32 = 0
+	for i := usize(0); i < x.listN && i < maxBlasted; i++ { if op := x.T[x.list[i]].Op; op == TmLoad || op == TmStore { uses++ } }
+	if uses < 2 { return r }
+	// Without the rule for memory a difference can be only a missing proof.
+	x.deep = true
+	most := x.Budget
+	if most > deepBudget { x.Budget = deepBudget }
+	r = x.decide(a, b)
+	x.Budget = most
+	// The first answer stays when the second question is too large.
+	if r == NotDecided { return Differs }
+	return r
+}
+
+func (x *Terms) decide(a u32, b u32) u8 {
 	x.F.Reset()
 	x.one = cnf.Pos(x.F.NewVar())
 	x.F.Add1(x.one)

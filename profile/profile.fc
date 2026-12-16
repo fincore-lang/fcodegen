@@ -1,0 +1,139 @@
+// Profiles of targets (`profile/profile.fc`), stage A8.S0.
+//
+// A program reaches the outside only through extern functions of High-MIR. A profile says which
+// of them a target has and gives their code as Low-MIR. Everything above this line is the same
+// for all targets. A program that needs a missing primitive is refused; Path names the calls
+// that lead to it. There is no empty implementation.
+//
+// Primitives:
+//   console.put(stream, byte) effects [FileWrite]   stream 1 is the output, 2 the errors
+//
+// The bodies are not checked against their contracts: a profile is trusted.
+package profile pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	LinuxX64  u8 = 1
+	LinuxRV64 u8 = 2
+
+	PrimNone       u8 = 0
+	PrimConsolePut u8 = 1
+
+	ConsolePut = "console.put"
+)
+
+func Name(p u8) string {
+	if p == LinuxX64 { return "linux-amd64" }
+	if p == LinuxRV64 { return "linux-riscv64" }
+	return "no target"
+}
+
+func same(a const []byte, s string) bool { return ir.BytesEqStr(a, s) }
+
+// Kind identifies a primitive by its name and its parameter types.
+func Kind(g const *highmir.Graph, f u32) u8 {
+	q := g.Funcs[f]
+	if same(g.Name(f), ConsolePut) && q.ParamCount == 2 && q.Result == highmir.TNone && g.Erase(g.TypeOf(g.Param(f, 0))) == highmir.TU8 && g.Erase(g.TypeOf(g.Param(f, 1))) == highmir.TU8 && (q.Effects & highmir.EffFileWrite) != 0 { return PrimConsolePut }
+	return PrimNone
+}
+
+// Missing returns the first primitive that the target does not have, plus 1.
+func Missing(p u8, g const *highmir.Graph) u32 {
+	for f := u32(0); f < g.FuncCount; f++ {
+		if g.Funcs[f].Extern && (Kind(g, f) == PrimNone || (p != LinuxX64 && p != LinuxRV64)) { return f + 1 }
+	}
+	return 0
+}
+
+// Bind adds the code of every extern function to the module that Lower made of `g`.
+func Bind(p u8, g const *highmir.Graph, m *ir.Module) bool {
+	if Missing(p, g) != 0 { return false }
+	var write i64 = 1
+	if p == LinuxRV64 { write = 64 }
+	for f := u32(0); f < g.FuncCount; f++ {
+		if !g.Funcs[f].Extern || m.Funcs[f].BlockCount != 0 { continue }
+		b := m.AddBlock(f, ir.HintNone)
+		if b == 0 { return false }
+		at := m.NewVal(m.Types.InternPtr(ir.TyU8, ir.AddrStack, true))
+		_ = m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: at, TypeID: ir.TyU8})
+		_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: at, B: m.FuncParamVal(f, 1)})
+		fd := m.NewVal(ir.TyI64)
+		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: fd, TypeID: ir.TyI64, A: m.FuncParamVal(f, 0)})
+		ptr := m.NewVal(ir.TyI64)
+		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, Dst: ptr, TypeID: ir.TyI64, A: at})
+		one := m.EmitConstInt(b, ir.TyI64, 1)
+		nr := m.EmitConstInt(b, ir.TyI64, write)
+		start := m.ArgCount
+		_ = m.AddArg(fd)
+		_ = m.AddArg(ptr)
+		_ = m.AddArg(one)
+		r := m.NewVal(ir.TyI64)
+		_ = m.Emit(b, ir.Inst{Op: ir.OpSyscall, Dst: r, TypeID: ir.TyI64, A: nr, B: start, C: 3})
+		m.EmitRet(b, 0)
+	}
+	return true
+}
+
+// Expect gives the bytes that the recorded calls write, both streams in one order.
+func Expect(g const *highmir.Graph, t const *highmir.Trace, out []byte) (usize, bool) {
+	n := usize(0)
+	at := u32(0)
+	for step := u32(0); step < t.N && at+2 <= t.N; step++ {
+		f := u32(t.W[at])
+		cnt := u32(t.W[at+1])
+		if f >= g.FuncCount || u64(at)+2+u64(cnt) > u64(t.N) { return 0, false }
+		if Kind(g, f) == PrimConsolePut {
+			if n >= len(out) { return 0, false }
+			out[n] = byte(t.W[at+3])
+			n++
+		}
+		at += 2 + cnt
+	}
+	return n, at == t.N
+}
+
+// Path writes the shortest chain of calls from `root` to `to`, for example a -> b -> c.
+func Path(g const *highmir.Graph, root u32, to u32, out []byte) usize {
+	var from [highmir.MaxFuncs]u32 // caller + 1
+	var seen [highmir.MaxFuncs]bool
+	var queue [highmir.MaxFuncs]u32
+	if root >= g.FuncCount || to >= g.FuncCount { return 0 }
+	seen[root] = true
+	queue[0] = root
+	var head u32 = 0
+	var tail u32 = 1
+	for step := u32(0); step < g.FuncCount && head < tail; step++ {
+		f := queue[head]
+		head++
+		for i := u32(1); i < g.NodeCount; i++ {
+			n := g.Nodes[i]
+			if (n.Op != highmir.NCall && n.Op != highmir.NFuncRef && n.Op != highmir.NStart && n.Op != highmir.NDefer) || n.Callee >= g.FuncCount || g.Regions[n.In].Func != f || seen[n.Callee] { continue }
+			seen[n.Callee] = true
+			from[n.Callee] = f + 1
+			queue[tail] = n.Callee
+			tail++
+		}
+	}
+	if !seen[to] { return 0 }
+	var chain [32]u32
+	k := usize(0)
+	at := to
+	for step := usize(0); step < 32; step++ {
+		chain[k] = at
+		k++
+		if from[at] == 0 || k == 32 { break }
+		at = from[at] - 1
+	}
+	n := usize(0)
+	for i := k; i > 0; i-- {
+		name := g.Name(chain[i-1])
+		if n+len(name)+4 > len(out) { return n }
+		if i < k { ir.BufAppendStr(out, &n, " -> ") }
+		ir.BufAppendBytes(out, &n, name)
+	}
+	return n
+}

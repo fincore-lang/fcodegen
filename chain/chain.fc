@@ -18,6 +18,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/rp2040"
 	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/memplan"
+	"github.com/fincore-lang/fcodegen/profile"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/tval"
 	"github.com/fincore-lang/fmir/eval"
@@ -53,6 +54,8 @@ const (
 	MaxPasses u32 = 24
 	MaxInputs usize = 8
 	MaxSteps  u32 = 3000000
+	ProgramSteps u32 = 50000000 // of the interpreter
+	MachineSteps u32 = 400000000
 	base      i64 = 1000 // results are above the exit status of a trap
 )
 
@@ -99,6 +102,9 @@ const (
 	WhyRefused u8 = 10
 	WhyNoCheck u8 = 11
 	WhyGaps u8 = 12
+	WhyLimit u8 = 13
+	WhyOutput u8 = 14
+	WhyPrim u8 = 15
 
 	FromSelection u8 = 32 // plus the number of the checker
 	FromBytes     u8 = 64
@@ -121,6 +127,9 @@ func WhyText(w u8) string {
 	if w == WhyRefused { return "the backend refuses the module" }
 	if w == WhyNoCheck { return "no comparison with the Low-MIR and no decoder for this target" }
 	if w == WhyGaps { return "the backend has no right code for these instructions" }
+	if w == WhyLimit { return "the run is longer or deeper than the limit of the interpreter" }
+	if w == WhyOutput { return "the calls of the target differ" }
+	if w == WhyPrim { return "the target does not have a primitive" }
 	return ""
 }
 
@@ -175,6 +184,9 @@ type Work struct {
 	Av     avr.State
 	Depth  memplan.DepthWork
 	Rep    Report
+	Program bool // the function has no parameters and no result; see RunProgram
+	Text    [65536]byte // what the program writes
+	TextN   usize
 	// Break changes the result of one transition; the tests use it. 0 = none.
 	Break  u8
 }
@@ -187,12 +199,18 @@ const (
 )
 
 // build lowers the graph and adds main() { return base + f(a, b) }.
-func build(g const *highmir.Graph, f u32, in Input, lw *highmir.Lowering, m *ir.Module) bool {
+func build(g const *highmir.Graph, f u32, in Input, program bool, lw *highmir.Lowering, m *ir.Module) bool {
 	if !highmir.Lower(g, m, lw, "chain") { return false }
 	none := [0]u32{}
 	main := m.AddFunc("main", none[:], ir.TyI64)
 	m.EntryFunc = i32(main)
 	blk := m.AddBlock(main, ir.HintNone)
+	if program {
+		start := m.ArgCount
+		_ = m.Emit(blk, ir.Inst{Op: ir.OpCall, A: f, B: start})
+		m.EmitRet(blk, m.EmitConstInt(blk, ir.TyI64, 0))
+		return true
+	}
 	vals := [2]u64{in.A, in.B}
 	var args [2]u32
 	n := g.Funcs[f].ParamCount
@@ -261,7 +279,7 @@ func (w *Work) start(target u8) {
 func (w *Work) passes(g const *highmir.Graph, f u32, in Input) {
 	l := &w.Rep.Lines[Optimizer]
 	for k := u32(1); k <= MaxPasses; k++ {
-		if !build(g, f, in, &w.Lw, &w.Before) || !build(g, f, in, &w.Lw, &w.M) { l.fail(WhyLower, 0); return }
+		if !build(g, f, in, w.Program, &w.Lw, &w.Before) || !build(g, f, in, w.Program, &w.Lw, &w.M) { l.fail(WhyLower, 0); return }
 		if k > 1 { _ = opt.OptimizeSteps(&w.Before, &w.Opt, k-1) }
 		if opt.OptimizeSteps(&w.M, &w.Opt, k) < k { l.Status = Passed; break }
 		r := w.Tv.CheckPass(&w.Before, &w.M)
@@ -306,9 +324,10 @@ func (w *Work) damageFile() {
 }
 
 // compile makes the file of the module in w.M and checks the lines from Selection to Budget.
-func (w *Work) compile() bool {
+func (w *Work) compile(g const *highmir.Graph) bool {
 	r := &w.Rep
 	s := &r.Lines[Selection]
+	if w.Program && !profile.Bind(profileOf(r.Target), g, &w.M) { s.Status = Stops; s.Why = WhyPrim; return false }
 	if r.Target == RV64 { if !riscv64.CompileModule(&w.M, &w.Rv) { s.fail(WhyCode, 0); return false } } else if !x64.CompileModule(&w.M, &w.X, &w.Xl, false) { s.fail(WhyCode, 0); return false }
 	w.damage()
 	if r.Target == RV64 { if !riscv64.LinkELF64(&w.Rv) { s.fail(WhyFile, 0); return false } } else if !x64.LinkELF64(&w.X) { s.fail(WhyFile, 0); return false }
@@ -342,6 +361,92 @@ func (w *Work) compile() bool {
 	return true
 }
 
+func profileOf(target u8) u8 {
+	if target == RV64 { return profile.LinuxRV64 }
+	if target == X64 { return profile.LinuxX64 }
+	return 0
+}
+
+// sameCalls compares the calls of the target in the graph with those in EvalVM.
+func (w const *Work) sameCalls(t const *highmir.Trace) bool {
+	if t.N != w.Vm.OutN { return false }
+	for k := u32(0); k < t.N; k++ { if t.W[k] != w.Vm.Out[k] { return false } }
+	return true
+}
+
+func (w const *Work) wrote(out const []byte) bool {
+	if len(out) != w.TextN { return false }
+	for k := usize(0); k < w.TextN; k++ { if out[k] != w.Text[k] { return false } }
+	return true
+}
+
+// RunProgram checks the program that starts with function `f`: no parameters, no result.
+// Instead of a result it compares the calls of the primitives, and the bytes that the machine
+// models write. The file stays in w.Rv or w.X. A program that runs too long for the
+// interpreter is still compiled and proven; then the lines of the runs say so.
+func (w *Work) RunProgram(g const *highmir.Graph, f u32, target u8) bool {
+	w.Program = true
+	w.start(target)
+	defer w.leave()
+	r := &w.Rep
+	low := &r.Lines[Lowering]
+	run := &r.Lines[Machine]
+	w.Lw.StackBytes = 0
+	var in Input
+	var none [1]u64
+	if f >= g.FuncCount || g.Funcs[f].ParamCount != 0 { low.fail(WhyInputs, 0); return false }
+	if !build(g, f, in, true, &w.Lw, &w.M) { low.fail(WhyLower, 0); return false }
+	o := w.It.Run(g, f, none[:0], ProgramSteps)
+	t := &w.It.Out
+	if o.Status != highmir.RunOk && o.Status != highmir.RunTrap { o = w.Mc.Run(g, f, none[:0], ProgramSteps); t = &w.Mc.Mem.Out }
+	known := o.Status == highmir.RunOk || o.Status == highmir.RunTrap
+	var want i64 = 0
+	if o.Status == highmir.RunTrap { want = 134 }
+	if known {
+		n, fits := profile.Expect(g, t, w.Text[:])
+		w.TextN = n
+		l := w.Vm.Run(&w.M, u32(w.M.EntryFunc), const []i64(w.Vm.Vals[:0]), MachineSteps)
+		if !l.OK && l.TrapCode == 5 { known = false } else if l.OK != (want == 0) || (l.Trap && l.TrapCode != 3) { low.fail(WhyEval, 0); return false } else if !w.sameCalls(t) { low.fail(WhyOutput, 0); return false }
+		if !fits { known = false }
+	}
+	if known { low.Status = Passed; low.Count = 1 } else { low.Status = Stops; low.Why = WhyLimit }
+	w.passes(g, f, in)
+	if r.Lines[Optimizer].Status == Failed { return false }
+	if target != RV64 && target != X64 { w.small(g); return false }
+	if !build(g, f, in, true, &w.Lw, &w.M) { return false }
+	_ = opt.OptimizeSteps(&w.M, &w.Opt, 0)
+	if !w.compile(g) { return false }
+	if !known { run.Status = Stops; run.Why = WhyLimit; return true }
+	var got i64 = -2
+	var used u64 = 0
+	same := false
+	done := false
+	if target == RV64 {
+		v, ok := w.Rvm.ExecStart(&w.Rv, MachineSteps)
+		got = v
+		done = ok
+		used = riscv64.VMStackTop - w.Rvm.LowSP
+		same = w.wrote(w.Rvm.Out[:w.Rvm.OutLen])
+	} else {
+		v, ok := w.Xvm.Run(&w.X, MachineSteps)
+		got = v
+		done = ok
+		if ok && w.Xvm.Stop == x64.StopTrap { got = 134 }
+		used = x64.VMStackTop - w.Xvm.LowSP
+		same = w.wrote(w.Xvm.Out[:w.Xvm.OutLen])
+	}
+	if !done && ((target == X64 && (w.Xvm.Stop == x64.StopSteps || w.Xvm.Deep)) || (target == RV64 && w.Rvm.Deep)) { run.Status = Stops; run.Why = WhyLimit; return true }
+	if !done || got != want { run.fail(WhyRun, 0); return false }
+	if !same { run.fail(WhyOutput, 0); return false }
+	r.Used = u32(used)
+	if r.Stack != memplan.NoBound && used > u64(r.Stack)+64 { run.fail(WhyStack, 0); return false }
+	run.Count = 1
+	run.Status = Passed
+	return true
+}
+
+func (w *Work) leave() { w.Program = false }
+
 // Small targets: the backend takes the module, but nothing compares its code with it.
 func (w *Work) small(g const *highmir.Graph) {
 	l := &w.Rep.Lines[Selection]
@@ -374,7 +479,7 @@ func (w *Work) Run(g const *highmir.Graph, f u32, inputs const []Input, target u
 	var want [MaxInputs]i64
 	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
 		v, ok := w.expected(g, f, inputs[k])
-		if !ok || !build(g, f, inputs[k], &w.Lw, &w.M) { low.fail(WhyResult, 0); return false }
+		if !ok || !build(g, f, inputs[k], w.Program, &w.Lw, &w.M) { low.fail(WhyResult, 0); return false }
 		want[k] = v
 		if w.evalVM() != v { low.fail(WhyEval, 0); return false }
 		low.Count++
@@ -385,10 +490,10 @@ func (w *Work) Run(g const *highmir.Graph, f u32, inputs const []Input, target u
 	if target != RV64 && target != X64 { w.small(g); return false }
 	run := &r.Lines[Machine]
 	for k := usize(0); k < len(inputs) && k < MaxInputs; k++ {
-		if !build(g, f, inputs[k], &w.Lw, &w.M) { return false }
+		if !build(g, f, inputs[k], w.Program, &w.Lw, &w.M) { return false }
 		_ = opt.OptimizeSteps(&w.M, &w.Opt, 0)
 		if w.evalVM() != want[k] { r.Lines[Optimizer].fail(WhyEval, 0); return false }
-		if !w.compile() { return false }
+		if !w.compile(g) { return false }
 		var got i64 = -2
 		var used u64 = 0
 		if target == RV64 {

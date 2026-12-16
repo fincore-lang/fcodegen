@@ -113,6 +113,14 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			for k := usize(0); k < 32; k++ { if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
 			w.reg[riscv64.RA0] = res
 			w.mem[1] = mem
+		} else if r.Op == 0x73 && src != 0 && m.Insts[src-1].Op == ir.OpSyscall {
+			e := Event{Kind: EvCall, K: sysCall, A: w.mem[1], First: u32(w.argN[1]), Count: 7, Src: src}
+			w.arg(1, w.reg[riscv64.RA7])
+			for k := usize(0); k < 6; k++ { w.arg(1, w.reg[usize(riscv64.RA0)+k]) }
+			w.event(1, e)
+			res, mem := w.unknown(src-1)
+			w.reg[riscv64.RA0] = res // Linux keeps the other registers
+			w.mem[1] = mem
 		} else if r.Op == 0x67 && r.Rd == 0 {
 			w.event(1, Event{Kind: EvRet, A: w.reg[riscv64.RA0], B: w.mem[1], Src: src})
 			_ = w.equal(w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), w.ra, BadFrame, src, 0)

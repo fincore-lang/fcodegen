@@ -25,8 +25,9 @@ const (
 	DataVaddr    u64   = 0x18000000
 	MaxData      usize = 65536
 	VMDataWindow usize = 65536
-	VMOutMax     usize = 4096
-	VMStackTop   u64   = 0x13F00
+	VMOutMax     usize = 65536
+	VMStackMax   usize = 262144
+	VMStackTop   u64   = 0x4FF00 // the window begins at 0x10000
 	MaxFrame     u32   = 1048576 // frame bytes per function (values + allocas)
 	CodeVaddr    u64   = 0x401000 // ELFBaseVaddr + ELFCodeOff: the VM runs code at the same addresses
 	TrapCode     i32   = 134      // exit status of OpUnreachable and a failed OpAssert
@@ -1051,6 +1052,13 @@ func CompileModule(m const *ir.Module, s *State) bool {
 					if !s.loadArgWords(m, ins.B, ins.C) { return false }
 					s.addFix(FixCall, ins.A, 0); s.selFix(0x6F)
 					s.storeResultWords(m, ins.Dst)
+				} else if op == ir.OpSyscall {
+					// Linux: the number in a7, up to 6 arguments from a0, the result in a0.
+					if ins.Aux != 0 || ins.C > 6 { return false }
+					for k := u32(0); k < ins.C; k++ { s.ld(RA0+u8(k), RSP, s.offOf(m.Args[ins.B+k])) }
+					s.ld(RA7, RSP, s.offOf(ins.A))
+					s.ecall()
+					if ins.Dst != 0 { s.sd(RA0, RSP, s.offOf(ins.Dst)) }
 				} else if op == ir.OpBr {
 					trel := ins.A - fn.BlockStart
 					if usize(trel) < 4096 { s.addFix(FixJAL, blkLbl[trel], 0); s.selFix(0x6F) }
@@ -1189,11 +1197,12 @@ func LinkELF64(s *State) bool {
 // Code runs at CodeVaddr (the ELF address), so absolute code pointers match the binary.
 type RV64VM struct {
 	X    [32]u64
-	Mem  [16384]byte          // stack window at 0x10000
+	Mem  [VMStackMax]byte     // stack window at 0x10000
 	RMem [VMRegionWindow]byte // region header + arena window at RegionVaddr
 	DMem [VMDataWindow]byte   // data segment window at DataVaddr
 	PC   u64
 	LowSP u64 // smallest stack pointer of the run
+	Deep  bool // the stack left the window: the run stopped and says nothing
 	Out    [VMOutMax]byte // bytes the program wrote to stdout and stderr
 	OutLen u32
 }
@@ -1208,7 +1217,7 @@ func (vm *RV64VM) readN(addr u64, n u32) u64 {
 func (vm *RV64VM) readByte(a u64) byte {
 	if a >= RegionVaddr && usize(a-RegionVaddr) < VMRegionWindow { return vm.RMem[usize(a-RegionVaddr)] }
 	if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow { return vm.DMem[usize(a-DataVaddr)] }
-	if a >= 0x10000 && usize(a-0x10000) < 16384 { return vm.Mem[usize(a-0x10000)] }
+	if a >= 0x10000 && usize(a-0x10000) < VMStackMax { return vm.Mem[usize(a-0x10000)] }
 	return 0
 }
 
@@ -1220,7 +1229,7 @@ func (vm *RV64VM) writeN(addr u64, v u64, n u32) {
 			vm.RMem[usize(a-RegionVaddr)] = b
 		} else if a >= DataVaddr && usize(a-DataVaddr) < VMDataWindow {
 			vm.DMem[usize(a-DataVaddr)] = b
-		} else if a >= 0x10000 && usize(a-0x10000) < 16384 {
+		} else if a >= 0x10000 && usize(a-0x10000) < VMStackMax {
 			vm.Mem[usize(a-0x10000)] = b
 		}
 	}
@@ -1243,11 +1252,13 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 	}
 	vm.X[RSP] = VMStackTop
 	vm.LowSP = VMStackTop
+	vm.Deep = false
 	vm.OutLen = 0
 	vm.PC = CodeVaddr
 	for step := u32(0); step < maxSteps; step++ {
 		vm.X[0] = 0
 		if vm.X[RSP] < vm.LowSP { vm.LowSP = vm.X[RSP] }
+		if vm.X[RSP] < 0x10000 { vm.Deep = true; return 0, false }
 		if vm.PC < CodeVaddr || usize(vm.PC-CodeVaddr)+4 > MaxCode { return 0, false }
 		ci := usize(vm.PC - CodeVaddr)
 		w := u32(s.Code[ci]) | (u32(s.Code[ci+1]) << 8) | (u32(s.Code[ci+2]) << 16) | (u32(s.Code[ci+3]) << 24)
@@ -1262,6 +1273,12 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 
 		if w == 0x00000073 { // ECALL: _start's exit
 			if vm.X[RA7] == 93 { return i64(vm.X[RA0]), true }
+			if vm.X[RA7] != 64 || vm.X[RA0] > 2 { return 0, false } // only write to the console
+			n := vm.X[RA2]
+			for k := u64(0); k < n && k < u64(VMOutMax); k++ {
+				if usize(vm.OutLen) < VMOutMax { vm.Out[vm.OutLen] = vm.readByte(vm.X[RA1] + k); vm.OutLen++ }
+			}
+			vm.X[RA0] = n
 		} else if op == 0x0F { // FENCE: single hart, nothing to order
 		} else if op == 0x2F { // A extension (single hart: SC always succeeds)
 			var n u32 = 8

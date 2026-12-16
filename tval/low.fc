@@ -36,11 +36,12 @@ const (
 	maxSlots    usize = 2048
 
 	EvTrap  u8 = 1 // A = condition that avoids the trap
-	EvCall  u8 = 2 // K = function, A = memory, args
+	EvCall  u8 = 2 // K = function or sysCall, A = memory, args
 	EvJump  u8 = 3 // K = block
 	EvFork  u8 = 4 // A = condition, K and L = blocks
 	EvRet   u8 = 5 // A = result or 0, B = memory
 	EvStop  u8 = 6 // unreachable
+	sysCall u32 = 0xFFFFFFFF
 	EvOpen  u8 = 7 // an instruction without a rule; A = memory before it
 
 	// What a failure is about
@@ -251,6 +252,11 @@ func hasRule(m const *ir.Module, ins const *ir.Inst) bool {
 	if wide(m, ins.Dst) { return false }
 	if op == ir.OpConstInt || op == ir.OpAlloca || op == ir.OpFuncAddr || op == ir.OpAddrGlobal || op == ir.OpClosureEnv { return true }
 	if op == ir.OpContYield { return ins.Aux == 2 }
+	if op == ir.OpSyscall {
+		if ins.Aux != 0 || ins.C > 6 { return false }
+		for k := u32(0); k < ins.C; k++ { if wide(m, m.Args[ins.B+k]) { return false } }
+		return true
+	}
 	if op == ir.OpReturn { return ins.Aux == 0 || (ins.Aux == 1 && !wide(m, ins.A)) }
 	if op == ir.OpCall {
 		if ins.Aux > 1 || m.Funcs[ins.A].CallConv == 1 || ins.C > 6 { return false }
@@ -369,6 +375,15 @@ func (w *Checker) lowBlock(m const *ir.Module, b u32, side usize) {
 			w.event(side, Event{Kind: EvTrap, A: w.X.IsTrue(a), Src: i})
 		} else if op == ir.OpCall {
 			e := Event{Kind: EvCall, K: ins.A, A: w.mem[side], First: u32(w.argN[side]), Count: ins.C, Src: i}
+			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], 48)) }
+			w.event(side, e)
+			r, mem := w.unknown(i)
+			w.set(ins.Dst, r)
+			w.mem[side] = mem
+		} else if op == ir.OpSyscall {
+			// The system can read and write all memory. Its number is the first argument.
+			e := Event{Kind: EvCall, K: sysCall, A: w.mem[side], First: u32(w.argN[side]), Count: ins.C + 1, Src: i}
+			w.arg(side, a)
 			for q := u32(0); q < ins.C; q++ { w.arg(side, w.read(m, m.Args[ins.B+q], 48)) }
 			w.event(side, e)
 			r, mem := w.unknown(i)

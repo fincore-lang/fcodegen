@@ -19,6 +19,7 @@ test:
 	$(FINC) test -v ./backend/wgsl
 	$(FINC) test -v ./memplan
 	$(FINC) test -v ./tval
+	$(FINC) test -v ./profile
 	$(FINC) test -v ./baremetal
 	$(FINC) test -v ./chain
 

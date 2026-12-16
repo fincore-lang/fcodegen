@@ -15,6 +15,8 @@ const (
 	StopTrap    u8 = 2 // ud2
 	StopUnknown u8 = 3 // an instruction or an address that the model does not have
 	StopSteps   u8 = 4
+
+	VMOutMax usize = 65536
 )
 
 type X64VM struct {
@@ -22,8 +24,11 @@ type X64VM struct {
 	PC    u64
 	LowSP u64
 	Stop  u8
+	Deep  bool // the stack left the window
 	At    u64 // address of the instruction that stopped the program
 	Steps u32
+	Out    [VMOutMax]byte // bytes that the program wrote to the output and the errors
+	OutLen u32
 	Bss   [VMBssMax]byte
 	Stack [VMStackMax]byte
 	bssV  u64
@@ -128,7 +133,9 @@ func (vm *X64VM) LoadFile(s const *State) bool {
 	vm.R[RSP] = VMStackTop
 	vm.LowSP = VMStackTop
 	vm.Stop = StopNone
+	vm.Deep = false
 	vm.Steps = 0
+	vm.OutLen = 0
 	return vm.textN > 0
 }
 
@@ -167,7 +174,15 @@ func (vm *X64VM) step(s const *State) {
 	if d.TwoByte {
 		if op == 0x0B { vm.Stop = StopTrap; return }
 		if op == 0x05 {
-			if vm.R[RAX] == 231 || vm.R[RAX] == 60 { vm.Stop = StopExit } else { vm.Stop = StopUnknown }
+			if vm.R[RAX] == 231 || vm.R[RAX] == 60 { vm.Stop = StopExit } else if vm.R[RAX] == 1 && vm.R[RDI] <= 2 {
+				n := vm.R[RDX]
+				for k := u64(0); k < n && k < u64(VMOutMax); k++ {
+					if usize(vm.OutLen) < VMOutMax { vm.Out[vm.OutLen] = byte(vm.load(s, vm.R[RSI]+k, 1)); vm.OutLen++ }
+				}
+				vm.R[RAX] = n
+				vm.R[RCX] = next // the processor destroys these two
+				vm.R[R11] = 0x202
+			} else { vm.Stop = StopUnknown }
 			return
 		}
 		if op >= 0x80 && op <= 0x8F { if vm.cond(op & 15) { vm.PC = next + u64(d.Imm) }; return }
@@ -267,6 +282,7 @@ func (vm *X64VM) Run(s const *State, maxSteps u32) (i64, bool) {
 		vm.At = vm.PC
 		vm.step(s)
 		vm.Steps++
+		if vm.R[RSP] < VMStackTop+4096-u64(VMStackMax) && vm.R[RSP] > VMStackTop-0x4000000 { vm.Deep = true; vm.Stop = StopUnknown; return 0, false }
 		if vm.R[RSP] < vm.LowSP && vm.R[RSP] > VMStackTop-u64(VMStackMax) { vm.LowSP = vm.R[RSP] }
 		if vm.Stop != StopNone { return i64(vm.R[RDI]), vm.Stop == StopExit || vm.Stop == StopTrap }
 	}

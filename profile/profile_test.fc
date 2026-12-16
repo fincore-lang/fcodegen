@@ -1,0 +1,55 @@
+package profile_test with Globals
+
+import (
+	"github.com/fincore-lang/fcodegen/chain"
+	"github.com/fincore-lang/fcodegen/profile"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"std/testing"
+)
+
+var g highmir.Graph
+var pa highmir.Parser
+var chk highmir.Check
+var w chain.Work
+var text [4096]byte
+
+const hello = "extern @console.put(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: u8) effects [FileWrite]\n\nfunc @digits(%0: u64) effects [FileWrite] {\n  %1: u64 = const 10\n  %2: bool = ule %1, %0\n  if %2 {\n    %3: u64 = div %0, %1\n    call @digits(%3)\n    yield\n  } else {\n    yield\n  }\n  %4: u64 = rem %0, %1\n  %5: u8 = convert.wrap %4\n  %6: u8 = const 48\n  %7: u8 = add.wrap %5, %6\n  %8: u8 = const 1\n  call @console.put(%8, %7)\n  ret\n}\n\nfunc @main() effects [FileWrite] {\n  %0: u64 = const 18446744073709551615\n  call @digits(%0)\n  ret\n}\n"
+
+func fails() string {
+	n := usize(0)
+	for i := usize(0); i < chain.Lines; i++ { if n == 0 && w.Rep.Lines[i].Status != chain.Passed { w.RenderLine(i, "program", text[:], &n) } }
+	return string(text[:n])
+}
+
+func TestProgramWritesNumbers(t *testing.T) {
+	if !highmir.Parse(const []byte(hello), &g, &pa) || !highmir.Validate(&g, &chk) { t.Error(string(pa.Message())); return }
+	f, _ := g.FindFunc(const []byte("main"))
+	for target := chain.RV64; target <= chain.X64; target++ {
+		if !w.RunProgram(&g, f, target) || !w.Rep.Whole() { t.Error(fails()); return }
+		if w.TextN != 20 || !ir.BytesEqStr(w.Text[:20], "18446744073709551615") { t.Error("output") }
+	}
+	if w.RunProgram(&g, f, chain.AVR) { t.Error("no program for avr yet") }
+}
+
+func TestMissingPrimitiveNamesTheCalls(t *testing.T) {
+	code := "extern @radio.send(%0: u8) effects [Net]\nfunc @leaf(%0: u8) {\n  call @radio.send(%0)\n  ret\n}\nfunc @main() {\n  %0: u8 = const 1\n  call @leaf(%0)\n  ret\n}\n"
+	if !highmir.Parse(const []byte(code), &g, &pa) || !highmir.Validate(&g, &chk) { t.Error(string(pa.Message())); return }
+	k := profile.Missing(profile.LinuxX64, &g)
+	if k != 1 { t.Error("missing"); return }
+	n := profile.Path(&g, 2, k-1, text[:])
+	if !ir.BytesEqStr(text[:n], "main -> leaf -> radio.send") { t.Error(string(text[:n])) }
+	if w.RunProgram(&g, 2, chain.X64) || w.Rep.Lines[chain.Selection].Why != chain.WhyPrim { t.Error("a missing primitive must stop the build") }
+}
+
+// A recursion that is deeper than the stack of a machine model is not a failure: the line of the
+// run says that nothing is known, and the other lines stay.
+func TestDeepRecursionIsNotChecked(t *testing.T) {
+	code := "func @down(%0: u32) -> u32 {\n  %1: u32 = const 0\n  %2: bool = eq %0, %1\n  %3: u32 = if %2 {\n    yield %1\n  } else {\n    %4: u32 = const 1\n    %5: u32 = sub.wrap %0, %4\n    %6: u32 = call @down(%5)\n    %7: u32 = add.wrap %6, %4\n    yield %7\n  }\n  ret %3\n}\nfunc @main() {\n  %0: u32 = const 100000\n  %1: u32 = call @down(%0)\n  ret\n}\n"
+	if !highmir.Parse(const []byte(code), &g, &pa) || !highmir.Validate(&g, &chk) { t.Error(string(pa.Message())); return }
+	for target := chain.RV64; target <= chain.X64; target++ {
+		if !w.RunProgram(&g, 1, target) { t.Error(fails()); return }
+		q := w.Rep.Lines[chain.Machine]
+		if q.Status != chain.Stops || q.Why != chain.WhyLimit || w.Rep.Lines[chain.Encoding].Status != chain.Passed || w.Rep.Whole() { t.Error(fails()) }
+	}
+}
