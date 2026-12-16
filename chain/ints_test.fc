@@ -11,6 +11,7 @@ import (
 	"github.com/fincore-lang/fmir/highmir/floats"
 	"github.com/fincore-lang/fmir/highmir/ints"
 	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/statics"
 	"github.com/fincore-lang/fmir/highmir/tasks"
 	"github.com/fincore-lang/fmir/highmir/wholes"
 	"github.com/fincore-lang/fmir/ir"
@@ -256,4 +257,18 @@ func TestEveryFloatInstructionIsChecked(t *testing.T) {
 		}
 	}
 	if tried < 2000 { wrong(t, "tried", tried, 0, 0, &none) }
+}
+
+// Variables of the program: one area of the data segment.
+func TestEveryTransitionWithVariables(t *testing.T) {
+	for i := u32(0); i < statics.Count; i++ {
+		p := statics.Get(i)
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		var in [4]chain.Input
+		for k := usize(0); k < 4; k++ { in[k] = chain.Input{A: p.Cases[k][0], B: p.Cases[k][1]} }
+		for target := chain.RV64; target <= chain.X64; target++ {
+			if !w.Run(&g, f, in[:], target, 3904) || !w.Rep.Whole() { t.Error(said(p.Name)); return }
+		}
+	}
 }

@@ -23,8 +23,8 @@ const (
 
 	// Globals and static bytes (OpAddrGlobal, OpConstBytes): a RW segment at a fixed address.
 	DataVaddr    u64   = 0x18000000
-	MaxData      usize = 65536
-	VMDataWindow usize = 65536
+	MaxData      usize = 1048576
+	VMDataWindow usize = 1048576
 	VMOutMax     usize = 1048576
 	VMStackMax   usize = 1048576
 	VMStackTop   u64   = 0x10FF00 // the window begins at 0x10000
@@ -33,7 +33,7 @@ const (
 	TrapCode     i32   = 134      // exit status of OpUnreachable and a failed OpAssert
 
 	MaxCode   usize = 33554432
-	MaxOut    usize = MaxCode + 1048576
+	MaxOut    usize = MaxCode + MaxData + 1048576
 	MaxLabels usize = 524288
 	MaxFixups usize = 1048576
 	madeNot   u8 = 0
