@@ -281,6 +281,9 @@ func (x const *Terms) zeros(a u32, depth u32) u8 decreases(depth) {
 	return r
 }
 
+// masked: t is only a & mask.
+func (x const *Terms) masked(t u32, a u32, mask u32) bool { return x.T[t].Op == TmAnd && x.T[t].A == a && x.T[t].B == mask }
+
 // low is a & mask for a mask of the low bits. It goes through & and |, so that parts which are only
 // above the mask disappear.
 func (x *Terms) low(a u32, mask u32, depth u32) u32 decreases(depth) {
@@ -296,6 +299,11 @@ func (x *Terms) low(a u32, mask u32, depth u32) u32 decreases(depth) {
 	if depth > 0 && (p.Op == TmAnd || p.Op == TmOr) {
 		l := x.low(p.A, mask, depth-1)
 		r := x.low(p.B, mask, depth-1)
+		// One form for one value: a mask that changes nothing in a part does not go into it.
+		plainA := x.masked(l, p.A, mask)
+		plainB := x.masked(r, p.B, mask)
+		if plainA && plainB { return x.put(Term{Op: TmAnd, Bits: x.T[mask].Bits, A: a, B: mask}) }
+		if p.Op == TmAnd && plainA { l = p.A } else if p.Op == TmAnd && plainB { r = p.B }
 		if l == r { return l }
 		if x.T[l].Op == TmConst { c := l; l = r; r = c }
 		if x.T[r].Op == TmConst && x.T[r].K == 0 { if p.Op == TmAnd { return r }; return l }
