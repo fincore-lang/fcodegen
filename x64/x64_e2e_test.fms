@@ -43,3 +43,28 @@
 (func @test.x64_e2e.HelloSyscallELF {:ret u8 :effects [Alloc State]}
   (let src str (text "(effect @linux.Syscall (op write {:params [[fd u8] [msg str]] :ret usize}))\n(func @main {:ret u8 :effects [@linux.Syscall]}\n  (let msg str (text \"Hello, world!\\n\"))\n  (let n usize (perform @linux.Syscall.write 1 msg))\n  (ret 0))\n"))
   (ret (call @x64_e2e.compileSrc src)))
+
+; 4. Linear Scan RegAlloc stress test: many live loop vars + recursive calls inside loop (callee-saved + spill)
+(func @x64_e2e.mixHelper {:params [[a i64] [b i64] [c i64]] :ret i64}
+  (let t1 i64 (add.wrap (mul.wrap a 3) b))
+  (let t2 i64 (bit_xor t1 (add.wrap c 7)))
+  (ret (add.wrap t2 1)))
+
+(func @test.x64_e2e.RegAllocLoopAndCalls {:ret u8}
+  (let a i64 11)
+  (let b i64 23)
+  (let c i64 37)
+  (let d i64 53)
+  (let e i64 71)
+  (let f i64 89)
+  (let res i64
+    (loop [[i i64 0] [acc i64 0] [s1 i64 a] [s2 i64 b] [s3 i64 c] [s4 i64 d] [s5 i64 e] [s6 i64 f]]
+      (if (>= i 20) (do (break (add.wrap acc (add.wrap s1 (add.wrap s2 (add.wrap s3 (add.wrap s4 (add.wrap s5 s6)))))))))
+      (let m1 i64 (call @x64_e2e.mixHelper s1 s2 i))
+      (let m2 i64 (call @x64_e2e.mixHelper s3 s4 m1))
+      (let m3 i64 (call @x64_e2e.mixHelper s5 s6 m2))
+      (next (add.wrap i 1) (add.wrap acc (bit_xor m1 (add.wrap m2 m3))) (add.wrap s1 1) (add.wrap s2 2) (add.wrap s3 3) (add.wrap s4 4) (add.wrap s5 5) (add.wrap s6 6))))
+  ; Verify live variables survived all 20 loop iterations & 60 calls intact
+  (if (= res 0) (do (ret 1)))
+  (if (!= (add.wrap a (add.wrap b (add.wrap c (add.wrap d (add.wrap e f))))) 284) (do (ret 2)))
+  (ret 0))

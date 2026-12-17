@@ -385,3 +385,25 @@
 ; textO place .bss and .text of the loaded file. zf, sf, cf, of and pf are the flags.
 (type @x64.X64VM (struct [R (array u64 @x64.NumRegs)] [PC u64] [LowSP u64] [Stop u8] [Deep bool] [At u64] [Steps u32] [Out (array u8 @ir.MaxVals)] [OutLen u32] [Far bool] [Bss (array u8 @ir.MaxVals)] [Stack (array u8 @ir.MaxVals)] [bssV u64] [bssN u64] [textV u64] [textN u64] [textO usize] [zf bool] [sf bool] [cf bool] [of bool] [pf bool] [X (array u64 @x64.NumRegs)]))
 
+; Linear Scan Register Allocator workspace.
+(const @x64.RegMaxCands usize 4096)
+(const @x64.RegMaxCalls usize 1024)
+(const @x64.RegMaxBlks  usize 1024)
+
+(type @x64.RegAllocState (struct
+  [CandVal     (array u32 @x64.RegMaxCands)]
+  [CandStart   (array u32 @x64.RegMaxCands)]
+  [CandEnd     (array u32 @x64.RegMaxCands)]
+  [CandUses    (array u32 @x64.RegMaxCands)]
+  [CandCount   u32]
+  [ValCandIdx  (array u32 @ir.MaxVals)]
+  [ValStamp    (array u32 @ir.MaxVals)]
+  [Stamp       u32]
+  [BlkStartPos (array u32 @x64.RegMaxBlks)]
+  [BlkEndPos   (array u32 @x64.RegMaxBlks)]
+  [CallPos     (array u32 @x64.RegMaxCalls)]
+  [CallCount   u32]
+  [RegEnd      (array u32 7)]
+  [RegVal      (array u32 7)]
+  [RegUses     (array u32 7)]))
+

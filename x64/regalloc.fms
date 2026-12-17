@@ -1,0 +1,287 @@
+; Poletto-Sarkar Linear Scan Register Allocator for x86-64 (SysV AMD64 & Win64).
+; Allocates up to 7 physical registers per function:
+;   - Caller-saved (for non-call-crossing intervals): R11, R10, R8, R9
+;   - Callee-saved (may cross calls/syscalls):        RBX, R14, R13 (R13 when RwTotal == 0)
+; Uses loop-aware liveness (extends live intervals across all CFG back-edges) and
+; skips functions containing OpSetJmp / OpLongJmp / OpCont* for 100% soundness.
+
+(func @x64.raRegId {:params [[slot u32]] :ret u8}
+  (if (= slot 0) (do (ret @x64.R11)))
+  (if (= slot 1) (do (ret @x64.R10)))
+  (if (= slot 2) (do (ret @x64.R8)))
+  (if (= slot 3) (do (ret @x64.R9)))
+  (if (= slot 4) (do (ret @x64.RBX)))
+  (if (= slot 5) (do (ret @x64.R14)))
+  (ret @x64.R13))
+
+(func @x64.raAddCand {:params [[ra (ptr @x64.RegAllocState)] [v u32] [pos u32]] :effects [State]}
+  (if (= v 0) (do (ret)))
+  (let vi usize (convert.wrap v))
+  (if (>= vi @ir.MaxVals) (do (ret)))
+  (let st u32 (load (addr ra .Stamp)))
+  (if (= (load (addr ra .ValStamp [vi])) st) (do (ret)))
+  (let cc u32 (load (addr ra .CandCount)))
+  (if (>= (convert.wrap cc) @x64.RegMaxCands) (do (ret)))
+  (store (addr ra .CandVal [(convert.wrap cc)]) v)
+  (store (addr ra .CandStart [(convert.wrap cc)]) pos)
+  (store (addr ra .CandEnd [(convert.wrap cc)]) pos)
+  (store (addr ra .CandUses [(convert.wrap cc)]) 0)
+  (store (addr ra .ValCandIdx [vi]) cc)
+  (store (addr ra .ValStamp [vi]) st)
+  (store (addr ra .CandCount) (add.wrap cc 1))
+  (ret))
+
+(func @x64.raRecordUse {:params [[ra (ptr @x64.RegAllocState)] [v u32] [pos u32]] :effects [State]}
+  (if (= v 0) (do (ret)))
+  (let vi usize (convert.wrap v))
+  (if (>= vi @ir.MaxVals) (do (ret)))
+  (if (!= (load (addr ra .ValStamp [vi])) (load (addr ra .Stamp))) (do (ret)))
+  (let ci usize (convert.wrap (load (addr ra .ValCandIdx [vi]))))
+  (if (> pos (load (addr ra .CandEnd [ci]))) (do
+    (store (addr ra .CandEnd [ci]) pos)))
+  (store (addr ra .CandUses [ci]) (add.wrap (load (addr ra .CandUses [ci])) 1))
+  (ret))
+
+(func @x64.raRecordUseArgs {:params [[ra (ptr @x64.RegAllocState)] [m (ptr @ir.Module)] [start u32] [cnt u32] [pos u32]] :effects [State]}
+  (let argCnt u32 (load (addr m .ArgCount)))
+  (loop [[k u32 0]]
+    (if (or (>= k cnt) (>= (add.wrap start k) argCnt)) (do (break)))
+    (let av u32 (load (addr m .Args [(convert.wrap (add.wrap start k))])))
+    (call @x64.raRecordUse ra av pos)
+    (next (add.wrap k 1)))
+  (ret))
+
+(func @x64.raExtendLoop {:params [[ra (ptr @x64.RegAllocState)] [hdrStart u32] [latchEnd u32]] :effects [State]}
+  (let cc u32 (load (addr ra .CandCount)))
+  (loop [[i u32 0]]
+    (if (>= i cc) (do (break)))
+    (let iu usize (convert.wrap i))
+    (let st u32 (load (addr ra .CandStart [iu])))
+    (let en u32 (load (addr ra .CandEnd [iu])))
+    (if (and (< st hdrStart) (and (>= en hdrStart) (< en latchEnd))) (do
+      (store (addr ra .CandEnd [iu]) latchEnd)))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @x64.raCrossesCall {:params [[ra (ptr @x64.RegAllocState)] [st u32] [en u32]] :ret bool :effects [State]}
+  (let n u32 (load (addr ra .CallCount)))
+  (let hit bool
+    (loop [[i u32 0]]
+      (if (>= i n) (do (break false)))
+      (let cp u32 (load (addr ra .CallPos [(convert.wrap i)])))
+      (if (> cp en) (do (break false)))
+      (if (>= cp st) (do (break true)))
+      (next (add.wrap i 1))))
+  (ret hit))
+
+; Run Poletto-Sarkar Linear Scan Register Allocation for function fid.
+; Populates ctx.ValReg[v] (0 = stack slot, >0 = physical reg) and ctx.UsedCalleeMask.
+(func @x64.allocFuncRegs {:params [[ctx (ptr @x64.SimpleCtx)] [ra (ptr @x64.RegAllocState)] [m (ptr @ir.Module)] [fid u32]] :effects [State]}
+  (store (addr ctx .UsedCalleeMask) 0)
+  (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
+  (let bStart u32 (load (addr fn .BlockStart)))
+  (let bCnt u32 (load (addr fn .BlockCount)))
+  (let pStart u32 (load (addr fn .ParamStart)))
+  (let pCnt u32 (load (addr fn .ParamCount)))
+  (if (or (= bCnt 0) (> (convert.wrap bCnt) @x64.RegMaxBlks)) (do (ret)))
+
+  ; Reset stamped state
+  (store (addr ra .Stamp) (add.wrap (load (addr ra .Stamp)) 1))
+  (store (addr ra .CandCount) 0)
+  (store (addr ra .CallCount) 0)
+
+  ; Clear ValReg for all params & defs of this function first, and check for setjmp/cont hazards
+  (loop [[pi u32 0]]
+    (if (>= pi pCnt) (do (break)))
+    (let pv u32 (load (addr m .ParamVals [(add.wrap pStart pi)])))
+    (if (< (convert.wrap pv) @ir.MaxVals) (do (store (addr ctx .ValReg [pv]) 0)))
+    (call @x64.raAddCand ra pv 0)
+    (next (add.wrap pi 1)))
+
+  (let argCnt u32 (load (addr m .ArgCount)))
+  (let hasHazard bool
+    (loop [[bi u32 0] [pos u32 1] [hz bool false]]
+      (if (>= bi bCnt) (do (break hz)))
+      (let bid u32 (add.wrap bStart bi))
+      (let blk (ptr @ir.Block) (addr m .Blocks [bid]))
+      (let iStart u32 (load (addr blk .InstStart)))
+      (let iCnt u32 (load (addr blk .InstCount)))
+      (store (addr ra .BlkStartPos [(convert.wrap bi)]) pos)
+      (let nextPos u32
+        (loop [[ii u32 0] [p u32 pos] [hz2 bool hz]]
+          (if (>= ii iCnt) (do
+            (if hz2 (do (break @x64.MaxFuncs))) ; sentinel via hazard check below
+            (break p)))
+          (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart ii)]))
+          (let op u8 (load (addr ins .Op)))
+          (let aux u8 (load (addr ins .Aux)))
+          (let dst u32 (load (addr ins .Dst)))
+          (let a u32 (load (addr ins .A)))
+          (let b u32 (load (addr ins .B)))
+          (let c u32 (load (addr ins .C)))
+
+          (if (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (or (= op @ir.OpContStart) (or (= op @ir.OpContYield) (= op @ir.OpContResume))))) (do
+            (break 4294967295)))
+
+          ; Record call / syscall positions (clobber caller-saved regs R8..R11)
+          (if (or (= op @ir.OpCall) (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall))) (do
+            (let nc u32 (load (addr ra .CallCount)))
+            (if (< (convert.wrap nc) @x64.RegMaxCalls) (do
+              (store (addr ra .CallPos [(convert.wrap nc)]) p)
+              (store (addr ra .CallCount) (add.wrap nc 1))))))
+
+          ; Record operand uses
+          (if (or (= op @ir.OpCall) (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall))) (do
+            (if (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall)) (do
+              (call @x64.raRecordUse ra a p)))
+            (call @x64.raRecordUseArgs ra m b c p)))
+          (if (and (= op @ir.OpReturn) (= aux 1)) (do
+            (call @x64.raRecordUse ra a p)))
+          (if (and (= op @ir.OpReturn) (>= aux 2)) (do
+            (call @x64.raRecordUseArgs ra m a b p)))
+          (if (= op @ir.OpSwitch) (do
+            (call @x64.raRecordUse ra a p)
+            (let cases u32 (convert.wrap aux))
+            (loop [[k u32 0]]
+              (if (or (>= k cases) (>= (add.wrap c (mul.wrap k 2)) argCnt)) (do (break)))
+              (call @x64.raRecordUse ra (load (addr m .Args [(convert.wrap (add.wrap c (mul.wrap k 2)))])) p)
+              (next (add.wrap k 1)))))
+          (if (or (= op @ir.OpBinary) (or (= op @ir.OpCmp) (or (= op @ir.OpStore) (or (= op @ir.OpIndexAddr) (= op @ir.OpFatMake))))) (do
+            (call @x64.raRecordUse ra a p)
+            (call @x64.raRecordUse ra b p)))
+          (if (or (= op @ir.OpUnary) (or (= op @ir.OpCopy) (or (= op @ir.OpLoad) (or (= op @ir.OpCast) (or (= op @ir.OpFieldAddr) (or (= op @ir.OpFatData) (or (= op @ir.OpFatMeta) (or (= op @ir.OpCondBr) (or (= op @ir.OpAssert) (or (= op @ir.OpAssume) (= op @ir.OpZeroInit))))))))))) (do
+            (call @x64.raRecordUse ra a p)))
+          (if (and (= op @ir.OpAlloca) (!= b 0)) (do
+            (call @x64.raRecordUse ra b p)))
+          (if (= op @ir.OpSelect) (do
+            (call @x64.raRecordUse ra a p)
+            (call @x64.raRecordUse ra b p)
+            (call @x64.raRecordUse ra c p)))
+          (if (= op @ir.OpMemCopy) (do
+            (call @x64.raRecordUse ra a p)
+            (call @x64.raRecordUse ra b p)
+            (if (= aux 0) (do (call @x64.raRecordUse ra c p)))))
+
+          ; Record definition
+          (if (!= dst 0) (do
+            (if (< (convert.wrap dst) @ir.MaxVals) (do (store (addr ctx .ValReg [dst]) 0)))
+            (call @x64.raAddCand ra dst p)))
+          (next (add.wrap ii 1) (add.wrap p 1) hz2)))
+      (if (= nextPos 4294967295) (do (break true)))
+      (store (addr ra .BlkEndPos [(convert.wrap bi)]) (sub.wrap nextPos 1))
+      (next (add.wrap bi 1) nextPos false)))
+
+  (if hasHazard (do (ret)))
+
+  ; Loop-aware liveness: extend intervals across CFG back-edges (2 rounds for nested loops)
+  (loop [[round u32 0]]
+    (if (>= round 2) (do (break)))
+    (loop [[bi u32 0]]
+      (if (>= bi bCnt) (do (break)))
+      (let bid u32 (add.wrap bStart bi))
+      (let blk (ptr @ir.Block) (addr m .Blocks [bid]))
+      (let iCnt u32 (load (addr blk .InstCount)))
+      (if (= iCnt 0) (do (next (add.wrap bi 1))))
+      (let term (ptr @ir.Inst) (addr m .Insts [(sub.wrap (add.wrap (load (addr blk .InstStart)) iCnt) 1)]))
+      (let op u8 (load (addr term .Op)))
+      (let latchEnd u32 (load (addr ra .BlkEndPos [(convert.wrap bi)])))
+      (if (= op @ir.OpBr) (do
+        (let tgt u32 (load (addr term .A)))
+        (if (and (>= tgt bStart) (< tgt (add.wrap bStart bCnt))) (do
+          (let rel u32 (sub.wrap tgt bStart))
+          (if (<= rel bi) (do
+            (call @x64.raExtendLoop ra (load (addr ra .BlkStartPos [(convert.wrap rel)])) latchEnd)))))))
+      (if (= op @ir.OpCondBr) (do
+        (let t1 u32 (load (addr term .B)))
+        (if (and (>= t1 bStart) (< t1 (add.wrap bStart bCnt))) (do
+          (let r1 u32 (sub.wrap t1 bStart))
+          (if (<= r1 bi) (do
+            (call @x64.raExtendLoop ra (load (addr ra .BlkStartPos [(convert.wrap r1)])) latchEnd)))))
+        (let t2 u32 (load (addr term .C)))
+        (if (and (>= t2 bStart) (< t2 (add.wrap bStart bCnt))) (do
+          (let r2 u32 (sub.wrap t2 bStart))
+          (if (<= r2 bi) (do
+            (call @x64.raExtendLoop ra (load (addr ra .BlkStartPos [(convert.wrap r2)])) latchEnd)))))))
+      (next (add.wrap bi 1)))
+    (next (add.wrap round 1)))
+
+  ; Linear Scan register assignment (candidates are already sorted by CandStart!)
+  ; Slots: 0=R11, 1=R10, 2=R8, 3=R9 (caller-saved), 4=RBX, 5=R14, 6=R13 (callee-saved)
+  ; If module uses OpLongJmp (abort handlers), avoid callee-saved regs so longjmp cannot skip restores.
+  (let maxSlot u32
+    (if (load (addr ctx .HasLongJmp))
+      (do (yield 4))
+      (do (if (= (load (addr ctx .RwTotal)) 0) (do (yield 7)) (do (yield 6))))))
+  (loop [[si usize 0]]
+    (if (>= si 7) (do (break)))
+    (store (addr ra .RegEnd [si]) 0)
+    (store (addr ra .RegVal [si]) 0)
+    (store (addr ra .RegUses [si]) 0)
+    (next (add.wrap si 1)))
+
+  (let cc u32 (load (addr ra .CandCount)))
+  (let calleeMask u8
+    (loop [[i u32 0] [cm u8 0]]
+      (if (>= i cc) (do (break cm)))
+      (let iu usize (convert.wrap i))
+      (let v u32 (load (addr ra .CandVal [iu])))
+      (let st u32 (load (addr ra .CandStart [iu])))
+      (let en u32 (load (addr ra .CandEnd [iu])))
+      (let us u32 (load (addr ra .CandUses [iu])))
+      (if (= us 0) (do (next (add.wrap i 1) cm)))
+      (let cross bool (call @x64.raCrossesCall ra st en))
+      (let isParam bool (= st 0))
+      (let startSlot u32 (if cross (do (yield 4)) (do (yield 0))))
+
+      ; Try to find a free register (params avoid R8/R9 slots 2..3 so prologue never clobbers incoming R8/R9!)
+      (let freeSlot u32
+        (loop [[sl u32 startSlot]]
+          (if (>= sl maxSlot) (do (break 99)))
+          (if (and isParam (or (= sl 2) (= sl 3))) (do (next (add.wrap sl 1))))
+          (let slU usize (convert.wrap sl))
+          (if (or (= (load (addr ra .RegVal [slU])) 0) (< (load (addr ra .RegEnd [slU])) st)) (do (break sl)))
+          (next (add.wrap sl 1))))
+
+      (if (< freeSlot maxSlot)
+        (do
+          (let slU usize (convert.wrap freeSlot))
+          (store (addr ra .RegEnd [slU]) en)
+          (store (addr ra .RegVal [slU]) v)
+          (store (addr ra .RegUses [slU]) us)
+          (store (addr ctx .ValReg [v]) (call @x64.raRegId freeSlot))
+          (store (addr ctx .TotalRegAllocated) (add.wrap (load (addr ctx .TotalRegAllocated)) 1))
+          (let cm2 u8
+            (if (= freeSlot 4) (do (yield (bit_or cm 1)))
+              (do (if (= freeSlot 5) (do (yield (bit_or cm 2)))
+                (do (if (= freeSlot 6) (do (yield (bit_or cm 4)))
+                  (do (yield cm))))))))
+          (next (add.wrap i 1) cm2))
+        (do
+          ; Spill heuristic: if an active interval ends later AND has fewer uses, spill it
+          (let victim u32
+            (loop [[sl u32 startSlot] [best u32 99] [bestEnd u32 en]]
+              (if (>= sl maxSlot) (do (break best)))
+              (if (and isParam (or (= sl 2) (= sl 3))) (do (next (add.wrap sl 1) best bestEnd)))
+              (let slU usize (convert.wrap sl))
+              (let ae u32 (load (addr ra .RegEnd [slU])))
+              (let au u32 (load (addr ra .RegUses [slU])))
+              (if (and (> ae bestEnd) (< au us)) (do
+                (next (add.wrap sl 1) sl ae)))
+              (next (add.wrap sl 1) best bestEnd)))
+          (if (< victim maxSlot)
+            (do
+              (let vU usize (convert.wrap victim))
+              (let oldV u32 (load (addr ra .RegVal [vU])))
+              (store (addr ctx .ValReg [oldV]) 0)
+              (store (addr ra .RegEnd [vU]) en)
+              (store (addr ra .RegVal [vU]) v)
+              (store (addr ra .RegUses [vU]) us)
+              (store (addr ctx .ValReg [v]) (call @x64.raRegId victim))
+              (store (addr ctx .TotalSpilled) (add.wrap (load (addr ctx .TotalSpilled)) 1))
+              (next (add.wrap i 1) cm))
+            (do
+              (store (addr ctx .TotalSpilled) (add.wrap (load (addr ctx .TotalSpilled)) 1))
+              (next (add.wrap i 1) cm)))))))
+
+  (store (addr ctx .UsedCalleeMask) calleeMask)
+  (ret))
