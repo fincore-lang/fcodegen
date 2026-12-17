@@ -31,6 +31,7 @@
   [LastLineNum u32]
   [AllocaStackOff (array i32 @ir.MaxVals)]
   [ValReg (array u8 @ir.MaxVals)]
+  [Uses (array u8 @ir.MaxVals)]
   [UsedCalleeMask u8]
   [SaveRbxOff i32]
   [SaveR14Off i32]
@@ -178,6 +179,104 @@
   (if (= cmpOp @ir.CmpUGt) (do (ret @x64.CCA)))
   (if (= cmpOp @ir.CmpUGe) (do (ret @x64.CCAE)))
   (ret @x64.CCE))
+
+; Selection rules operate on MIR before emission. RAX and RCX are scratch,
+; never in raRegId's pool. A spilled result is written back by emitStoreVal.
+(func @x64.readReg {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [v u32] [scratch u8]] :ret u8 :effects [State]}
+  (let r u8 (load (addr ctx .ValReg [v])))
+  (if (!= r 0) (do (ret r)))
+  (call @x64.emitLoadSlot s scratch (load (addr ctx .ValOff [v])))
+  (ret scratch))
+
+; mov r32,imm32 zero-extends and preserves flags. Never shorten a relocation.
+(func @x64.emitLiteral {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [dst u32] [bits u64]] :effects [State]}
+  (let r u8 (load (addr ctx .ValReg [dst])))
+  (if (ule bits 4294967295)
+    (do
+      (call @x64.State.emitRexFor s false 0 r)
+      (call @x64.State.emit1 s (add.wrap 184 (bit_and r 7)))
+      (call @x64.State.emit4 s (convert.wrap bits)))
+    (do (call @x64.emitMovImm64 s r bits)))
+  ; Register zero is both the spill sentinel and RAX.
+  (if (= r 0) (do (call @x64.emitStoreVal s ctx dst @x64.RAX))))
+
+; Only a single use allows a boolean to live exclusively in FLAGS. Count
+; conservatively across all blocks and the argument pool, including detached
+; argument slots. Consult operand kinds so displacements never look like uses.
+(func @x64.noteUse {:params [[ctx (ptr @x64.SimpleCtx)] [v u32] [limit u32]] :effects [State]}
+  (if (or (= v 0) (>= v limit)) (do (ret)))
+  (let n u8 (load (addr ctx .Uses [v])))
+  (if (< n 2) (do (store (addr ctx .Uses [v]) (add.wrap n 1)))))
+
+(func @x64.countBranchUses {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)]] :effects [State]}
+  (let limit u32 (load (addr m .ValCount)))
+  (loop [[i u32 0]]
+    (if (>= i (load (addr m .ArgCount))) (do (break)))
+    (call @x64.noteUse ctx (load (addr m .Args [i])) limit)
+    (next (add.wrap i 1)))
+  (loop [[b u32 1] [j u32 0]]
+    (if (>= b (load (addr m .BlockCount))) (do (break)))
+    (if (>= j (load (addr m .Blocks [b] .InstCount))) (do (next (add.wrap b 1) 0)))
+    (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap (load (addr m .Blocks [b] .InstStart)) j)]))
+    (let op u8 (load (addr ins .Op)))
+    (let nx u32 (add.wrap j 1))
+    (let kinds @ir.OperandKinds (call @ir.OperandKindsOf op (load (addr ins .Aux))))
+    ; The x64 continuation and syscall paths also load A for raw variants.
+    (let rawA bool (or (= op @ir.OpSyscall) (or (= op @ir.OpContStart) (= op @ir.OpContYield))))
+    (if (or rawA (or (= (field kinds .A) @ir.OKVal) (= (field kinds .A) @ir.OKOptVal))) (do
+      (call @x64.noteUse ctx (load (addr ins .A)) limit)))
+    (if (or (= (field kinds .B) @ir.OKVal) (= (field kinds .B) @ir.OKOptVal)) (do
+      (call @x64.noteUse ctx (load (addr ins .B)) limit)))
+    (if (or (= (field kinds .C) @ir.OKVal) (= (field kinds .C) @ir.OKOptVal)) (do
+      (call @x64.noteUse ctx (load (addr ins .C)) limit)))
+    (next b nx)))
+
+(func @x64.canFuseCmp {:params [[ctx (ptr @x64.SimpleCtx)] [cmp (ptr @ir.Inst)] [br (ptr @ir.Inst)]] :ret bool :effects [State]}
+  (if (!= (load (addr cmp .Op)) @ir.OpCmp) (do (ret false)))
+  (let dst u32 (load (addr cmp .Dst)))
+  (let aux u8 (load (addr cmp .Aux)))
+  (if (or (< aux @ir.CmpEq) (> aux @ir.CmpUGe)) (do (ret false)))
+  (if (or (= dst 0) (!= (load (addr ctx .Uses [dst])) 1)) (do (ret false)))
+  (ret (and (= (load (addr br .Op)) @ir.OpCondBr) (= (load (addr br .A)) dst))))
+
+; jcc rel32; jmp rel32. If true falls through, invert the condition instead.
+; No machine instruction is emitted between cmp and jcc.
+(func @x64.emitCmpBranch {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [br (ptr @ir.Inst)] [cc u8] [fall u32]] :effects [State]}
+  (call @x64.addLineEntry ctx (load (addr s .CodeLen)) (load (addr br .File)) (load (addr br .Line)))
+  (let t u32 (load (addr br .B)))
+  (let f u32 (load (addr br .C)))
+  (let invert bool (= t fall))
+  (let cond u8 (if invert (do (yield (bit_xor cc 1))) (do (yield cc))))
+  (let target u32 (if invert (do (yield f)) (do (yield t))))
+  (call @x64.State.emit1 s 15)
+  (call @x64.State.emit1 s (add.wrap 128 cond))
+  (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [target])))
+  (if (and (not invert) (!= f fall)) (do
+    (call @x64.State.emit1 s 233)
+    (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [f]))))))
+
+; LEA with a SIB operand computes the same low 64 bits as imul + add.
+; RBP/R13 as base requires mod=01, disp8=0. RSP is never an allocated index.
+(func @x64.emitScaledAddr {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [dst u32] [a u32] [b u32] [stride u32]] :ret bool :effects [State]}
+  (if (not (or (or (= stride 1) (= stride 2)) (or (= stride 4) (= stride 8)))) (do (ret false)))
+  (if (= (load (addr ctx .ValReg [b])) @x64.RSP) (do (ret false)))
+  (let base u8 (call @x64.readReg s ctx a @x64.RAX))
+  (let idx u8 (call @x64.readReg s ctx b @x64.RCX))
+  (let r u8 (load (addr ctx .ValReg [dst])))
+  (let scale u8 (if (= stride 8) (do (yield 192))
+    (do (if (= stride 4) (do (yield 128))
+      (do (if (= stride 2) (do (yield 64)) (do (yield 0))))))))
+  (let prefix u8 (call @x64.rex true r base))
+  (let rexX u8 (if (>= idx 8) (do (yield 2)) (do (yield 0))))
+  (let disp bool (= (bit_and base 7) 5))
+  (let mode u8 (if disp (do (yield 68)) (do (yield 4))))
+  (call @x64.State.emit1 s (bit_or prefix rexX))
+  (call @x64.State.emit1 s 141)
+  (call @x64.State.emit1 s (bit_or mode (shl (bit_and r 7) 3)))
+  (call @x64.State.emit1 s (bit_or scale (bit_or (shl (bit_and idx 7) 3) (bit_and base 7))))
+  (if disp (do (call @x64.State.emit1 s 0)))
+  (if (= r 0) (do (call @x64.emitStoreVal s ctx dst @x64.RAX)))
+  (ret true))
 
 (func @x64.emitEpilogue {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)]] :effects [State]}
   ; Restore saved callee-saved registers from [rbp + Save*Off]
@@ -354,15 +453,13 @@
       ; OpConstInt
       (if (= op @ir.OpConstInt) (do
         (let cv i64 (call @ir.Module.Const m a))
-        (call @x64.emitMovImm64 s @x64.RAX (convert.wrap cv))
-        (call @x64.emitStoreVal s ctx dst @x64.RAX)))
+        (call @x64.emitLiteral s ctx dst (convert.wrap cv))))
 
       ; OpConstFloat
       (if (= op @ir.OpConstFloat) (do
         (let fv f64 (load (addr m .FloatConsts [a])))
         (let fb u64 (reinterpret fv))
-        (call @x64.emitMovImm64 s @x64.RAX fb)
-        (call @x64.emitStoreVal s ctx dst @x64.RAX)))
+        (call @x64.emitLiteral s ctx dst fb)))
 
       ; OpConstBytes: boxed 16-byte { ptr, len } header in R15 bump heap
       (if (= op @ir.OpConstBytes) (do
@@ -409,8 +506,10 @@
 
       ; OpCopy
       (if (= op @ir.OpCopy) (do
-        (call @x64.emitLoadVal s ctx @x64.RAX a)
-        (call @x64.emitStoreVal s ctx dst @x64.RAX)))
+        (let r u8 (load (addr ctx .ValReg [dst])))
+        (if (!= r 0)
+          (do (call @x64.emitLoadVal s ctx r a))
+          (do (call @x64.emitStoreVal s ctx dst (call @x64.readReg s ctx a @x64.RAX))))))
 
       ; OpFatData: mov rax, [rax + 0] (48 8B 00)
       (if (= op @ir.OpFatData) (do
@@ -576,6 +675,18 @@
 
       ; OpFieldAddr: rax = ptr(a) + b
       (if (= op @ir.OpFieldAddr) (do
+        ; disp32 is sign-extended. Larger positive offsets need the full add.
+        (if (ule b 2147483647) (do
+          (let base u8 (call @x64.readReg s ctx a @x64.RAX))
+          (let r u8 (load (addr ctx .ValReg [dst])))
+          (if (= b 0)
+            (do (call @x64.emitMovRegReg s r base))
+            (do
+              (call @x64.State.emitRexFor s true r base)
+              (call @x64.State.emit1 s 141)
+              (call @x64.State.emitModRMDisp s r base (convert.wrap b))))
+          (if (= r 0) (do (call @x64.emitStoreVal s ctx dst @x64.RAX)))
+          (next (add.wrap ii 1))))
         (call @x64.emitLoadVal s ctx @x64.RAX a)
         (call @x64.emitMovImm64 s @x64.RCX (convert.wrap b))
         (call @x64.State.encAluRR s 1 @x64.RAX @x64.RCX)
@@ -583,8 +694,9 @@
 
       ; OpIndexAddr: rax = ptr(a) + idx(b) * stride(c)
       (if (= op @ir.OpIndexAddr) (do
-        (call @x64.emitLoadVal s ctx @x64.RAX b)
         (let stride u32 (if (= c 0) (do (yield 8)) (do (yield c))))
+        (if (call @x64.emitScaledAddr s ctx dst a b stride) (do (next (add.wrap ii 1))))
+        (call @x64.emitLoadVal s ctx @x64.RAX b)
         (call @x64.emitMovImm64 s @x64.RCX (convert.wrap stride))
         (call @x64.State.emit1 s 72)
         (call @x64.State.emit1 s 15)
@@ -718,11 +830,11 @@
 
       ; OpCmp (width-aware int cmp + SSE2 float ucomisd/ucomiss with NaN check)
       (if (= op @ir.OpCmp) (do
-        (call @x64.emitLoadVal s ctx @x64.RAX a)
-        (call @x64.emitLoadVal s ctx @x64.RCX b)
         (let aSz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr m .ValType [a]))))
         (if (and (>= aux @ir.CmpFEq) (<= aux @ir.CmpFGe))
           (do
+            (call @x64.emitLoadVal s ctx @x64.RAX a)
+            (call @x64.emitLoadVal s ctx @x64.RCX b)
             ; movq xmm0, rax; movq xmm1, rcx
             (call @x64.State.emit1 s 102)
             (call @x64.State.emit1 s 72)
@@ -770,10 +882,18 @@
             (call @x64.State.emit1 s 182)
             (call @x64.State.emit1 s 192))
           (do
-            (if (!= aSz 4) (do (call @x64.State.emit1 s 72)))
+            (let lhs u8 (call @x64.readReg s ctx a @x64.RAX))
+            (let rhs u8 (call @x64.readReg s ctx b @x64.RCX))
+            (call @x64.State.emitRexFor s (!= aSz 4) rhs lhs)
             (call @x64.State.emit1 s 57)
-            (call @x64.State.emit1 s 200)
+            (call @x64.State.emitModRMReg s rhs lhs)
             (let cc u8 (call @x64.cmpToCC aux))
+            (if (= (add.wrap ii 2) iCnt) (do
+              (let br (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart (add.wrap ii 1))]))
+              (if (call @x64.canFuseCmp ctx ins br) (do
+                (let fall u32 (if (< (add.wrap bi 1) bCnt) (do (yield (add.wrap bid 1))) (do (yield 0))))
+                (call @x64.emitCmpBranch s ctx br cc fall)
+                (next (add.wrap ii 2))))))
             (call @x64.State.emit1 s 15)
             (call @x64.State.emit1 s (add.wrap 144 cc))
             (call @x64.State.emit1 s 192)
@@ -2380,6 +2500,7 @@
     (next (add.wrap q 1))))
 
 (func @x64.lowerLiveFuncs {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fcnt u32]] :effects [Alloc State]}
+  (call @x64.countBranchUses ctx m)
   (let ra (ptr @x64.RegAllocState) (new))
   (let icTot u32 (load (addr m .InstCount)))
   (loop [[ii u32 0]]
