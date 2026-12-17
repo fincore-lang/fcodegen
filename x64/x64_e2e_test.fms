@@ -68,3 +68,52 @@
   (if (= res 0) (do (ret 1)))
   (if (!= (add.wrap a (add.wrap b (add.wrap c (add.wrap d (add.wrap e f))))) 284) (do (ret 2)))
   (ret 0))
+
+; A mutually recursive component has incoming edges but no reachable caller.
+(func @test.x64_e2e.DeadCycle {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let src str (text "(func @left {:ret u8} (ret (call @right)))\n(func @right {:ret u8} (ret (call @left)))\n(func @main {:ret u8} (ret 0))\n"))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Lower g m)) (do (ret 2)))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (call @x64.markRoots ctx m false)
+  (if (load (addr ctx .KeepAll)) (do (ret 3)))
+  (if (!= (load (addr ctx .LiveCount)) 1) (do (ret 4)))
+  (if (not (load (addr ctx .LiveFunc [(call @x64.findEntryFunc m)]))) (do (ret 5)))
+  (ret 0))
+
+; A lifted handler is called through the effect table, never by direct call.
+(effect @x64_e2e.Transform (op apply {:params [[x u32]] :ret u32}))
+
+(func @x64_e2e.dispatch {:ret u32 :effects [@x64_e2e.Transform]}
+  (ret (perform @x64_e2e.Transform.apply 21)))
+
+(func @test.x64_e2e.LiveIndirect {:ret u8 :effects [Alloc State]}
+  (let result u32
+    (handle (call @x64_e2e.dispatch)
+      [@x64_e2e.Transform (op apply [x] k (resume k (mul.wrap x 2)))]))
+  (if (!= result 42) (do (ret 1)))
+  (ret 0))
+
+(func @test.x64_e2e.MetadataRoots {:ret u8 :effects [Alloc State]}
+  (let m (ptr @ir.Module) (new))
+  (call @ir.Module.Reset m (text "roots") (call @ir.LayoutX64))
+  (let empty (slice u32) (zero))
+  (let cb u32 (call @ir.Module.AddFunc m (text "cb") empty @ir.TyVoid))
+  (let exp u32 (call @ir.Module.AddFunc m (text "exported") empty @ir.TyVoid))
+  (let init u32 (call @ir.Module.AddFunc m (text "init") empty @ir.TyVoid))
+  (let entry u32 (call @ir.Module.AddFunc m (text "entry") empty @ir.TyVoid))
+  (let testFn u32 (call @ir.Module.AddFunc m (text "test.run") empty @ir.TyVoid))
+  (let dead u32 (call @ir.Module.AddFunc m (text "dead") empty @ir.TyVoid))
+  (store (addr m .GlobalRelocCount) 1)
+  (store (addr m .GlobalRelocs [0] .Kind) @ir.GRelocFunc)
+  (store (addr m .GlobalRelocs [0] .Target) cb)
+  (store (addr m .Funcs [exp] .IsExport) true)
+  (store (addr m .InitFunc) (convert.wrap init))
+  (store (addr m .EntryFunc) (convert.wrap entry))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (call @x64.markRoots ctx m true)
+  (if (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [dead]))) (do (ret 1)))
+  (if (!= (load (addr ctx .LiveCount)) 5) (do (ret 2)))
+  (ret 0))

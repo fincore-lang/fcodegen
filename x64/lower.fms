@@ -7,6 +7,10 @@
 (type @x64.SimpleCtx (struct
   [ValOff (array i32 @ir.MaxVals)]
   [BlkLbl (array u32 @ir.MaxBlocks)]
+  [LiveFunc (array bool @x64.MaxFuncs)]
+  [LiveQueue (array u32 @x64.MaxFuncs)]
+  [LiveCount u32]
+  [KeepAll bool]
   [FuncLbl (array u32 @x64.MaxFuncs)]
   [GlobRoOff (array u32 @ir.MaxGlobals)]
   [GlobIsRw (array u8 @ir.MaxGlobals)]
@@ -2316,12 +2320,87 @@
   (let pref str (text "test."))
   (ret (call @ir.BytesEq (slice nm 0 5 5) (bytes_of pref))))
 
+; Executable-only reachability. Keep original IDs, labels, imports and MIR intact.
+; Each definition enters the worklist at most once.
+(func @x64.markFunc {:params [[ctx (ptr @x64.SimpleCtx)] [f u32] [count u32]] :effects [State]}
+  (if (>= f count) (do (store (addr ctx .KeepAll) true) (ret)))
+  (if (load (addr ctx .LiveFunc [f])) (do (ret)))
+  (store (addr ctx .LiveFunc [f]) true)
+  (let n u32 (load (addr ctx .LiveCount)))
+  (store (addr ctx .LiveQueue [n]) f)
+  (store (addr ctx .LiveCount) (add.wrap n 1)))
+
+(func @x64.markRoots {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [tests bool]] :effects [State]}
+  (let count u32 (load (addr m .FuncCount)))
+  (if (not tests) (do (call @x64.markFunc ctx (call @x64.findEntryFunc m) count)))
+  (let entry i32 (load (addr m .EntryFunc)))
+  (let init i32 (load (addr m .InitFunc)))
+  (if (>= entry 0) (do (call @x64.markFunc ctx (convert.wrap entry) count)))
+  (if (>= init 0) (do (call @x64.markFunc ctx (convert.wrap init) count)))
+  (loop [[f u32 0]]
+    (if (>= f count) (do (break)))
+    (if (load (addr m .Funcs [f] .IsExport)) (do (call @x64.markFunc ctx f count)))
+    (if tests (do
+      (let sid u32 (load (addr m .Funcs [f] .NameStr)))
+      (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
+      (if (call @x64.isTestName nm) (do (call @x64.markFunc ctx f count)))))
+    (next (add.wrap f 1)))
+  (loop [[r u32 0]]
+    (if (>= r (load (addr m .GlobalRelocCount))) (do (break)))
+    (let kind u8 (load (addr m .GlobalRelocs [r] .Kind)))
+    (if (= kind @ir.GRelocFunc) (do
+      (call @x64.markFunc ctx (load (addr m .GlobalRelocs [r] .Target)) count))
+      (do (if (and (!= kind @ir.GRelocGlobal) (!= kind @ir.GRelocStr)) (do
+        (store (addr ctx .KeepAll) true)))))
+    (next (add.wrap r 1)))
+  ; Internal indirect targets originate at FuncAddr or a global relocation.
+  ; Include even addresses in detached instruction ranges. This also covers
+  ; callbacks, effect handlers and continuation entry points stored in frames.
+  (loop [[i u32 0]]
+    (if (>= i (load (addr m .InstCount))) (do (break)))
+    (if (= (load (addr m .Insts [i] .Op)) @ir.OpFuncAddr) (do
+      (call @x64.markFunc ctx (load (addr m .Insts [i] .A)) count)))
+    (next (add.wrap i 1)))
+  ; Follow direct calls only in the current block ranges after inlining.
+  (loop [[q u32 0]]
+    (if (>= q (load (addr ctx .LiveCount))) (do (break)))
+    (let f u32 (load (addr ctx .LiveQueue [q])))
+    (let bs u32 (load (addr m .Funcs [f] .BlockStart)))
+    (let be u32 (add.wrap bs (load (addr m .Funcs [f] .BlockCount))))
+    (loop [[b u32 bs]]
+      (if (>= b be) (do (break)))
+      (let start u32 (load (addr m .Blocks [b] .InstStart)))
+      (let end u32 (add.wrap start (load (addr m .Blocks [b] .InstCount))))
+      (loop [[i u32 start]]
+        (if (>= i end) (do (break)))
+        (if (= (load (addr m .Insts [i] .Op)) @ir.OpCall) (do
+          (call @x64.markFunc ctx (load (addr m .Insts [i] .A)) count)))
+        (next (add.wrap i 1)))
+      (next (add.wrap b 1)))
+    (next (add.wrap q 1))))
+
+(func @x64.lowerLiveFuncs {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fcnt u32]] :effects [Alloc State]}
+  (let ra (ptr @x64.RegAllocState) (new))
+  (let icTot u32 (load (addr m .InstCount)))
+  (loop [[ii u32 0]]
+    (if (>= ii icTot) (do (break)))
+    (if (= (load (addr m .Insts [ii] .Op)) @ir.OpLongJmp) (do (store (addr ctx .HasLongJmp) true) (break)))
+    (next (add.wrap ii 1)))
+  (store (addr ctx .StartSize) (load (addr s .CodeLen)))
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (if (and (not (load (addr m .Funcs [f] .IsExtern)))
+             (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+      (call @x64.lowerFunc s ctx ra m f)))
+    (next (add.wrap f 1))))
+
 (func @x64.CompileModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
   (let s (ptr @x64.State) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
   (call @x64.State.Reset s)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
+  (call @x64.markRoots ctx m false)
   (call @x64.emitGlobalsToRodata s ctx m)
 
   (store (addr ctx .ExtCount) 0)
@@ -2362,18 +2441,7 @@
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
 
-  (let ra (ptr @x64.RegAllocState) (new))
-  (let icTot u32 (load (addr m .InstCount)))
-  (loop [[ii u32 0]]
-    (if (>= ii icTot) (do (break)))
-    (if (= (load (addr m .Insts [ii] .Op)) @ir.OpLongJmp) (do (store (addr ctx .HasLongJmp) true) (break)))
-    (next (add.wrap ii 1)))
-  (store (addr ctx .StartSize) (load (addr s .CodeLen)))
-  (loop [[f u32 0]]
-    (if (>= f fcnt) (do (break)))
-    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
-      (call @x64.lowerFunc s ctx ra m f)))
-    (next (add.wrap f 1)))
+  (call @x64.lowerLiveFuncs s ctx m fcnt)
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
@@ -2387,6 +2455,7 @@
   (call @x64.State.Reset s)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
+  (call @x64.markRoots ctx m true)
   (call @x64.emitGlobalsToRodata s ctx m)
 
   (store (addr ctx .ExtCount) 0)
@@ -2485,18 +2554,7 @@
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
 
-  (let ra (ptr @x64.RegAllocState) (new))
-  (let icTot u32 (load (addr m .InstCount)))
-  (loop [[ii u32 0]]
-    (if (>= ii icTot) (do (break)))
-    (if (= (load (addr m .Insts [ii] .Op)) @ir.OpLongJmp) (do (store (addr ctx .HasLongJmp) true) (break)))
-    (next (add.wrap ii 1)))
-  (store (addr ctx .StartSize) (load (addr s .CodeLen)))
-  (loop [[f u32 0]]
-    (if (>= f fcnt) (do (break)))
-    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
-      (call @x64.lowerFunc s ctx ra m f)))
-    (next (add.wrap f 1)))
+  (call @x64.lowerLiveFuncs s ctx m fcnt)
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
@@ -2534,6 +2592,7 @@
   (store (addr ctx .IsWin64) true)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
+  (call @x64.markRoots ctx m false)
   (call @x64.emitGlobalsToRodata s ctx m)
 
   (store (addr ctx .ExtCount) 0)
@@ -2548,9 +2607,10 @@
         (store (addr ctx .ExtCount) (add.wrap ec 1))))))
     (next (add.wrap f 1)))
 
+  ; Resolve the same fallback entry as markRoots before appending runtime imports.
+  (let entryIdx u32 (call @x64.findEntryFunc m))
   (let vaSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "VirtualAlloc")))
   (let exitSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "ExitProcess")))
-  (let entryIdx u32 (call @x64.findEntryFunc m))
 
   ; _start (Win64): xor rbp, rbp; sub rsp, 40; VirtualAlloc(0, 64 MiB, 0x3000, 4) -> R15/R12; call main; ExitProcess(rax)
   (call @x64.State.emit1 s 72)
@@ -2606,16 +2666,6 @@
   (call @x64.State.emit1 s 21)
   (call @x64.State.addFixup s @x64.FixGot32 exitSlot)
 
-  (let ra (ptr @x64.RegAllocState) (new))
-  (let icTot u32 (load (addr m .InstCount)))
-  (loop [[ii u32 0]]
-    (if (>= ii icTot) (do (break)))
-    (if (= (load (addr m .Insts [ii] .Op)) @ir.OpLongJmp) (do (store (addr ctx .HasLongJmp) true) (break)))
-    (next (add.wrap ii 1)))
-  (loop [[f u32 0]]
-    (if (>= f fcnt) (do (break)))
-    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
-      (call @x64.lowerFunc s ctx ra m f)))
-    (next (add.wrap f 1)))
+  (call @x64.lowerLiveFuncs s ctx m fcnt)
 
   (ret (call @pe64.WritePE64 s ctx m subsystem outPE)))
