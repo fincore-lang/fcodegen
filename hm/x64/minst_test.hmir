@@ -1,0 +1,335 @@
+// x64.testCode says if the code is exactly n bytes from start, and they are the bytes of
+// lo (bytes 0 .. 7) and hi (bytes 8 .. 15), low byte first. The expected bytes come from
+// GNU as 2.47 (hm/_work/x64-0/asmbytes.sh).
+func @x64.testCode(%s: ptr(@x64.State), %start: u32, %n: u32, %lo: u64, %hi: u64) -> bool effects [State] {
+  %len: u32 = load (addr %s.CodeLen)
+  if (ne %len, (add.wrap %start, %n)) { ret false }
+  %zero: u32 = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %ok: bool = loop (%i: u32 = %zero) {
+    if (ule %n, %i) { break %yes }
+    %word: u64 = if (ult %i, 8) { yield %lo } else { yield %hi }
+    %sh: u64 = convert.wrap (shl (bit_and %i, 7), 3)
+    %want: u8 = convert.wrap (shr %word, %sh)
+    %got: u8 = load (addr %s.Code[(convert.wrap (add.wrap %start, %i))])
+    if (ne %got, %want) { break %no }
+    next (add.wrap %i, 1)
+  }
+  ret %ok
+}
+
+// x64.testStore empties the code and encodes `mov %src, disp(%base)` with emitModRMDisp,
+// then compares it with the n bytes in lo and hi.
+func @x64.testStore(%s: ptr(@x64.State), %src: u8, %base: u8, %disp: i32, %n: u32, %lo: u64, %hi: u64) -> bool effects [State] {
+  store (addr %s.CodeLen), 0
+  %w: bool = const true
+  %op: u8 = const 137
+  call @x64.State.emitRexFor(%s, %w, %src, %base)
+  call @x64.State.emit1(%s, %op)
+  call @x64.State.emitModRMDisp(%s, %src, %base, %disp)
+  %zero: u32 = const 0
+  %ok: bool = call @x64.testCode(%s, %zero, %n, %lo, %hi)
+  ret %ok
+}
+
+// x64.testAluRI empties the code, encodes the ALU operation /ext with imm on dst, and
+// compares it with the n bytes in lo.
+func @x64.testAluRI(%s: ptr(@x64.State), %ext: u8, %dst: u8, %imm: i64, %n: u32, %lo: u64) -> bool effects [State] {
+  store (addr %s.CodeLen), 0
+  call @x64.State.encAluRI(%s, %ext, %dst, %imm)
+  %zero: u32 = const 0
+  %hi: u64 = const 0
+  %ok: bool = call @x64.testCode(%s, %zero, %n, %lo, %hi)
+  ret %ok
+}
+
+// x64.testAluRR empties the code, encodes `op src, dst` and compares it with the n bytes in lo.
+func @x64.testAluRR(%s: ptr(@x64.State), %op: u8, %dst: u8, %src: u8, %n: u32, %lo: u64) -> bool effects [State] {
+  store (addr %s.CodeLen), 0
+  call @x64.State.encAluRR(%s, %op, %dst, %src)
+  %zero: u32 = const 0
+  %hi: u64 = const 0
+  %ok: bool = call @x64.testCode(%s, %zero, %n, %lo, %hi)
+  ret %ok
+}
+
+// Every form of ModRM with a displacement: no byte, disp8, disp32, the SIB of RSP and R12,
+// and the forced disp8 of RBP and R13.
+func @test.x64.ModRMDisp() -> u8 effects [Alloc, State] {
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %rax: u8 = const @x64.RAX
+  %rbx: u8 = const @x64.RBX
+  %rbp: u8 = const @x64.RBP
+  %rsp: u8 = const @x64.RSP
+  %r12: u8 = const @x64.R12
+  %r13: u8 = const @x64.R13
+  %r9: u8 = const @x64.R9
+  %rcx: u8 = const @x64.RCX
+  %rdx: u8 = const @x64.RDX
+  %r15: u8 = const @x64.R15
+  %r8: u8 = const @x64.R8
+  %d0: i32 = const 0
+  %d8: i32 = const 8
+  %dm128: i32 = const -128
+  %d127: i32 = const 127
+  %d128: i32 = const 128
+  %dm129: i32 = const -129
+  %d1000: i32 = const 1000
+  %n3: u32 = const 3
+  %n4: u32 = const 4
+  %n5: u32 = const 5
+  %n7: u32 = const 7
+  %n8: u32 = const 8
+  %h: u64 = const 0
+  %c1: u64 = const 231752
+  %ok1: bool = call @x64.testStore(%s, %rax, %rbx, %d0, %n3, %c1, %h)
+  if (not %ok1) { ret 1 }
+  %c2: u64 = const 4557128
+  %ok2: bool = call @x64.testStore(%s, %rax, %rbp, %d0, %n4, %c2, %h)
+  if (not %ok2) { ret 2 }
+  %c3: u64 = const 604277064
+  %ok3: bool = call @x64.testStore(%s, %rax, %rsp, %d0, %n4, %c3, %h)
+  if (not %ok3) { ret 3 }
+  %c4: u64 = const 34968209737
+  %ok4: bool = call @x64.testStore(%s, %rax, %r12, %d8, %n5, %c4, %h)
+  if (not %ok4) { ret 4 }
+  %c5: u64 = const 4557129
+  %ok5: bool = call @x64.testStore(%s, %rax, %r13, %d0, %n4, %c5, %h)
+  if (not %ok5) { ret 5 }
+  %c6: u64 = const 2152302924
+  %ok6: bool = call @x64.testStore(%s, %r9, %rcx, %dm128, %n4, %c6, %h)
+  if (not %ok6) { ret 6 }
+  %c7: u64 = const 2135066952
+  %ok7: bool = call @x64.testStore(%s, %rax, %rdx, %d127, %n4, %c7, %h)
+  if (not %ok7) { ret 7 }
+  %c8: u64 = const 2156038472
+  %ok8: bool = call @x64.testStore(%s, %rax, %rdx, %d128, %n7, %c8, %h)
+  if (not %ok8) { ret 8 }
+  %c9: u64 = const 72057591885760845
+  %ok9: bool = call @x64.testStore(%s, %r15, %r8, %dm129, %n7, %c9, %h)
+  if (not %ok9) { ret 9 }
+  %c10: u64 = const 4295579961672
+  %ok10: bool = call @x64.testStore(%s, %rax, %rsp, %d1000, %n8, %c10, %h)
+  if (not %ok10) { ret 10 }
+  ret 0
+}
+
+// The ALU forms: register-register, imm8, the short RAX form and imm32.
+func @test.x64.AluEncodings() -> u8 effects [Alloc, State] {
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %rax: u8 = const @x64.RAX
+  %rcx: u8 = const @x64.RCX
+  %rbx: u8 = const @x64.RBX
+  %r9: u8 = const @x64.R9
+  %r10: u8 = const @x64.R10
+  %r15: u8 = const @x64.R15
+  %opAdd: u8 = const 1
+  %opXor: u8 = const 49
+  %n3: u32 = const 3
+  %n4: u32 = const 4
+  %n6: u32 = const 6
+  %n7: u32 = const 7
+  %c1: u64 = const 13107528
+  %ok1: bool = call @x64.testAluRR(%s, %opAdd, %rax, %rcx, %n3, %c1)
+  if (not %ok1) { ret 1 }
+  %c2: u64 = const 13578573
+  %ok2: bool = call @x64.testAluRR(%s, %opXor, %r15, %r9, %n3, %c2)
+  if (not %ok2) { ret 2 }
+  %extAdd: u8 = const 0
+  %extOr: u8 = const 1
+  %extAnd: u8 = const 4
+  %extSub: u8 = const 5
+  %extCmp: u8 = const 7
+  %i5: i64 = const 5
+  %c3: u64 = const 96502600
+  %ok3: bool = call @x64.testAluRI(%s, %extAdd, %rax, %i5, %n4, %c3)
+  if (not %ok3) { ret 3 }
+  %im128: i64 = const -128
+  %c4: u64 = const 2162852681
+  %ok4: bool = call @x64.testAluRI(%s, %extSub, %r10, %im128, %n4, %c4)
+  if (not %ok4) { ret 4 }
+  %i1000: i64 = const 1000
+  %c5: u64 = const 65537352
+  %ok5: bool = call @x64.testAluRI(%s, %extAdd, %rax, %i1000, %n6, %c5)
+  if (not %ok5) { ret 5 }
+  %ibig: i64 = const 74565
+  %c6: u64 = const 1251008020808
+  %ok6: bool = call @x64.testAluRI(%s, %extAnd, %rbx, %ibig, %n7, %c6)
+  if (not %ok6) { ret 6 }
+  %im129: i64 = const -129
+  %c7: u64 = const 72057591890411849
+  %ok7: bool = call @x64.testAluRI(%s, %extCmp, %r15, %im129, %n7, %c7)
+  if (not %ok7) { ret 7 }
+  %imin: i64 = const -2147483648
+  %c8: u64 = const 140737488358728
+  %ok8: bool = call @x64.testAluRI(%s, %extOr, %rax, %imin, %n6, %c8)
+  if (not %ok8) { ret 8 }
+  ret 0
+}
+
+// REX, IsSSE, emit8 and the ModRM of two registers.
+func @test.x64.RexAndBytes() -> u8 effects [Alloc, State] {
+  %t: bool = const true
+  %f: bool = const false
+  %r0: u8 = const 0
+  %r8: u8 = const 8
+  %r15: u8 = const 15
+  %a: u8 = call @x64.rex(%t, %r0, %r0)
+  %b: u8 = call @x64.rex(%f, %r8, %r15)
+  %c: u8 = call @x64.rex(%t, %r15, %r8)
+  if (or (ne %a, 72), (or (ne %b, 69), (ne %c, 77))) { ret 1 }
+  %op1: u8 = const @x64.MOpAddSD
+  %op2: u8 = const @x64.MOpAddSS
+  %op3: u8 = const @x64.MOpLoc
+  %op4: u8 = const @x64.MOpCvtSS2SD
+  %e1: bool = call @x64.IsSSE(%op1)
+  %e2: bool = call @x64.IsSSE(%op2)
+  %e3: bool = call @x64.IsSSE(%op3)
+  %e4: bool = call @x64.IsSSE(%op4)
+  if (not (and (and %e1, %e2), (and (not %e3), %e4))) { ret 2 }
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %v: u64 = const 1250999896491
+  call @x64.State.emit8(%s, %v)
+  call @x64.State.emitModRMReg(%s, %r15, %r8)
+  %zero: u32 = const 0
+  %n: u32 = const 9
+  %hi: u64 = const 248
+  %ok: bool = call @x64.testCode(%s, %zero, %n, %v, %hi)
+  if (not %ok) { ret 3 }
+  // emitRexFor writes nothing for a 32-bit operation on low registers.
+  %r3: u8 = const 3
+  call @x64.State.emitRexFor(%s, %f, %r3, %r3)
+  %len: u32 = load (addr %s.CodeLen)
+  if (ne %len, 9) { ret 4 }
+  ret 0
+}
+
+// x64.testSlice gives a new slice of n bytes: first, first + 1, ...
+func @x64.testSlice(%n: usize, %first: u8) -> slice(u8) effects [Alloc, State] {
+  %b: slice(u8) = new_slice %n, %n
+  %zero: usize = const 0
+  %done: usize = loop (%i: usize = %zero) {
+    if (ule %n, %i) { break %i }
+    store (addr %b[%i]), (add.wrap %first, (convert.wrap %i))
+    next (add.wrap %i, 1)
+  }
+  ret %b
+}
+
+// .rodata: a NUL after each piece, one place per string, alignment with zero padding,
+// and the external blobs after an aligned base.
+func @test.x64.Rodata() -> u8 effects [Alloc, State] {
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %n3: usize = const 3
+  %a: u8 = const 65
+  %abc: slice(u8) = call @x64.testSlice(%n3, %a)
+  %o1: u32 = call @x64.State.AddRodata(%s, %abc)
+  %id: u32 = const 7
+  %o2: u32 = call @x64.State.AddRodataStr(%s, %id, %abc)
+  %o3: u32 = call @x64.State.AddRodataStr(%s, %id, %abc)
+  if (or (ne %o1, 0), (or (ne %o2, 4), (ne %o3, 4))) { ret 1 }
+  %ro: u32 = load (addr %s.RoLen)
+  %nul: u8 = load (addr %s.RoBuf[3])
+  %c: u8 = load (addr %s.RoBuf[6])
+  if (or (ne %ro, 8), (or (ne %nul, 0), (ne %c, 67))) { ret 2 }
+  %n2: usize = const 2
+  %x: u8 = const 1
+  %two: slice(u8) = call @x64.testSlice(%n2, %x)
+  %sz: u32 = const 16
+  store (addr %s.RoBuf[9]), 99
+  store (addr %s.RoLen), 9
+  %o4: u32 = call @x64.State.AddRodataAligned(%s, %two, %sz)
+  %ro2: u32 = load (addr %s.RoLen)
+  %pad: u8 = load (addr %s.RoBuf[9])
+  %b1: u8 = load (addr %s.RoBuf[17])
+  %tail: u8 = load (addr %s.RoBuf[31])
+  if (or (ne %o4, 16), (or (ne %ro2, 32), (or (ne %pad, 0), (or (ne %b1, 2), (ne %tail, 0))))) { ret 3 }
+  %base0: u32 = call @x64.State.RoBaseForExtBlobs(%s)
+  if (ne %base0, 32) { ret 4 }
+  store (addr %s.RoLen), 33
+  %blob: u32 = const 2
+  %src: u32 = const 100
+  %ln: u32 = const 5
+  call @x64.State.EnsureExtBlob(%s, %blob, %src, %ln)
+  call @x64.State.EnsureExtBlob(%s, %blob, %src, %ln)
+  %blob0: u32 = const 0
+  call @x64.State.EnsureExtBlob(%s, %blob0, %src, %ln)
+  %off2: u32 = load (addr %s.ExtBlobRoOff[2])
+  %off0: u32 = load (addr %s.ExtBlobRoOff[0])
+  %ext: u32 = load (addr %s.ExtRoLen)
+  %cnt: u32 = load (addr %s.ExtBlobCount)
+  if (or (ne %off2, 0), (or (ne %off0, 8), (or (ne %ext, 14), (ne %cnt, 3)))) { ret 5 }
+  %base: u32 = call @x64.State.RoBaseForExtBlobs(%s)
+  %total: u32 = call @x64.State.TotalRoLen(%s)
+  if (or (ne %base, 40), (ne %total, 54)) { ret 6 }
+  %bad: u32 = const 256
+  call @x64.State.EnsureExtBlob(%s, %bad, %src, %ln)
+  %over: bool = load (addr %s.RoOver)
+  if (not %over) { ret 7 }
+  ret 0
+}
+
+// Labels, fixups and their rel32, and the instruction table.
+func @test.x64.LabelsAndFixups() -> u8 effects [Alloc, State] {
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %l1: u32 = call @x64.State.NewLabel(%s)
+  %l2: u32 = call @x64.State.NewLabel(%s)
+  if (or (ne %l1, 1), (ne %l2, 2)) { ret 1 }
+  %call: u8 = const 232
+  %kl: u8 = const @x64.FixRel32Lbl
+  %kf: u8 = const @x64.FixRel32Func
+  call @x64.State.emit1(%s, %call)
+  call @x64.State.addFixup(%s, %kl, %l1)
+  call @x64.State.emit1(%s, %call)
+  call @x64.State.addFixup(%s, %kf, %l2)
+  call @x64.State.emit1(%s, %call)
+  call @x64.State.addFixup(%s, %kl, %l2)
+  store (addr %s.Labels[1]), 100
+  store (addr %s.LabelBound[1]), true
+  store (addr %s.Funcs[2].StartOff), 0
+  call @x64.State.patchCalls(%s)
+  %zero: u32 = const 0
+  %n: u32 = const 15
+  // e8 5f 00 00 00 | e8 f6 ff ff ff | e8 00 00 00 00 (label 2 is not bound)
+  %lo: u64 = const 18444184410640113640
+  %hi: u64 = const 15269887
+  %ok: bool = call @x64.testCode(%s, %zero, %n, %lo, %hi)
+  if (not %ok) { ret 2 }
+  %ins: @x64.MInst = make (@x64.MOpRet, 0, 0, 0, 0, 0, 0, 0, 0)
+  store (addr %s.CurSrc), 9
+  call @x64.State.EmitM(%s, %ins)
+  %cnt: u32 = load (addr %s.MInstCount)
+  %src: u32 = load (addr %s.MSrc[0])
+  %op: u8 = load (addr %s.MInsts[0].Op)
+  if (or (ne %cnt, 1), (or (ne %src, 9), (ne %op, @x64.MOpRet))) { ret 3 }
+  ret 0
+}
+
+// Dynamic symbols: the same name gives the same index; a name of the wrong length does not match.
+func @test.x64.DynSyms() -> u8 effects [Alloc, State] {
+  %s: ptr(@x64.State) = new
+  call @x64.State.Reset(%s)
+  %n3: usize = const 3
+  %n2: usize = const 2
+  %a: u8 = const 97
+  %b: u8 = const 98
+  %abc: slice(u8) = call @x64.testSlice(%n3, %a)
+  %bcd: slice(u8) = call @x64.testSlice(%n3, %b)
+  %ab: slice(u8) = call @x64.testSlice(%n2, %a)
+  %i1: u32 = call @x64.State.FindOrAddDynSym(%s, %abc)
+  %i2: u32 = call @x64.State.FindOrAddDynSym(%s, %bcd)
+  %i3: u32 = call @x64.State.FindOrAddDynSym(%s, %abc)
+  %i4: u32 = call @x64.State.FindOrAddDynSym(%s, %ab)
+  if (or (or (ne %i1, 0), (ne %i2, 1)), (or (ne %i3, 0), (ne %i4, 2))) { ret 1 }
+  %len: u32 = load (addr %s.DynStrLen)
+  %off: u32 = load (addr %s.DynSyms[2])
+  %c: u8 = load (addr %s.DynStrBuf[4])
+  if (or (ne %len, 8), (or (ne %off, 6), (ne %c, 99))) { ret 2 }
+  ret 0
+}

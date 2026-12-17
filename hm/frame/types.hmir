@@ -1,0 +1,41 @@
+// Package frame: the layout of the stack frame of one function.
+// Fixed stack objects are laid out in block and instruction order. Slots gives every value
+// of a function a slot, and two values share a slot when they are not needed at the same time.
+// This file has every type and named constant of the package. The functions follow in
+// frame.hmir and slots.hmir.
+
+// The levels of the jump table Slots.far: 2^17 blocks need 18 levels.
+const @frame.Levels: usize = 18
+
+// Kinds of a value (Slots.Kind). The slot of a Shared value can serve other values too.
+const @frame.Shared: u8 = 0
+// The value needs no slot.
+const @frame.NoSlot: u8 = 1
+// The slot of the value serves no other value.
+const @frame.Own: u8 = 2
+
+// The steps of the binary search in blockOf: enough for 2^32 blocks.
+const @frame.SearchSteps: u32 = 32
+// The largest u32.
+const @frame.MaxU32: u32 = 4294967295
+// Assign gives up when the area is larger than this many bytes before the next slot.
+const @frame.MaxAreaBytes: u32 = 1073741824
+// Only a slot of this many bytes (one machine word) is used again.
+const @frame.ReuseSize: u32 = 8
+// The position of the parameters. The instructions of a function have positions 2, 3 and on.
+const @frame.ParamPos: u32 = 1
+
+// Slots of the values of one function.
+// The caller sets Kind (Shared, NoSlot or Own) and Size (bytes, a multiple of 8) of every value
+// of the function. Assign writes Off, the offset of each value from the start of the area,
+// Bytes, the size of the area, and Count, the number of values with a slot.
+// The other fields are work space of Assign:
+// from and to are the first and the last position where a value is needed;
+// start and end are the first and the last position of each block;
+// far[k][b] is the end of the last jump back to one of the 2^k blocks from b on;
+// first[p] and next[v] list the values by their first position, last[p] and after[v] by their
+// last position; free holds the offsets of slots that are free again; many[v] says that a
+// definition of v was seen.
+// first and last have one entry per position, MaxInsts entries; fmt spells the length
+// MaxVals (same value).
+type @frame.Slots = struct(Kind: array(@ir.MaxVals, u8), Size: array(@ir.MaxVals, u32), Off: array(@ir.MaxVals, u32), Bytes: u32, Count: u32, from: array(@ir.MaxVals, u32), to: array(@ir.MaxVals, u32), start: array(@ir.MaxBlocks, u32), end: array(@ir.MaxBlocks, u32), far: array(@frame.Levels, array(@ir.MaxBlocks, u32)), first: array(@ir.MaxVals, u32), next: array(@ir.MaxVals, u32), last: array(@ir.MaxVals, u32), after: array(@ir.MaxVals, u32), free: array(@ir.MaxVals, u32), many: array(@ir.MaxVals, bool))

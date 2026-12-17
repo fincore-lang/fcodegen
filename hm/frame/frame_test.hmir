@@ -1,0 +1,342 @@
+// Tests of frame. The ir builder is not ready, so the helpers @frametest.* write the tables
+// of a module directly.
+
+// inst writes instruction idx of module m.
+func @frametest.inst(%m: ptr(@ir.Module), %idx: u32, %op: u8, %aux: u8, %dst: u32, %ty: u32, %a: u32, %b: u32, %c: u32) effects [State] {
+  %i: usize = convert.wrap %idx
+  store (addr %m.Insts[%i].Op), %op
+  store (addr %m.Insts[%i].Aux), %aux
+  store (addr %m.Insts[%i].Dst), %dst
+  store (addr %m.Insts[%i].TypeID), %ty
+  store (addr %m.Insts[%i].A), %a
+  store (addr %m.Insts[%i].B), %b
+  store (addr %m.Insts[%i].C), %c
+  ret
+}
+
+// block writes block id of module m: count instructions from start.
+func @frametest.block(%m: ptr(@ir.Module), %id: u32, %start: u32, %count: u32) effects [State] {
+  %i: usize = convert.wrap %id
+  store (addr %m.Blocks[%i].InstStart), %start
+  store (addr %m.Blocks[%i].InstCount), %count
+  ret
+}
+
+// func0 makes function 0 with blocks 1 .. blocks and no parameters.
+func @frametest.func0(%m: ptr(@ir.Module), %blocks: u32, %vals: u32) effects [State] {
+  store (addr %m.Funcs[0].BlockStart), 1
+  store (addr %m.Funcs[0].BlockCount), %blocks
+  store (addr %m.Funcs[0].ParamStart), 0
+  store (addr %m.Funcs[0].ParamCount), 0
+  store (addr %m.FuncCount), 1
+  store (addr %m.BlockCount), (add.wrap %blocks, 1)
+  store (addr %m.ValCount), %vals
+  ret
+}
+
+// shared8 makes values 1 .. n-1 Shared with 8 bytes.
+func @frametest.shared8(%w: ptr(@frame.Slots), %n: u32) effects [State] {
+  %one: u32 = const 1
+  loop (%v: u32 = %one) {
+    if (ule %n, %v) { break }
+    store (addr %w.Kind[(convert.wrap %v)]), @frame.Shared
+    store (addr %w.Size[(convert.wrap %v)]), 8
+    next (add.wrap %v, 1)
+  }
+  ret
+}
+
+// line builds one block: v1 = 1; v2 = 2; v3 = v1 + v2; v4 = 4; v5 = v3 + v4; return v5.
+func @frametest.line(%m: ptr(@ir.Module)) effects [State] {
+  %z: u32 = const 0
+  %blocks: u32 = const 1
+  %vals: u32 = const 6
+  call @frametest.func0(%m, %blocks, %vals)
+  %start: u32 = const 0
+  %count: u32 = const 6
+  call @frametest.block(%m, %blocks, %start, %count)
+  %i0: u32 = const 0
+  %i1: u32 = const 1
+  %i2: u32 = const 2
+  %i3: u32 = const 3
+  %i4: u32 = const 4
+  %i5: u32 = const 5
+  %c: u8 = const @ir.OpConstInt
+  %bin: u8 = const @ir.OpBinary
+  %ret: u8 = const @ir.OpReturn
+  %add: u8 = const @ir.BinAdd
+  %no: u8 = const 0
+  %one: u8 = const 1
+  %ty: u32 = const @ir.TyI64
+  call @frametest.inst(%m, %i0, %c, %no, %i1, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %i1, %c, %no, %i2, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %i2, %bin, %add, %i3, %ty, %i1, %i2, %z)
+  call @frametest.inst(%m, %i3, %c, %no, %i4, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %i4, %bin, %add, %i5, %ty, %i3, %i4, %z)
+  call @frametest.inst(%m, %i5, %ret, %one, %z, %z, %i5, %z, %z)
+  store (addr %m.InstCount), 6
+  ret
+}
+
+// loopy builds three blocks with a jump back:
+// b1: v1 = 1; br b2.  b2: v2 = 2; v3 = v1 + v2; v4 = v3 < v2; condbr v4, b2, b3.  b3: return v3.
+// v1 is needed again after the jump back, so its slot must not serve v4.
+func @frametest.loopy(%m: ptr(@ir.Module)) effects [State] {
+  %z: u32 = const 0
+  %blocks: u32 = const 3
+  %vals: u32 = const 5
+  call @frametest.func0(%m, %blocks, %vals)
+  %i0: u32 = const 0
+  %i1: u32 = const 1
+  %i2: u32 = const 2
+  %i3: u32 = const 3
+  %i4: u32 = const 4
+  %i5: u32 = const 5
+  %n4: u32 = const 4
+  call @frametest.block(%m, %i1, %i0, %i2)
+  call @frametest.block(%m, %i2, %i2, %n4)
+  %i6: u32 = const 6
+  call @frametest.block(%m, %i3, %i6, %i1)
+  %c: u8 = const @ir.OpConstInt
+  %bin: u8 = const @ir.OpBinary
+  %cmp: u8 = const @ir.OpCmp
+  %br: u8 = const @ir.OpBr
+  %cbr: u8 = const @ir.OpCondBr
+  %ret: u8 = const @ir.OpReturn
+  %add: u8 = const @ir.BinAdd
+  %lt: u8 = const @ir.CmpSLt
+  %no: u8 = const 0
+  %one: u8 = const 1
+  %ty: u32 = const @ir.TyI64
+  %tb: u32 = const @ir.TyBool
+  call @frametest.inst(%m, %i0, %c, %no, %i1, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %i1, %br, %no, %z, %z, %i2, %z, %z)
+  call @frametest.inst(%m, %i2, %c, %no, %i2, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %i3, %bin, %add, %i3, %ty, %i1, %i2, %z)
+  call @frametest.inst(%m, %i4, %cmp, %lt, %i4, %tb, %i3, %i2, %z)
+  call @frametest.inst(%m, %i5, %cbr, %no, %z, %z, %i4, %i2, %i3)
+  call @frametest.inst(%m, %i6, %ret, %one, %z, %z, %i3, %z, %z)
+  store (addr %m.InstCount), 7
+  ret
+}
+
+func @test.frame.Size() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  store (addr %m.Types.TypeCount), 20
+  store (addr %m.Types.Types[16].CachedSz), 12
+  store (addr %m.Types.Types[17].CachedSz), 3
+  store (addr %m.Types.Types[18].CachedSz), 4294967292
+  store (addr %m.Types.Types[19].CachedSz), 16
+  %word: u32 = const 8
+  %t16: u32 = const 16
+  %t17: u32 = const 17
+  %t18: u32 = const 18
+  %t19: u32 = const 19
+  %a: u32 = call @frame.Size(%m, %t16, %word)
+  %b: u32 = call @frame.Size(%m, %t17, %word)
+  %c: u32 = call @frame.Size(%m, %t18, %word)
+  %d: u32 = call @frame.Size(%m, %t19, %word)
+  if (ne %a, 16) { ret 1 }
+  if (ne %b, 8) { ret 2 }
+  if (ne %c, 0) { ret 3 }
+  if (ne %d, 16) { ret 4 }
+  ret 0
+}
+
+func @test.frame.Bytes() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  store (addr %m.Types.TypeCount), 18
+  store (addr %m.Types.Types[16].CachedSz), 12
+  store (addr %m.Types.Types[17].CachedSz), 8
+  %z: u32 = const 0
+  %one: u32 = const 1
+  %two: u32 = const 2
+  %three: u32 = const 3
+  %blocks: u32 = const 2
+  %vals: u32 = const 4
+  call @frametest.func0(%m, %blocks, %vals)
+  call @frametest.block(%m, %one, %z, %two)
+  call @frametest.block(%m, %two, %two, %one)
+  %alloca: u8 = const @ir.OpAlloca
+  %c: u8 = const @ir.OpConstInt
+  %no: u8 = const 0
+  %t16: u32 = const 16
+  %t17: u32 = const 17
+  %ty: u32 = const @ir.TyI64
+  call @frametest.inst(%m, %z, %alloca, %no, %one, %t16, %z, %z, %z)
+  call @frametest.inst(%m, %one, %c, %no, %two, %ty, %z, %z, %z)
+  call @frametest.inst(%m, %two, %alloca, %no, %three, %t17, %z, %z, %z)
+  %fn: @ir.Func = load (addr %m.Funcs[0])
+  %word: u32 = const 8
+  %big: u32 = const 1024
+  %small: u32 = const 20
+  %exact: u32 = const 24
+  %a: i32 = call @frame.Bytes(%m, %fn, %word, %big)
+  %b: i32 = call @frame.Bytes(%m, %fn, %word, %small)
+  %e: i32 = call @frame.Bytes(%m, %fn, %word, %exact)
+  if (ne %a, 24) { ret 1 }
+  if (ne %b, -1) { ret 2 }
+  if (ne %e, 24) { ret 3 }
+  ret 0
+}
+
+// Straight code: slots are used again after the last use.
+func @test.frame.AssignReuse() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  call @frametest.line(%m)
+  %w: ptr(@frame.Slots) = new
+  %vals: u32 = const 6
+  call @frametest.shared8(%w, %vals)
+  %f: u32 = const 0
+  %yes: bool = const true
+  %ok: bool = call @frame.Slots.Assign(%w, %m, %f, %yes)
+  if (not %ok) { ret 1 }
+  if (ne (load (addr %w.Bytes)), 24) { ret 2 }
+  if (ne (load (addr %w.Count)), 5) { ret 3 }
+  if (ne (load (addr %w.Off[1])), 0) { ret 4 }
+  if (ne (load (addr %w.Off[2])), 8) { ret 5 }
+  if (ne (load (addr %w.Off[3])), 16) { ret 6 }
+  if (ne (load (addr %w.Off[4])), 0) { ret 7 }
+  if (ne (load (addr %w.Off[5])), 8) { ret 8 }
+  ret 0
+}
+
+// The same code without reuse: every value has its own slot.
+func @test.frame.AssignNoReuse() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  call @frametest.line(%m)
+  %w: ptr(@frame.Slots) = new
+  %vals: u32 = const 6
+  call @frametest.shared8(%w, %vals)
+  %f: u32 = const 0
+  %no: bool = const false
+  %ok: bool = call @frame.Slots.Assign(%w, %m, %f, %no)
+  if (not %ok) { ret 1 }
+  if (ne (load (addr %w.Bytes)), 40) { ret 2 }
+  if (ne (load (addr %w.Off[5])), 32) { ret 3 }
+  ret 0
+}
+
+// The trap case: v1 is needed again after the jump back from b2 to b2, so its interval ends
+// at the jump (position 7), and v4 (defined at position 6) must not take its slot.
+func @test.frame.AssignLoop() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  call @frametest.loopy(%m)
+  %w: ptr(@frame.Slots) = new
+  %vals: u32 = const 5
+  call @frametest.shared8(%w, %vals)
+  %f: u32 = const 0
+  %yes: bool = const true
+  %ok: bool = call @frame.Slots.Assign(%w, %m, %f, %yes)
+  if (not %ok) { ret 1 }
+  if (ne (load (addr %w.to[1])), 7) { ret 2 }
+  %o1: u32 = load (addr %w.Off[1])
+  %o4: u32 = load (addr %w.Off[4])
+  if (eq %o1, %o4) { ret 3 }
+  if (ne (load (addr %w.Bytes)), 32) { ret 4 }
+  ret 0
+}
+
+// Own and NoSlot: an Own value keeps its slot for the whole function, a NoSlot value has none.
+func @test.frame.AssignKinds() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  call @frametest.line(%m)
+  %w: ptr(@frame.Slots) = new
+  %vals: u32 = const 6
+  call @frametest.shared8(%w, %vals)
+  store (addr %w.Kind[1]), @frame.Own
+  store (addr %w.Kind[4]), @frame.NoSlot
+  %f: u32 = const 0
+  %yes: bool = const true
+  %ok: bool = call @frame.Slots.Assign(%w, %m, %f, %yes)
+  if (not %ok) { ret 1 }
+  if (ne (load (addr %w.Count)), 4) { ret 2 }
+  if (ne (load (addr %w.from[1])), 1) { ret 3 }
+  if (ne (load (addr %w.to[1])), 7) { ret 4 }
+  %o1: u32 = load (addr %w.Off[1])
+  %o2: u32 = load (addr %w.Off[2])
+  %o3: u32 = load (addr %w.Off[3])
+  %o5: u32 = load (addr %w.Off[5])
+  if (or (eq %o1, %o2), (or (eq %o1, %o3), (eq %o1, %o5))) { ret 5 }
+  ret 0
+}
+
+// A value with two definitions becomes Own, also when it was NoSlot.
+func @test.frame.AssignTwoDefs() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  call @frametest.line(%m)
+  // Instruction 3 defines v1 again instead of v4; v5 = v3 + v1.
+  store (addr %m.Insts[3].Dst), 1
+  store (addr %m.Insts[4].B), 1
+  %w: ptr(@frame.Slots) = new
+  %vals: u32 = const 6
+  call @frametest.shared8(%w, %vals)
+  store (addr %w.Kind[1]), @frame.NoSlot
+  %f: u32 = const 0
+  %yes: bool = const true
+  %ok: bool = call @frame.Slots.Assign(%w, %m, %f, %yes)
+  if (not %ok) { ret 1 }
+  if (ne (load (addr %w.Kind[1])), @frame.Own) { ret 2 }
+  if (ne (load (addr %w.to[1])), 7) { ret 3 }
+  ret 0
+}
+
+// An empty function needs no area; a function with too many blocks does not fit.
+func @test.frame.AssignLimits() -> u8 effects [Alloc, State] {
+  %m: ptr(@ir.Module) = new
+  %w: ptr(@frame.Slots) = new
+  %z: u32 = const 0
+  %one: u32 = const 1
+  call @frametest.func0(%m, %z, %one)
+  %yes: bool = const true
+  %empty: bool = call @frame.Slots.Assign(%w, %m, %z, %yes)
+  if (not %empty) { ret 1 }
+  if (ne (load (addr %w.Bytes)), 0) { ret 2 }
+  store (addr %m.Funcs[0].BlockCount), 131073
+  %big: bool = call @frame.Slots.Assign(%w, %m, %z, %yes)
+  if %big { ret 3 }
+  ret 0
+}
+
+// blockOf and farthest on a table of four blocks that start at 2, 4, 7 and 9.
+func @test.frame.Search() -> u8 effects [Alloc, State] {
+  %w: ptr(@frame.Slots) = new
+  store (addr %w.start[0]), 2
+  store (addr %w.start[1]), 4
+  store (addr %w.start[2]), 7
+  store (addr %w.start[3]), 9
+  %n: u32 = const 4
+  %p2: u32 = const 2
+  %p6: u32 = const 6
+  %p7: u32 = const 7
+  %p20: u32 = const 20
+  %a: u32 = call @frame.Slots.blockOf(%w, %n, %p2)
+  %b: u32 = call @frame.Slots.blockOf(%w, %n, %p6)
+  %c: u32 = call @frame.Slots.blockOf(%w, %n, %p7)
+  %d: u32 = call @frame.Slots.blockOf(%w, %n, %p20)
+  if (ne %a, 0) { ret 1 }
+  if (ne %b, 1) { ret 2 }
+  if (ne %c, 2) { ret 3 }
+  if (ne %d, 3) { ret 4 }
+  // far[0]: jumps back to block 1 end at 11, to block 3 at 15. Level 1 and 2 by hand.
+  store (addr %w.far[0][1]), 11
+  store (addr %w.far[0][3]), 15
+  store (addr %w.far[1][0]), 11
+  store (addr %w.far[1][1]), 11
+  store (addr %w.far[1][2]), 15
+  store (addr %w.far[1][3]), 15
+  store (addr %w.far[2][0]), 15
+  %z: u32 = const 0
+  %one: u32 = const 1
+  %two: u32 = const 2
+  %three: u32 = const 3
+  %x: u32 = call @frame.Slots.farthest(%w, %z, %one)
+  %y: u32 = call @frame.Slots.farthest(%w, %z, %three)
+  %e: u32 = call @frame.Slots.farthest(%w, %two, %two)
+  %none: u32 = call @frame.Slots.farthest(%w, %three, %two)
+  if (ne %x, 11) { ret 5 }
+  if (ne %y, 15) { ret 6 }
+  if (ne %e, 0) { ret 7 }
+  if (ne %none, 0) { ret 8 }
+  ret 0
+}
