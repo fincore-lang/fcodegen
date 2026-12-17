@@ -1,0 +1,43 @@
+; Unit tests for self-hosted end-to-end compilation to Linux x64 ELF64:
+; .fms -> highmir.ParseGraph -> highmir.Validate -> highmir.Lower -> x64.CompileModule.
+
+(func @x64_e2e.checkElfHeader {:params [[buf (slice u8)] [n usize]] :ret u8 :effects [State]}
+  (if (<= n 4096) (do (ret 1)))
+  ; \x7fELF
+  (if (!= (load (addr buf [0])) 127) (do (ret 2)))
+  (if (!= (load (addr buf [1])) 69) (do (ret 3)))
+  (if (!= (load (addr buf [2])) 76) (do (ret 4)))
+  (if (!= (load (addr buf [3])) 70) (do (ret 5)))
+  ; ELFCLASS64, ELFDATA2LSB
+  (if (!= (load (addr buf [4])) 2) (do (ret 6)))
+  (if (!= (load (addr buf [5])) 1) (do (ret 7)))
+  ; e_type = ET_EXEC (2), e_machine = EM_X86_64 (62)
+  (if (!= (load (addr buf [16])) 2) (do (ret 8)))
+  (if (!= (load (addr buf [18])) 62) (do (ret 9)))
+  ; PT_LOAD at phdr[0] (offset 64)
+  (if (!= (load (addr buf [64])) 1) (do (ret 10)))
+  (ret 0))
+
+(func @x64_e2e.compileSrc {:params [[src str]] :ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 20)))
+  (if (not (call @highmir.Lower g m)) (do (ret 21)))
+  (let out (slice u8) (new_slice 65536 65536))
+  (let n usize (call @x64.CompileModule m out))
+  (ret (call @x64_e2e.checkElfHeader out n)))
+
+; 1. Loop sum(1..10) compiles to valid ELF64
+(func @test.x64_e2e.LoopSumELF {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @main {:ret i64}\n  (let r i64 (loop [[i i64 1] [acc i64 0]]\n    (if (> i 10) (do (break acc)))\n    (next (add.wrap i 1) (add.wrap acc i))))\n  (ret r))\n"))
+  (ret (call @x64_e2e.compileSrc src)))
+
+; 2. Recursive fact(5) compiles to valid ELF64
+(func @test.x64_e2e.RecursionELF {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @fact {:params [[n i64]] :ret i64}\n  (if (<= n 1) (do (ret 1)))\n  (let sub i64 (call @fact (sub.wrap n 1)))\n  (ret (mul.wrap n sub)))\n(func @main {:ret i64}\n  (ret (call @fact 5)))\n"))
+  (ret (call @x64_e2e.compileSrc src)))
+
+; 3. Linux SYS_write Hello World compiles to valid ELF64 with .rodata
+(func @test.x64_e2e.HelloSyscallELF {:ret u8 :effects [Alloc State]}
+  (let src str (text "(effect @linux.Syscall (op write {:params [[fd u8] [msg str]] :ret usize}))\n(func @main {:ret u8 :effects [@linux.Syscall]}\n  (let msg str (text \"Hello, world!\\n\"))\n  (let n usize (perform @linux.Syscall.write 1 msg))\n  (ret 0))\n"))
+  (ret (call @x64_e2e.compileSrc src)))

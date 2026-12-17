@@ -1,0 +1,38 @@
+; Self-hosted compiler driver: compiles 3 .fms programs all the way to native
+; Linux x64 ELF64 executables and writes length-prefixed ELF blobs to stdout.
+
+(effect @linux.Syscall
+  (op write {:params [[fd (refine u8 (<= 1 self 2))] [msg str]]
+             :ret    (refine usize (<= self (len msg)))}))
+
+(func @driver.writeFramedELF {:params [[src str]] :ret bool :effects [Alloc State @linux.Syscall]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret false)))
+  (if (not (call @highmir.Lower g m)) (do (ret false)))
+  (let out (slice u8) (new_slice 65536 65536))
+  (let n usize (call @x64.CompileModule m out))
+  (if (= n 0) (do (ret false)))
+  ; Write 4-byte little-endian length prefix
+  (let hdr (slice u8) (new_slice 4 4))
+  (call @x64.put4 hdr 0 (convert.wrap n))
+  (let _ usize (perform @linux.Syscall.write 1 (str_of hdr)))
+  ; Write ELF bytes
+  (let elfSlice (slice u8) (slice out 0 n n))
+  (let _ usize (perform @linux.Syscall.write 1 (str_of elfSlice)))
+  (ret true))
+
+(func @main {:ret u8 :effects [Alloc State @linux.Syscall]}
+  ; 1. sum(1..10) -> exit 55
+  (let p1 str (text "(func @main {:ret i64}\n  (let r i64 (loop [[i i64 1] [acc i64 0]]\n    (if (> i 10) (do (break acc)))\n    (next (add.wrap i 1) (add.wrap acc i))))\n  (ret r))\n"))
+  (if (not (call @driver.writeFramedELF p1)) (do (ret 1)))
+
+  ; 2. fact(5) -> exit 120
+  (let p2 str (text "(func @fact {:params [[n i64]] :ret i64}\n  (if (<= n 1) (do (ret 1)))\n  (let sub i64 (call @fact (sub.wrap n 1)))\n  (ret (mul.wrap n sub)))\n(func @main {:ret i64}\n  (ret (call @fact 5)))\n"))
+  (if (not (call @driver.writeFramedELF p2)) (do (ret 2)))
+
+  ; 3. Hello, world! via SYS_write -> stdout "Hello, world!\n", exit 0
+  (let p3 str (text "(effect @linux.Syscall (op write {:params [[fd u8] [msg str]] :ret usize}))\n(func @main {:ret u8 :effects [@linux.Syscall]}\n  (let msg str (text \"Hello, world!\\n\"))\n  (let n usize (perform @linux.Syscall.write 1 msg))\n  (ret 0))\n"))
+  (if (not (call @driver.writeFramedELF p3)) (do (ret 3)))
+
+  (ret 0))
