@@ -117,3 +117,60 @@
   (if (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [dead]))) (do (ret 1)))
   (if (!= (load (addr ctx .LiveCount)) 5) (do (ret 2)))
   (ret 0))
+
+; Count actual CFG changes in the active block ranges, independently of VRangeBCE.
+(func @x64_e2e.checkBCE {:params [[src str] [expected u32]] :ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let st (ptr @opt.OptState) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Lower g m)) (do (ret 2)))
+  (let before u32 (call @x64_e2e.condCount m))
+  (let _ u32 (call @opt.OptimizeSteps m st 32))
+  (if (!= (load (addr m .VRangeBCE)) expected) (do (ret 3)))
+  (if (!= before (add.wrap expected (call @x64_e2e.condCount m))) (do (ret 4)))
+  (ret 0))
+
+(func @x64_e2e.condCount {:params [[m (ptr @ir.Module)]] :ret u32 :effects [State]}
+  (let result u32
+    (loop [[b u32 1] [j u32 0] [n u32 0]]
+      (if (>= b (load (addr m .BlockCount))) (do (break n)))
+      (if (>= j (load (addr m .Blocks [b] .InstCount))) (do (next (add.wrap b 1) 0 n)))
+      (let i u32 (add.wrap (load (addr m .Blocks [b] .InstStart)) j))
+      (if (= (load (addr m .Insts [i] .Op)) @ir.OpCondBr) (do (next b (add.wrap j 1) (add.wrap n 1))))
+      (next b (add.wrap j 1) n)))
+  (ret result))
+
+(func @test.x64_e2e.BCERepeatedGuard {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @checked {:params [[i usize] [n usize] [data (slice u8)]] :ret u8 :effects [State]} (if (>= i n) (do (ret 99))) (if (>= i n) (do (ret 98))) (ret (load (addr data [i]))))"))
+  (ret (call @x64_e2e.checkBCE src 1)))
+
+(func @test.x64_e2e.BCETighterBound {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @guard {:params [[i u32]] :ret u8} (if (< i 8) (do (if (< i 16) (do (ret 1))))) (ret 0))"))
+  (ret (call @x64_e2e.checkBCE src 1)))
+
+(func @test.x64_e2e.BCEUnknown {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @signed {:params [[i i64]] :ret u8} (if (< i 8) (do (if (< i 16) (do (ret 1))))) (ret 0))\n(func @wrapped {:params [[i u32]] :ret u8} (if (>= i 8) (do (ret 1))) (if (>= (sub.wrap i 1) 8) (do (ret 2))) (ret 0))\n(func @join {:params [[i u32] [p (ptr u32)]] :ret u8 :effects [State]} (if (< i 8) (do (store p i))) (if (< i 8) (do (ret 1))) (ret 0))\n(func @alias {:params [[i u64] [p (ptr u64)] [q (ptr u64)]] :ret u8 :effects [State]} (if (>= i (load p)) (do (ret 1))) (store q 0) (if (>= i (load p)) (do (ret 2))) (ret 0))\n(func @iterate {:params [[n u32]] :ret u32} (let r u32 (loop [[i u32 0]] (if (>= i n) (do (break i))) (next (add.wrap i 1)))) (ret r))"))
+  (ret (call @x64_e2e.checkBCE src 0)))
+
+; Executed by the native runner, including i == n and aliasing length updates.
+(func @x64_e2e.guardedLoad {:params [[i usize] [n usize] [data (slice u8)]] :ret u8 :effects [State]}
+  (if (>= i n) (do (ret 99)))
+  (if (>= i n) (do (ret 98)))
+  (ret (load (addr data [i]))))
+
+(func @x64_e2e.reloadBound {:params [[i usize] [p (ptr usize)] [q (ptr usize)]] :ret u8 :effects [State]}
+  (if (>= i (load p)) (do (ret 1)))
+  (store q 0)
+  (if (>= i (load p)) (do (ret 2)))
+  (ret 0))
+
+(func @test.x64_e2e.BCENative {:ret u8 :effects [Alloc State]}
+  (let a (slice u8) (new_slice 4 4))
+  (store (addr a [2]) 42)
+  (if (!= (call @x64_e2e.guardedLoad 2 (len a) a) 42) (do (ret 1)))
+  (if (!= (call @x64_e2e.guardedLoad 4 (len a) a) 99) (do (ret 2)))
+  (let n (ptr usize) (new))
+  (store n 4)
+  (if (!= (call @x64_e2e.reloadBound 2 n n) 2) (do (ret 3)))
+  (ret 0))

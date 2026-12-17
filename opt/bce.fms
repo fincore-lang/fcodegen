@@ -1,0 +1,178 @@
+; Demand-driven unsigned fragment of the Flix range lattice. A query is x < n.
+; The interval component meets upper bounds by min; the relational component
+; retains strict SSA pairs. At joins/back edges widen to top. No facts about
+; memory locations, wrapped arithmetic, signed values or implicit array lengths.
+; BlkQ is scratch here (before the local allocation pass).
+(func @opt.bceEdge {:params [[st (ptr @opt.OptState)] [from u32] [to u32]] :effects [State]}
+  (let old u32 (load (addr st .BlkQ [to])))
+  (if (or (>= from to) (!= old 0))
+    (do (store (addr st .BlkQ [to]) @opt.Found))
+    (do (store (addr st .BlkQ [to]) from))))
+
+; Read actual terminators, not the two-slot predecessor cache. Reject unusual
+; control transfers rather than infer dominance across an unmodelled edge.
+(func @opt.bceCFG {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [bs u32] [be u32]] :ret bool :effects [State]}
+  (loop [[b u32 bs]]
+    (if (>= b be) (do (break)))
+    (store (addr st .BlkQ [b]) 0)
+    (next (add.wrap b 1)))
+  (loop [[b u32 bs]]
+    (if (>= b be) (do (break)))
+    (let start u32 (load (addr m .Blocks [b] .InstStart)))
+    (let end u32 (add.wrap start (load (addr m .Blocks [b] .InstCount))))
+    (if (= start end) (do (ret false)))
+    (loop [[i u32 start]]
+      (if (>= i end) (do (break)))
+      (let ins (ptr @ir.Inst) (addr m .Insts [i]))
+      (let op u8 (load (addr ins .Op)))
+      (if (or (= op @ir.OpSwitch) (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (= op @ir.OpContYield)))) (do (ret false)))
+      (let last bool (= (add.wrap i 1) end))
+      (let term bool (or (= op @ir.OpBr) (or (= op @ir.OpCondBr) (= op @ir.OpReturn))))
+      (if (!= last term) (do (ret false)))
+      (if (= op @ir.OpBr) (do
+        (let t u32 (load (addr ins .A)))
+        (if (or (< t bs) (>= t be)) (do (ret false)))
+        (call @opt.bceEdge st b t)))
+      (if (= op @ir.OpCondBr) (do
+        (let t u32 (load (addr ins .B)))
+        (let f u32 (load (addr ins .C)))
+        (if (or (or (< t bs) (>= t be)) (or (< f bs) (>= f be))) (do (ret false)))
+        (call @opt.bceEdge st b t)
+        (call @opt.bceEdge st b f)))
+      (next (add.wrap i 1)))
+    (next (add.wrap b 1)))
+  (ret true))
+
+; ValDefInst is one-based. A parameter or a missing definition is unknown.
+(func @opt.bceDef {:params [[m (ptr @ir.Module)] [v u32]] :ret u32 :effects [State]}
+  (if (or (= v 0) (>= v (load (addr m .ValCount)))) (do (ret 0)))
+  (let d u32 (load (addr m .ValDefInst [v])))
+  (if (or (= d 0) (> d (load (addr m .InstCount)))) (do (ret 0)))
+  (if (!= (load (addr m .Insts [(sub.wrap d 1)] .Dst)) v) (do (ret 0)))
+  (ret d))
+
+(func @opt.bceConst {:params [[st (ptr @opt.OptState)] [v u32] [ty u32]] :ret u64 :effects [State]}
+  (let bits u64 (convert.wrap (load (addr st .ConstVal [v]))))
+  (if (= ty @ir.TyU32) (do (ret (bit_and bits 4294967295))))
+  (ret bits))
+
+(func @opt.bceUpper {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [x u32] [ty u32]] :ret u64 :effects [State]}
+  (let d u32 (call @opt.bceDef m x))
+  (let top u64 (if (= ty @ir.TyU32) (do (yield 4294967295)) (do (yield (bit_not 0)))))
+  (if (load (addr st .IsConst [x])) (do (ret (call @opt.bceConst st x ty))))
+  (if (= d 0) (do (ret top)))
+  (let def (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+  (if (or (!= (load (addr def .Op)) @ir.OpBinary) (!= (load (addr def .Aux)) @ir.BinAnd)) (do (ret top)))
+  (let a u32 (load (addr def .A)))
+  (let b u32 (load (addr def .B)))
+  (if (load (addr st .IsConst [a])) (do (ret (call @opt.bceConst st a ty))))
+  (if (load (addr st .IsConst [b])) (do (ret (call @opt.bceConst st b ty))))
+  (ret top))
+
+(func @opt.bceLess {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [block u32] [x u32] [n u32]] :ret bool :effects [State]}
+  (let ty u32 (load (addr m .ValType [x])))
+  (if (and (!= ty @ir.TyU32) (!= ty @ir.TyU64)) (do (ret false)))
+  (if (or (= x n) (!= ty (load (addr m .ValType [n])))) (do (ret false)))
+  (let fixed bool (load (addr st .IsConst [n])))
+  (let limit u64 (call @opt.bceConst st n ty))
+  (if (and fixed (= limit 0)) (do (ret false)))
+  (let base u64 (call @opt.bceUpper m st x ty))
+  (loop [[b u32 block] [hi u64 base] [depth u32 0]]
+    (if (and fixed (ult hi limit)) (do (ret true)))
+    (let p u32 (load (addr st .BlkQ [b])))
+    (if (or (= p 0) (or (>= p b) (>= depth 16))) (do (break)))
+    (let end u32 (add.wrap (load (addr m .Blocks [p] .InstStart)) (load (addr m .Blocks [p] .InstCount))))
+    (let br (ptr @ir.Inst) (addr m .Insts [(sub.wrap end 1)]))
+    (let step u32 (add.wrap depth 1))
+    (if (!= (load (addr br .Op)) @ir.OpCondBr) (do (next p hi step)))
+    (let cd u32 (call @opt.bceDef m (load (addr br .A))))
+    (if (= cd 0) (do (next p hi step)))
+    (let cmp (ptr @ir.Inst) (addr m .Insts [(sub.wrap cd 1)]))
+    (if (!= (load (addr cmp .Op)) @ir.OpCmp) (do (next p hi step)))
+    (let op u8 (load (addr cmp .Aux)))
+    (let yes bool (= b (load (addr br .B))))
+    ; x < y on the true edge, or !(y <= x) on the false edge.
+    (let expected u8 (if yes (do (yield @ir.CmpULt)) (do (yield @ir.CmpULe))))
+    (if (!= op expected) (do (next p hi step)))
+    (let a u32 (load (addr cmp .A)))
+    (let c u32 (load (addr cmp .B)))
+    (let lhs u32 (if yes (do (yield a)) (do (yield c))))
+    (let rhs u32 (if yes (do (yield c)) (do (yield a))))
+    (if (or (!= lhs x) (!= (load (addr m .ValType [rhs])) ty)) (do (next p hi step)))
+    (if (= rhs n) (do (ret true)))
+    (if (load (addr st .IsConst [rhs])) (do
+      (let k u64 (call @opt.bceConst st rhs ty))
+      (if (and (!= k 0) (ule k hi)) (do (next p (sub.wrap k 1) step)))))
+    (next p hi step))
+  (ret false))
+
+; Rebuild the truncated predecessor/successor cache after changing terminators.
+(func @opt.bceRefresh {:params [[m (ptr @ir.Module)] [bs u32] [be u32]] :effects [State]}
+  (loop [[b u32 bs]]
+    (if (>= b be) (do (break)))
+    (store (addr m .Blocks [b] .Pred0) 0)
+    (store (addr m .Blocks [b] .Pred1) 0)
+    (store (addr m .Blocks [b] .Succ0) 0)
+    (store (addr m .Blocks [b] .Succ1) 0)
+    (next (add.wrap b 1)))
+  (loop [[b u32 bs]]
+    (if (>= b be) (do (break)))
+    (let end u32 (add.wrap (load (addr m .Blocks [b] .InstStart)) (load (addr m .Blocks [b] .InstCount))))
+    (let t (ptr @ir.Inst) (addr m .Insts [(sub.wrap end 1)]))
+    (if (= (load (addr t .Op)) @ir.OpBr) (do (call @ir.Module.addEdge m b (load (addr t .A)))))
+    (if (= (load (addr t .Op)) @ir.OpCondBr) (do
+      (call @ir.Module.addEdge m b (load (addr t .B)))
+      (call @ir.Module.addEdge m b (load (addr t .C)))))
+    (next (add.wrap b 1))))
+
+; Run after collect/copy propagation. Only explicit guards generate x64 branches.
+; Discharged AssertBounds goes through the existing proof-aware collect pass.
+(func @opt.RunBCE {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let total u32
+    (loop [[f u32 0] [n u32 0]]
+      (if (>= f (load (addr m .FuncCount))) (do (break n)))
+      (let bs u32 (load (addr m .Funcs [f] .BlockStart)))
+      (let be u32 (add.wrap bs (load (addr m .Funcs [f] .BlockCount))))
+      (if (or (= bs be) (not (call @opt.bceCFG m st bs be))) (do (next (add.wrap f 1) n)))
+      (store (addr st .BlkQ [(load (addr m .Funcs [f] .EntryBlock))]) @opt.Found)
+      (let after u32
+        (loop [[b u32 bs] [j u32 0] [count u32 n]]
+          (if (>= b be) (do (break count)))
+          (if (>= j (load (addr m .Blocks [b] .InstCount))) (do (next (add.wrap b 1) 0 count)))
+          (let idx u32 (add.wrap (load (addr m .Blocks [b] .InstStart)) j))
+          (let i (ptr @ir.Inst) (addr m .Insts [idx]))
+          (let op u8 (load (addr i .Op)))
+          (let nx u32 (add.wrap j 1))
+          (let assertion bool (and (= op @ir.OpAssert) (= (load (addr i .Aux)) @ir.AssertBounds)))
+          (if (not (or assertion (= op @ir.OpCondBr))) (do (next b nx count)))
+          (if (and assertion (!= (bit_and (load (addr i .ProofFlags)) @ir.PFDischarged) 0)) (do (next b nx count)))
+          (let d u32 (call @opt.bceDef m (load (addr i .A))))
+          (if (= d 0) (do (next b nx count)))
+          (let cmp (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+          (if (!= (load (addr cmp .Op)) @ir.OpCmp) (do (next b nx count)))
+          (let aux u8 (load (addr cmp .Aux)))
+          (let lt bool (= aux @ir.CmpULt))
+          (if (and (not lt) (or assertion (!= aux @ir.CmpULe))) (do (next b nx count)))
+          (let a u32 (load (addr cmp .A)))
+          (let c u32 (load (addr cmp .B)))
+          (let x u32 (if lt (do (yield a)) (do (yield c))))
+          (let bound u32 (if lt (do (yield c)) (do (yield a))))
+          (if (not (call @opt.bceLess m st b x bound)) (do (next b nx count)))
+          (if assertion
+            (do
+              (let flags u32 (bit_or @ir.PFDischarged (bit_or @ir.PFInBounds @ir.PFNoPanic)))
+              (let old u32 (load (addr i .ProofFlags)))
+              (store (addr i .ProofFlags) (bit_or old flags))
+              (call @ir.Module.RecordLineage m f idx @ir.PassVRange @ir.AssertBounds true (bit_and flags (bit_not old))))
+            (do
+              (let target u32 (if lt (do (yield (load (addr i .B)))) (do (yield (load (addr i .C))))))
+              (store (addr i .Op) @ir.OpBr)
+              (store (addr i .A) target)
+              (store (addr i .B) 0)
+              (store (addr i .C) 0)
+              (call @ir.Module.RecordLineage m f idx @ir.PassVRange @ir.AssertBounds true 0)
+              (store (addr m .VRangeBCE) (add.wrap (load (addr m .VRangeBCE)) 1))))
+          (next b nx (add.wrap count 1))))
+      (if (!= n after) (do (call @opt.bceRefresh m bs be)))
+      (next (add.wrap f 1) after)))
+  (ret total))

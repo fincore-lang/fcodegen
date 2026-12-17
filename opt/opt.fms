@@ -845,6 +845,11 @@
         (let v1 u32 (load (addr st .Steps)))
         (ret v1)))
       (yield)))
+    ; Discharge explicit unsigned guards before folding and dead code removal.
+    (let guards u32 (if (= round 0) (do (yield (call @opt.RunBCE m st))) (do (yield 0))))
+    (if (!= guards 0) (do
+      (if (call @opt.OptState.step st m @ir.PassVRange @ir.ProofRewrite guards limit)
+        (do (ret (load (addr st .Steps)))))))
     ; 3. Constant folding.
     (let pre_fold u32 (load (addr m .OptFolded)))
     (call @opt.fold m st)
@@ -889,7 +894,7 @@
         (ret v7)))
       (yield)))
     (let changed bool (or (or (or (ne elided 0) (ne copies 0)) (ne folded 0)) (or (or (ne rewrites 0) (ne allocs 0)) (ne dead 0))))
-    (if (not changed) (do (break no)))
+    (if (and (= guards 0) (not changed)) (do (break no)))
     (next (add.wrap round 1))))
   ; 6. Interprocedural Andersen Points-To / Escape Analysis -> Stack Promotion.
   (let curSteps u32 (load (addr st .Steps)))
