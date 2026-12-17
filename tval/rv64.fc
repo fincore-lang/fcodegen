@@ -228,7 +228,7 @@ func (w *Checker) CheckRV64(m const *ir.Module, s const *riscv64.State) Report {
 		w.start(0)
 		var args [maxPassed]u32
 		if fn.ParamCount > maxPassed { w.bad(BadLimit, 0, 0, false); break }
-		for k := usize(0); k < 8; k++ { args[k] = w.X.Var(); w.reg[usize(riscv64.RA0)+k] = args[k] }
+		for k := usize(0); k < 8; k++ { args[k] = w.entry(m, fn, u32(k)); w.reg[usize(riscv64.RA0)+k] = args[k] }
 		w.reg[0] = w.X.Num(0)
 		w.reg[riscv64.RRA] = w.ra
 		w.reg[riscv64.RS11] = w.fiber

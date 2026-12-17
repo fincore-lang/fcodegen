@@ -241,7 +241,7 @@ func (w *Checker) CheckX64(m const *ir.Module, s const *x64.State, lc const *x64
 		var args [maxPassed]u32
 		if fn.ParamCount > maxPassed { w.bad(BadLimit, 0, 0, false); break }
 		order := [6]u8{x64.RDI, x64.RSI, x64.RDX, x64.RCX, x64.R8, x64.R9}
-		for k := usize(0); k < 6; k++ { args[k] = w.X.Var(); w.reg[order[k]] = args[k] }
+		for k := usize(0); k < 6; k++ { args[k] = w.entry(m, fn, u32(k)); w.reg[order[k]] = args[k] }
 		w.reg[x64.RSP] = w.X.Bin(TmAdd, w.base, w.X.Num(8))
 		w.reg[x64.RBP] = w.oldBase
 		w.reg[x64.R15] = w.fiber
