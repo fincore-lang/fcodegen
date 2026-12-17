@@ -9,6 +9,13 @@
 //   console.write(stream: u8, data: bytes, size: usize) effects [FileWrite]
 //       stream 1 is the output, 2 the errors
 //   process.exit(status: u8) effects [Exit]
+//   process.args(data: bytes, size: usize) -> isize effects [FileRead]
+//       the arguments of the process, each with a 0 after it, as /proc/self/cmdline has them;
+//       the result is the number of bytes, or a negative error of Linux
+//   file.read(path: bytes, plen: usize, data: bytes, size: usize) -> isize effects [FileRead]
+//       up to `size` bytes of the file at `path`; the number of bytes, or a negative error
+//   file.write(path: bytes, plen: usize, data: bytes, size: usize) -> isize effects [FileWrite]
+//       a new file at `path` with the bytes; the number of bytes, or a negative error
 //
 // The bodies are not checked against their contracts: a profile is trusted.
 package profile pure
@@ -25,10 +32,31 @@ const (
 	PrimNone         u8 = 0
 	PrimConsoleWrite u8 = 1
 	PrimExit         u8 = 2
+	PrimArgs         u8 = 3
+	PrimFileRead     u8 = 4
+	PrimFileWrite    u8 = 5
 
 	ConsoleWrite = "console.write"
 	ProcessExit  = "process.exit"
+	ProcessArgs  = "process.args"
+	FileRead     = "file.read"
+	FileWrite    = "file.write"
+	maxPath  u32 = 4096
 )
+
+// The numbers of the system calls of Linux.
+type calls struct {
+	write  i64
+	exit   i64
+	openat i64
+	read   i64
+	close  i64
+}
+
+func callsOf(p u8) calls {
+	if p == LinuxRV64 { return calls{write: 64, exit: 94, openat: 56, read: 63, close: 57} }
+	return calls{write: 1, exit: 231, openat: 257, read: 0, close: 3} // exit_group
+}
 
 func Name(p u8) string {
 	if p == LinuxX64 { return "linux-amd64" }
@@ -45,6 +73,10 @@ func same(a const []byte, s string) bool { return ir.BytesEqStr(a, s) }
 // Kind identifies a primitive by its name and its parameter types.
 func Kind(g const *highmir.Graph, f u32) u8 {
 	q := g.Funcs[f]
+	io := q.ParamCount == 4 && g.TypeOf(g.Param(f, 0)) == highmir.TBytes && g.TypeOf(g.Param(f, 1)) == highmir.TUsize && g.TypeOf(g.Param(f, 2)) == highmir.TBytes && g.TypeOf(g.Param(f, 3)) == highmir.TUsize && q.Result == highmir.TIsize
+	if same(g.Name(f), FileRead) && io && q.Effects == highmir.EffFileRead { return PrimFileRead }
+	if same(g.Name(f), FileWrite) && io && q.Effects == highmir.EffFileWrite { return PrimFileWrite }
+	if same(g.Name(f), ProcessArgs) && q.ParamCount == 2 && g.TypeOf(g.Param(f, 0)) == highmir.TBytes && g.TypeOf(g.Param(f, 1)) == highmir.TUsize && q.Result == highmir.TIsize && q.Effects == highmir.EffFileRead { return PrimArgs }
 	if q.Result != highmir.TNone || q.ParamCount == 0 || g.Erase(g.TypeOf(g.Param(f, 0))) != highmir.TU8 { return PrimNone }
 	if same(g.Name(f), ConsoleWrite) && q.ParamCount == 3 && g.TypeOf(g.Param(f, 1)) == highmir.TBytes && g.TypeOf(g.Param(f, 2)) == highmir.TUsize && q.Effects == highmir.EffFileWrite { return PrimConsoleWrite }
 	if same(g.Name(f), ProcessExit) && q.ParamCount == 1 && q.Effects == highmir.EffExit { return PrimExit }
@@ -62,13 +94,17 @@ func Missing(p u8, g const *highmir.Graph) u32 {
 // Bind adds the code of every extern function to the module that Lower made of `g`.
 func Bind(p u8, g const *highmir.Graph, m *ir.Module) bool {
 	if Missing(p, g) != 0 { return false }
-	var write i64 = 1
-	var exit i64 = 231 // exit_group
-	if p == LinuxRV64 { write = 64; exit = 94 }
+	c := callsOf(p)
+	write := c.write
+	exit := c.exit
 	for f := u32(0); f < g.FuncCount; f++ {
 		if !g.Funcs[f].Extern || m.Funcs[f].BlockCount != 0 { continue }
 		b := m.AddBlock(f, ir.HintNone)
 		if b == 0 { return false }
+		if k := Kind(g, f); k == PrimArgs || k == PrimFileRead || k == PrimFileWrite {
+			if !files(m, f, b, k, c) { return false }
+			continue
+		}
 		first := m.NewVal(ir.TyI64)
 		_ = m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: first, TypeID: ir.TyI64, A: m.FuncParamVal(f, 0)})
 		if Kind(g, f) == PrimExit {
@@ -84,6 +120,116 @@ func Bind(p u8, g const *highmir.Graph, m *ir.Module) bool {
 		m.EmitRet(b, 0)
 	}
 	return true
+}
+
+func op(m *ir.Module, b u32, ins ir.Inst, ty u32) u32 {
+	if ty != ir.TyVoid {
+		ins.Dst = m.NewVal(ty)
+		if ins.TypeID == 0 { ins.TypeID = ty }
+	}
+	_ = m.Emit(b, ins)
+	return ins.Dst
+}
+
+func num(m *ir.Module, b u32, v i64) u32 { return m.EmitConstInt(b, ir.TyI64, v) }
+
+// signed: a usize of a 64-bit target as i64, the type of the counts here.
+func signed(m *ir.Module, b u32, v u32) u32 { return op(m, b, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: v}, ir.TyI64) }
+
+func slot(m *ir.Module, b u32, v u32) u32 {
+	p := op(m, b, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, m.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
+	_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p, B: v})
+	return p
+}
+
+func load(m *ir.Module, b u32, p u32) u32 { return op(m, b, ir.Inst{Op: ir.OpLoad, A: p, TypeID: ir.TyI64}, ir.TyI64) }
+func store(m *ir.Module, b u32, p u32, v u32) { _ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: p, B: v}) }
+func at(m *ir.Module, b u32, p u32, i u32) u32 { return op(m, b, ir.Inst{Op: ir.OpIndexAddr, A: p, B: i, C: 1}, ir.TyRawPtr) }
+func word(m *ir.Module, b u32, p u32) u32 { return op(m, b, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: p}, ir.TyI64) }
+func branch(m *ir.Module, b u32, c u32, yes u32, no u32) { _ = m.Emit(b, ir.Inst{Op: ir.OpCondBr, A: c, B: yes, C: no}) }
+func jump(m *ir.Module, b u32, to u32) { _ = m.Emit(b, ir.Inst{Op: ir.OpBr, A: to}) }
+
+// whole moves `size` bytes at `data` with system call `nr` on `fd`, again and again until all
+// of them are done, the end of the file comes, or an error. It returns the block after it and
+// the place with the number of bytes or the error.
+func whole(m *ir.Module, f u32, b u32, nr i64, fd u32, data u32, size u32) (u32, u32) {
+	total := slot(m, b, num(m, b, 0))
+	again := m.AddBlock(f, ir.HintLoopHeader)
+	body := m.AddBlock(f, ir.HintNone)
+	stop := m.AddBlock(f, ir.HintNone)
+	more := m.AddBlock(f, ir.HintNone)
+	done := m.AddBlock(f, ir.HintLoopExit)
+	jump(m, b, again)
+	t := load(m, again, total)
+	branch(m, again, m.EmitCmp(again, ir.CmpULt, t, size), body, done)
+	rest := m.EmitBin(body, ir.BinSub, ir.TyI64, size, t)
+	args := [3]u32{fd, word(m, body, at(m, body, data, t)), rest}
+	r := system(m, body, nr, args[:])
+	branch(m, body, m.EmitCmp(body, ir.CmpSLe, r, num(m, body, 0)), stop, more)
+	// The end of the file keeps the number; an error replaces it.
+	neg := m.AddBlock(f, ir.HintNone)
+	branch(m, stop, m.EmitCmp(stop, ir.CmpSLt, r, num(m, stop, 0)), neg, done)
+	store(m, neg, total, r)
+	jump(m, neg, done)
+	store(m, more, total, m.EmitBin(more, ir.BinAdd, ir.TyI64, load(m, more, total), r))
+	jump(m, more, again)
+	return done, total
+}
+
+// opens opens the file named by `plen` bytes at `path`, with a 0 after them in a copy.
+func opens(m *ir.Module, f u32, b u32, c calls, path u32, plen u32, flags i64) (u32, u32) {
+	room := m.Types.InternArray(ir.TyU8, maxPath)
+	buf := op(m, b, ir.Inst{Op: ir.OpAlloca, TypeID: room}, m.Types.InternPtr(room, ir.AddrStack, true))
+	long := m.AddBlock(f, ir.HintNone)
+	copyB := m.AddBlock(f, ir.HintNone)
+	branch(m, b, m.EmitCmp(b, ir.CmpULt, plen, num(m, b, i64(maxPath))), copyB, long)
+	m.EmitRet(long, num(m, long, -36)) // ENAMETOOLONG
+	i := slot(m, copyB, num(m, copyB, 0))
+	again := m.AddBlock(f, ir.HintLoopHeader)
+	body := m.AddBlock(f, ir.HintNone)
+	done := m.AddBlock(f, ir.HintLoopExit)
+	jump(m, copyB, again)
+	k := load(m, again, i)
+	branch(m, again, m.EmitCmp(again, ir.CmpULt, k, plen), body, done)
+	ch := op(m, body, ir.Inst{Op: ir.OpLoad, A: at(m, body, path, k), TypeID: ir.TyU8}, ir.TyU8)
+	_ = m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: at(m, body, buf, k), B: ch})
+	store(m, body, i, m.EmitBin(body, ir.BinAdd, ir.TyI64, k, num(m, body, 1)))
+	jump(m, body, again)
+	zero := m.EmitConstInt(done, ir.TyU8, 0)
+	_ = m.Emit(done, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: at(m, done, buf, plen), B: zero})
+	args := [4]u32{num(m, done, -100), word(m, done, buf), num(m, done, flags), num(m, done, 420)} // AT_FDCWD, mode 0644
+	return done, system(m, done, c.openat, args[:])
+}
+
+// files is the code of process.args, file.read and file.write.
+func files(m *ir.Module, f u32, b u32, k u8, c calls) bool {
+	var data u32 = 0
+	var size u32 = 0
+	var fd u32 = 0
+	if k == PrimArgs {
+		name := op(m, b, ir.Inst{Op: ir.OpConstBytes, A: m.Strings.InternStr("/proc/self/cmdline")}, ir.TyRawPtr)
+		n := num(m, b, 18)
+		b, fd = opens(m, f, b, c, name, n, 0)
+		data = m.FuncParamVal(f, 0)
+		size = signed(m, b, m.FuncParamVal(f, 1))
+	} else {
+		var flags i64 = 0 // O_RDONLY
+		if k == PrimFileWrite { flags = 577 } // O_WRONLY | O_CREAT | O_TRUNC
+		size = signed(m, b, m.FuncParamVal(f, 3))
+		b, fd = opens(m, f, b, c, m.FuncParamVal(f, 0), signed(m, b, m.FuncParamVal(f, 1)), flags)
+		data = m.FuncParamVal(f, 2)
+	}
+	bad := m.AddBlock(f, ir.HintNone)
+	good := m.AddBlock(f, ir.HintNone)
+	branch(m, b, m.EmitCmp(b, ir.CmpSLt, fd, num(m, b, 0)), bad, good)
+	m.EmitRet(bad, fd)
+	nr := c.read
+	if k == PrimFileWrite { nr = c.write }
+	done, total := whole(m, f, good, nr, fd, data, size)
+	one := [1]u32{fd}
+	_ = system(m, done, c.close, one[:])
+	m.EmitRet(done, load(m, done, total))
+	return m.InstCount < ir.MaxInsts
 }
 
 // system emits a call of the Linux kernel.

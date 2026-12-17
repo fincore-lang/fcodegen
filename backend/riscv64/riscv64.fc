@@ -1444,6 +1444,10 @@ func (vm *RV64VM) ExecStart(s const *State, maxSteps u32) (i64, bool) {
 
 		if w == 0x00000073 { // ECALL: _start's exit
 			if vm.X[RA7] == 93 || vm.X[RA7] == 94 { return i64(vm.X[RA0]), true }
+			// The files of the model are empty, and a write to one keeps nothing, as in the
+			// interpreters, where a primitive gives 0. openat gives descriptor 3.
+			if vm.X[RA7] == 56 { vm.X[RA0] = 3; continue }
+			if vm.X[RA7] == 57 || ((vm.X[RA7] == 63 || vm.X[RA7] == 64) && vm.X[RA0] == 3) { vm.X[RA0] = 0; continue }
 			if vm.X[RA7] != 64 || vm.X[RA0] > 2 { return 0, false } // only write to the console
 			n := vm.X[RA2]
 			for k := u64(0); k < n && k < u64(VMOutMax); k++ {
