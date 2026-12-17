@@ -131,7 +131,19 @@ func Path(g const *highmir.Graph, root u32, to u32, out []byte) usize {
 		head++
 		for i := u32(1); i < g.NodeCount; i++ {
 			n := g.Nodes[i]
-			if (n.Op != highmir.NCall && n.Op != highmir.NFuncRef && n.Op != highmir.NStart && n.Op != highmir.NDefer) || n.Callee >= g.FuncCount || g.Regions[n.In].Func != f || seen[n.Callee] { continue }
+			if g.Regions[n.In].Func != f { continue }
+			if n.Op == highmir.NVarAddr || n.Op == highmir.NVarGet {
+				// A constant can hold functions, for example a table of methods.
+				for h := u32(0); h < g.FuncCount; h++ {
+					if seen[h] || !g.Holds(n.Imm, h) { continue }
+					seen[h] = true
+					from[h] = f + 1
+					queue[tail] = h
+					tail++
+				}
+				continue
+			}
+			if (n.Op != highmir.NCall && n.Op != highmir.NFuncRef && n.Op != highmir.NStart && n.Op != highmir.NDefer) || n.Callee >= g.FuncCount || seen[n.Callee] { continue }
 			seen[n.Callee] = true
 			from[n.Callee] = f + 1
 			queue[tail] = n.Callee

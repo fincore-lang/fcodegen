@@ -30,6 +30,7 @@ type ProgramPlan struct {
 	Heap  [MaxHeapSites]HeapSite // those without another place
 	HeapN usize
 	Full  bool // the list is not complete
+	Calls highverify.Calls // calls through a value, by the number of targets
 }
 
 func HeapText(why u8) string {
@@ -83,22 +84,30 @@ func ForProgram(g const *highmir.Graph, lay highmir.Layout, root u32, heap bool,
 	o.Sites = 0
 	o.HeapN = 0
 	o.Full = false
-	for id := u32(1); id < g.NodeCount; id++ { if highmir.Allocates(g.Nodes[id].Op) { o.Sites++ } }
-	if o.Sites == 0 { o.Plan.Active = false; return true }
+	o.Calls = highverify.Calls{}
+	indirect := false
+	for id := u32(1); id < g.NodeCount; id++ {
+		if highmir.Allocates(g.Nodes[id].Op) { o.Sites++ }
+		if g.Nodes[id].Op == highmir.NCallInd { indirect = true }
+	}
+	if o.Sites == 0 && !indirect { o.Plan.Active = false; return true }
 	t := highverify.DefaultTarget()
 	t.FrameBytes = 65536
 	t.Heap = true // to learn the reason also when no heap is allowed
 	t.ArenaHead = u32(highmir.ArenaHead)
 	x.OnlyMemory = true
-	if x.Run(g, lay, root, budget) && p.Choose(g, x, root, &t) && p.Write(g, x, &t, &o.Plan) {
+	x.Rel.Start = true // the root of a program is its start
+	if x.Run(g, lay, root, budget) && p.Choose(g, x, root, &t) && p.Write(g, x, &t, &o.Plan) && highverify.Targets(g, x, &o.Plan, &o.Calls) {
 		for i := usize(0); i < p.SiteN; i++ {
 			s := &p.Sites[i]
 			if s.Options[s.Chosen].Place == highmir.PlaceHeap { o.note(s.Node, p.WhyHeap(i)) }
 		}
 		return o.HeapN == 0 || (heap && !o.Full)
 	}
-	// Without an analysis every object needs the heap.
+	// Without an analysis every object needs the heap, and every call through a value goes to its address.
 	o.Plan.Reset()
+	o.Calls = highverify.Calls{}
+	for id := u32(1); id < g.NodeCount; id++ { if g.Nodes[id].Op == highmir.NCallInd { o.Calls.Unknown++ } }
 	for id := u32(1); id < g.NodeCount; id++ {
 		if !highmir.Allocates(g.Nodes[id].Op) { continue }
 		o.note(id, WhyNotAnalysed)

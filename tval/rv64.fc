@@ -177,6 +177,15 @@ func (w *Checker) rvRun(m const *ir.Module, s const *riscv64.State, f u32, pos u
 			for k := usize(0); k < 32; k++ { w.fpr[k] = w.X.Var(); w.boxed[k] = false; if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
 			w.reg[riscv64.RA0] = res
 			w.mem[1] = mem
+		} else if r.Op == 0x67 && r.Rd == riscv64.RRA && src != 0 && m.Insts[src-1].Op == ir.OpCallIndirect {
+			// jalr ra, imm(rs1): a call through the address in rs1.
+			var regs [8]u32
+			for k := usize(0); k < 8; k++ { regs[k] = w.reg[usize(riscv64.RA0)+k] }
+			w.passedTo(m, src, 0, w.X.Bin(TmAdd, w.reg[r.Rs1], w.X.Num(r.Imm)), regs[:], w.reg[riscv64.RSP])
+			res, mem := w.unknown(src-1)
+			for k := usize(0); k < 32; k++ { w.fpr[k] = w.X.Var(); w.boxed[k] = false; if !w.keeps(u8(k)) { w.reg[k] = w.X.Var() } }
+			w.reg[riscv64.RA0] = res
+			w.mem[1] = mem
 		} else if r.Op == 0x73 && src != 0 && m.Insts[src-1].Op == ir.OpSyscall {
 			e := Event{Kind: EvCall, K: sysCall, A: w.mem[1], First: u32(w.argN[1]), Count: 7, Src: src}
 			w.arg(1, w.reg[riscv64.RA7])

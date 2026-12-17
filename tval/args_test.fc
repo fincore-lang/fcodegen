@@ -98,3 +98,24 @@ func TestFarJumps(t *testing.T) {
 	}
 	rv.AlwaysFar = false
 }
+
+// A call through an address: the rule compares the address and the arguments, so a call through
+// another register is found.
+const indirectText = "func @root(%0: u32, %1: u32) -> u32 {\n  %2: u32 = const 3\n  %3: bool = ult %0, %2\n  %4: fn(u32, u32) -> u32 = if %3 {\n    %5: fn(u32, u32) -> u32 = func_ref @add\n    yield %5\n  } else {\n    %6: fn(u32, u32) -> u32 = func_ref @mul\n    yield %6\n  }\n  %7: u32 = call_indirect %4(%0, %1)\n  ret %7\n}\n\nfunc @add(%0: u32, %1: u32) -> u32 {\n  %2: u32 = add.wrap %0, %1\n  ret %2\n}\n\nfunc @mul(%0: u32, %1: u32) -> u32 {\n  %2: u32 = mul.wrap %0, %1\n  ret %2\n}\n"
+
+func TestCallThroughAnAddress(t *testing.T) {
+	if !withMain(indirectText, "root", 5, 11) { t.Error("text"); return }
+	want := evalResult()
+	if !riscv64.CompileModule(&m, &rv) || !x64.CompileModule(&m, &xs, &xl, false) { t.Error("compile"); return }
+	r := tv.CheckRV64(&m, &rv)
+	if !r.OK || r.Open != 0 { say(t, "rv64", &r); return }
+	r = tv.CheckX64(&m, &xs, &xl)
+	if !r.OK || r.Open != 0 { say(t, "x64", &r); return }
+	if rvResult() != want || xResult() != want { differs(t, "call through an address", "", 0, 0, want, rvResult()); return }
+	var found u32 = 0
+	for i := u32(0); i < rv.CodeLen/4 && found == 0; i++ { if p := &rv.Sel[i]; p.Src != 0 && m.Insts[p.Src-1].Op == ir.OpCallIndirect && p.Op == 0x67 && p.Rd == riscv64.RRA { p.Rs1 = riscv64.RA1; found = 1 } }
+	if r := tv.CheckRV64(&m, &rv); found == 0 || r.OK { say(t, "rv64 another address", &r) }
+	found = 0
+	for i := u32(0); i < xs.MInstCount && found == 0; i++ { if p := &xs.MInsts[i]; xs.MSrc[i] != 0 && m.Insts[xs.MSrc[i]-1].Op == ir.OpCallIndirect && p.Op == x64.MOpCallReg { p.SrcR = x64.RCX; found = 1 } }
+	if r := tv.CheckX64(&m, &xs, &xl); found == 0 || r.OK { say(t, "x64 another address", &r) }
+}
