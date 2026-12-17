@@ -1,0 +1,286 @@
+; Orthogonal Windows PE32+ (.exe) binary container emitter (fcodegen/fmt/pe64.fms).
+; Packs .text + .rdata (.rodata + Import Directory + ILT + IAT + Hint/Name tables)
+; into a valid 64-bit Windows PE32+ executable (ImageBase = 0x140000000).
+
+(const @pe64.ImageBase u64 5368709120)
+(const @pe64.SectionAlign u32 4096)
+(const @pe64.FileAlign u32 512)
+(const @pe64.TextRva u32 4096)
+(const @pe64.TextRawOff u32 512)
+(const @pe64.SubsystemGUI u16 2)
+(const @pe64.SubsystemConsole u16 3)
+
+(func @pe64.patchFixups {:params [[s (ptr @x64.State)] [roVaddr u64] [iatSlotRva (slice u32)]] :effects [State]}
+  (let fcnt u32 (load (addr s .FixupCount)))
+  (loop [[i u32 0]]
+    (if (>= i fcnt) (do (break)))
+    (let fx (ptr @x64.Fixup) (addr s .Fixups [i]))
+    (let kind u8 (load (addr fx .Kind)))
+    (let off u32 (load (addr fx .CodeOff)))
+    (let tgt u32 (load (addr fx .Target)))
+    (if (= kind @x64.FixRel32Lbl) (do
+      (let tgtOff u32 (load (addr s .Labels [tgt])))
+      (let nextOff u32 (add.wrap off 4))
+      (let rel u32 (sub.wrap tgtOff nextOff))
+      (store (addr s .Code [off]) (convert.wrap rel))
+      (store (addr s .Code [(add.wrap off 1)]) (convert.wrap (shr rel 8)))
+      (store (addr s .Code [(add.wrap off 2)]) (convert.wrap (shr rel 16)))
+      (store (addr s .Code [(add.wrap off 3)]) (convert.wrap (shr rel 24)))))
+    (if (= kind @x64.FixAbsRo64) (do
+      (let addr64 u64 (add.wrap roVaddr (convert.wrap tgt)))
+      (loop [[b u32 0]]
+        (if (>= b 8) (do (break)))
+        (let shift u32 (mul.wrap b 8))
+        (store (addr s .Code [(add.wrap off b)]) (convert.wrap (shr addr64 shift)))
+        (next (add.wrap b 1)))))
+    (if (= kind @x64.FixGot32) (do
+      (let slotRva u32 (load (addr iatSlotRva [(convert.wrap tgt)])))
+      (let nextRva u32 (add.wrap @pe64.TextRva (add.wrap off 4)))
+      (let rel u32 (sub.wrap slotRva nextRva))
+      (store (addr s .Code [off]) (convert.wrap rel))
+      (store (addr s .Code [(add.wrap off 1)]) (convert.wrap (shr rel 8)))
+      (store (addr s .Code [(add.wrap off 2)]) (convert.wrap (shr rel 16)))
+      (store (addr s .Code [(add.wrap off 3)]) (convert.wrap (shr rel 24)))))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @pe64.WritePE64 {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [subsystem u16] [out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let extCnt u32 (load (addr ctx .ExtCount)))
+  (let codeLen u32 (load (addr s .CodeLen)))
+  (let roLen u32 (load (addr s .RoLen)))
+
+  ; Group extern symbols by unique DLL name (StrPool ID)
+  (let dllStrIds (slice u32) (new_slice 64 64))
+  (let dllSymCnt (slice u32) (new_slice 64 64))
+  (let extDllIdx (slice u32) (new_slice 256 256))
+  (let dllCntBox (slice u32) (new_slice 1 1))
+  (store (addr dllCntBox [0]) 0)
+  (loop [[ei u32 0]]
+    (if (>= ei extCnt) (do (break)))
+    (let fid u32 (load (addr ctx .ExtFuncId [ei])))
+    (let libId u32 (load (addr m .Funcs [fid] .ExtLibStr)))
+    (let dcnt u32 (load (addr dllCntBox [0])))
+    (let found u32
+      (loop [[di u32 0]]
+        (if (>= di dcnt) (do (break dcnt)))
+        (if (= (load (addr dllStrIds [(convert.wrap di)])) libId) (do (break di)))
+        (next (add.wrap di 1))))
+    (if (= found dcnt) (do
+      (if (< dcnt 64) (do
+        (store (addr dllStrIds [(convert.wrap dcnt)]) libId)
+        (store (addr dllSymCnt [(convert.wrap dcnt)]) 0)
+        (store (addr dllCntBox [0]) (add.wrap dcnt 1))))))
+    (store (addr extDllIdx [(convert.wrap ei)]) found)
+    (let prevC u32 (load (addr dllSymCnt [(convert.wrap found)])))
+    (store (addr dllSymCnt [(convert.wrap found)]) (add.wrap prevC 1))
+    (next (add.wrap ei 1)))
+
+  (let dllCnt u32 (load (addr dllCntBox [0])))
+  (let textRawSz u32 (call @ir.alignUp (if (= codeLen 0) (do (yield 16)) (do (yield codeLen))) @pe64.FileAlign))
+  (let textVirtEnd u32 (add.wrap @pe64.TextRva (if (= codeLen 0) (do (yield 16)) (do (yield codeLen)))))
+  (let rdataRva u32 (call @ir.alignUp textVirtEnd @pe64.SectionAlign))
+  (let rdataRawOff u32 (add.wrap @pe64.TextRawOff textRawSz))
+
+  ; Build .rdata layout (offsets relative to rdataRva):
+  ; [0..roLen]: .rodata
+  ; [impDirOff]: Import Directory Table ((dllCnt + 1) * 20 bytes)
+  ; [iltOff]: ILT entries (sum(symCnt + 1) * 8 bytes)
+  ; [iatOff]: IAT entries (sum(symCnt + 1) * 8 bytes)
+  ; [hnOff]: Hint/Name entries + DLL name strings
+  (let impDirOff u32 (call @ir.alignUp roLen 8))
+  (let impDirSz u32 (if (> dllCnt 0) (do (yield (mul.wrap (add.wrap dllCnt 1) 20))) (do (yield 0))))
+  (let iltBaseOff u32 (call @ir.alignUp (add.wrap impDirOff impDirSz) 8))
+  (let totalThunkSlots u32 (add.wrap extCnt dllCnt))
+  (let thunksBytes u32 (mul.wrap totalThunkSlots 8))
+  (let iatBaseOff u32 (add.wrap iltBaseOff thunksBytes))
+  (let hnStartOff u32 (add.wrap iatBaseOff thunksBytes))
+
+  ; Compute per-DLL ILT/IAT offsets and per-extern IAT slot RVA & Hint/Name RVA
+  (let dllIltOff (slice u32) (new_slice 64 64))
+  (let dllIatOff (slice u32) (new_slice 64 64))
+  (let dllNameOff (slice u32) (new_slice 64 64))
+  (let extHnOff (slice u32) (new_slice 256 256))
+  (let iatSlotRva (slice u32) (new_slice 256 256))
+  (let cursors (slice u32) (new_slice 2 2))
+  (store (addr cursors [0]) 0)
+  (store (addr cursors [1]) hnStartOff)
+  (loop [[di u32 0]]
+    (if (>= di dllCnt) (do (break)))
+    (let slotBase u32 (load (addr cursors [0])))
+    (store (addr dllIltOff [(convert.wrap di)]) (add.wrap iltBaseOff (mul.wrap slotBase 8)))
+    (store (addr dllIatOff [(convert.wrap di)]) (add.wrap iatBaseOff (mul.wrap slotBase 8)))
+    ; Assign Hint/Name offsets for every extern belonging to DLL di
+    (let symSlotBox (slice u32) (new_slice 1 1))
+    (store (addr symSlotBox [0]) slotBase)
+    (loop [[ei u32 0]]
+      (if (>= ei extCnt) (do (break)))
+      (if (= (load (addr extDllIdx [(convert.wrap ei)])) di) (do
+        (let sSlot u32 (load (addr symSlotBox [0])))
+        (store (addr iatSlotRva [(convert.wrap ei)]) (add.wrap rdataRva (add.wrap iatBaseOff (mul.wrap sSlot 8))))
+        (let fid u32 (load (addr ctx .ExtFuncId [ei])))
+        (let symSl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr m .Funcs [fid] .ExtSymStr))))
+        (let sn32 u32 (convert.wrap (len symSl)))
+        (let hnCur u32 (call @ir.alignUp (load (addr cursors [1])) 2))
+        (store (addr extHnOff [(convert.wrap ei)]) hnCur)
+        (store (addr cursors [1]) (add.wrap hnCur (add.wrap 2 (add.wrap sn32 1))))
+        (store (addr symSlotBox [0]) (add.wrap sSlot 1))))
+      (next (add.wrap ei 1)))
+    ; Leave 1 null terminator thunk slot for DLL di
+    (store (addr cursors [0]) (add.wrap (load (addr symSlotBox [0])) 1))
+    ; Assign DLL name string offset
+    (let libSl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr dllStrIds [(convert.wrap di)]))))
+    (let ln32 u32 (convert.wrap (len libSl)))
+    (let dnCur u32 (load (addr cursors [1])))
+    (store (addr dllNameOff [(convert.wrap di)]) dnCur)
+    (store (addr cursors [1]) (add.wrap dnCur (add.wrap ln32 1)))
+    (next (add.wrap di 1)))
+
+  (let rdataVirtSz0 u32 (load (addr cursors [1])))
+  (let rdataVirtSz u32 (if (= rdataVirtSz0 0) (do (yield 16)) (do (yield rdataVirtSz0))))
+  (let rdataRawSz u32 (call @ir.alignUp rdataVirtSz @pe64.FileAlign))
+  (let totalSize usize (convert.wrap (add.wrap rdataRawOff rdataRawSz)))
+  (if (> totalSize (len out)) (do (ret 0)))
+
+  (let sizeOfImage u32 (call @ir.alignUp (add.wrap rdataRva rdataVirtSz) @pe64.SectionAlign))
+  (let roVaddr u64 (add.wrap @pe64.ImageBase (convert.wrap rdataRva)))
+  (call @pe64.patchFixups s roVaddr iatSlotRva)
+
+  ; Zero output buffer
+  (loop [[i usize 0]]
+    (if (>= i totalSize) (do (break)))
+    (store (addr out [i]) 0)
+    (next (add.wrap i 1)))
+
+  ; 1. DOS Header: "MZ", e_lfanew (0x3C) = 0x80 (128)
+  (call @x64.put1 out 0 77)
+  (call @x64.put1 out 1 90)
+  (call @x64.put4 out 60 128)
+
+  ; 2. PE Signature at 0x80: "PE\0\0"
+  (call @x64.put1 out 128 80)
+  (call @x64.put1 out 129 69)
+  (call @x64.put1 out 130 0)
+  (call @x64.put1 out 131 0)
+
+  ; 3. COFF File Header at 0x84 (20 bytes)
+  (call @x64.put2 out 132 34404)
+  (call @x64.put2 out 134 2)
+  (call @x64.put2 out 148 240)
+  (call @x64.put2 out 150 34)
+
+  ; 4. Optional Header PE32+ at 0x98 (152, size 240 bytes)
+  (call @x64.put2 out 152 523)
+  (call @x64.put1 out 154 1)
+  (call @x64.put4 out 156 textRawSz)
+  (call @x64.put4 out 160 rdataRawSz)
+  (call @x64.put4 out 168 @pe64.TextRva)
+  (call @x64.put4 out 172 @pe64.TextRva)
+  (call @x64.put8 out 176 @pe64.ImageBase)
+  (call @x64.put4 out 184 @pe64.SectionAlign)
+  (call @x64.put4 out 188 @pe64.FileAlign)
+  (call @x64.put2 out 192 6)
+  (call @x64.put2 out 200 6)
+  (call @x64.put4 out 208 sizeOfImage)
+  (call @x64.put4 out 212 @pe64.TextRawOff)
+  (call @x64.put2 out 220 subsystem)
+  ; DllCharacteristics = NX_COMPAT (0x0100, fixed ImageBase 0x140000000)
+  (call @x64.put2 out 222 256)
+  (call @x64.put8 out 224 1048576)
+  (call @x64.put8 out 232 65536)
+  (call @x64.put8 out 240 1048576)
+  (call @x64.put8 out 248 4096)
+  (call @x64.put4 out 260 16)
+  ; Data Directory #1: Import Table (offset 152 + 112 + 8 = 272)
+  (if (> dllCnt 0) (do
+    (call @x64.put4 out 272 (add.wrap rdataRva impDirOff))
+    (call @x64.put4 out 276 impDirSz)
+    ; Data Directory #12: IAT (offset 152 + 112 + 96 = 360)
+    (call @x64.put4 out 360 (add.wrap rdataRva iatBaseOff))
+    (call @x64.put4 out 364 thunksBytes)))
+
+  ; 5. Section Headers at 0x188 (392): .text (40B) and .rdata (40B)
+  ; Section 0: ".text"
+  (call @x64.put1 out 392 46)
+  (call @x64.put1 out 393 116)
+  (call @x64.put1 out 394 101)
+  (call @x64.put1 out 395 120)
+  (call @x64.put1 out 396 116)
+  (call @x64.put4 out 400 codeLen)
+  (call @x64.put4 out 404 @pe64.TextRva)
+  (call @x64.put4 out 408 textRawSz)
+  (call @x64.put4 out 412 @pe64.TextRawOff)
+  (call @x64.put4 out 428 1610612768)
+
+  ; Section 1: ".rdata" (R+W initialized data so Windows loader can patch IAT)
+  (call @x64.put1 out 432 46)
+  (call @x64.put1 out 433 114)
+  (call @x64.put1 out 434 100)
+  (call @x64.put1 out 435 97)
+  (call @x64.put1 out 436 116)
+  (call @x64.put1 out 437 97)
+  (call @x64.put4 out 440 rdataVirtSz)
+  (call @x64.put4 out 444 rdataRva)
+  (call @x64.put4 out 448 rdataRawSz)
+  (call @x64.put4 out 452 rdataRawOff)
+  (call @x64.put4 out 468 3221225536)
+
+  ; 6. Copy .text
+  (let cs usize (convert.wrap @pe64.TextRawOff))
+  (loop [[i u32 0]]
+    (if (>= i codeLen) (do (break)))
+    (store (addr out [(add.wrap cs (convert.wrap i))]) (load (addr s .Code [i])))
+    (next (add.wrap i 1)))
+
+  ; 7. Copy .rodata into start of .rdata
+  (let rBase usize (convert.wrap rdataRawOff))
+  (loop [[i u32 0]]
+    (if (>= i roLen) (do (break)))
+    (store (addr out [(add.wrap rBase (convert.wrap i))]) (load (addr s .RoBuf [i])))
+    (next (add.wrap i 1)))
+
+  ; 8. Emit Import Directory Table, ILT, IAT, Hint/Name entries, and DLL names
+  (let impBase usize (add.wrap rBase (convert.wrap impDirOff)))
+  (loop [[di u32 0]]
+    (if (>= di dllCnt) (do (break)))
+    (let dU usize (convert.wrap di))
+    (let descOff usize (add.wrap impBase (mul.wrap dU 20)))
+    (let iltOff u32 (load (addr dllIltOff [dU])))
+    (let iatOff u32 (load (addr dllIatOff [dU])))
+    (let dnOff u32 (load (addr dllNameOff [dU])))
+    (call @x64.put4 out descOff (add.wrap rdataRva iltOff))
+    (call @x64.put4 out (add.wrap descOff 12) (add.wrap rdataRva dnOff))
+    (call @x64.put4 out (add.wrap descOff 16) (add.wrap rdataRva iatOff))
+    ; Write DLL name string
+    (let libSl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr dllStrIds [dU]))))
+    (let ln usize (len libSl))
+    (let dnFile usize (add.wrap rBase (convert.wrap dnOff)))
+    (loop [[k usize 0]]
+      (if (>= k ln) (do (break)))
+      (store (addr out [(add.wrap dnFile k)]) (load (addr libSl [k])))
+      (next (add.wrap k 1)))
+    ; Write ILT, IAT, and Hint/Name entries for every extern in DLL di
+    (let sCurBox (slice u32) (new_slice 1 1))
+    (store (addr sCurBox [0]) 0)
+    (loop [[ei u32 0]]
+      (if (>= ei extCnt) (do (break)))
+      (if (= (load (addr extDllIdx [(convert.wrap ei)])) di) (do
+        (let si u32 (load (addr sCurBox [0])))
+        (let siU usize (convert.wrap si))
+        (let hnOff u32 (load (addr extHnOff [(convert.wrap ei)])))
+        (let hnRva u64 (convert.wrap (add.wrap rdataRva hnOff)))
+        (call @x64.put8 out (add.wrap (add.wrap rBase (convert.wrap iltOff)) (mul.wrap siU 8)) hnRva)
+        (call @x64.put8 out (add.wrap (add.wrap rBase (convert.wrap iatOff)) (mul.wrap siU 8)) hnRva)
+        ; Hint = 0 (2 bytes), then ASCII symbol name
+        (let fid u32 (load (addr ctx .ExtFuncId [ei])))
+        (let symSl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr m .Funcs [fid] .ExtSymStr))))
+        (let sn usize (len symSl))
+        (let hnFile usize (add.wrap (add.wrap rBase (convert.wrap hnOff)) 2))
+        (loop [[k usize 0]]
+          (if (>= k sn) (do (break)))
+          (store (addr out [(add.wrap hnFile k)]) (load (addr symSl [k])))
+          (next (add.wrap k 1)))
+        (store (addr sCurBox [0]) (add.wrap si 1))))
+      (next (add.wrap ei 1)))
+    (next (add.wrap di 1)))
+
+  (ret totalSize))

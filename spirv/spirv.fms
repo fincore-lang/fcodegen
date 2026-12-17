@@ -1,0 +1,594 @@
+; Self-hosted SPIR-V 1.3 binary emitter for Vulkan 1.1+ shaders.
+; Pure .fms functions remain target-agnostic; shader stage is selected externally.
+
+(const @spirv.Magic u32 119734787)
+(const @spirv.Version13 u32 66304)
+(const @spirv.GeneratorMagic u32 4607315)
+(const @spirv.MaxWords usize 4096)
+
+; Execution models
+(const @spirv.ExecVertex u32 0)
+(const @spirv.ExecFragment u32 4)
+(const @spirv.ExecGLCompute u32 5)
+
+; Storage classes
+(const @spirv.SCInput u32 1)
+(const @spirv.SCOutput u32 3)
+(const @spirv.SCPushConstant u32 9)
+
+; Decorations
+(const @spirv.DecBlock u32 2)
+(const @spirv.DecBuiltIn u32 11)
+(const @spirv.DecLocation u32 30)
+(const @spirv.DecOffset u32 35)
+
+; BuiltIns
+(const @spirv.BuiltInPosition u32 0)
+(const @spirv.BuiltInVertexIndex u32 42)
+
+; Core SPIR-V opcodes
+(const @spirv.OpExtInstImport u32 11)
+(const @spirv.OpMemoryModel u32 14)
+(const @spirv.OpEntryPoint u32 15)
+(const @spirv.OpExecutionMode u32 16)
+(const @spirv.OpCapability u32 17)
+(const @spirv.OpTypeVoid u32 19)
+(const @spirv.OpTypeBool u32 20)
+(const @spirv.OpTypeInt u32 21)
+(const @spirv.OpTypeFloat u32 22)
+(const @spirv.OpTypeVector u32 23)
+(const @spirv.OpTypeStruct u32 30)
+(const @spirv.OpTypePointer u32 32)
+(const @spirv.OpTypeFunction u32 33)
+(const @spirv.OpConstant u32 43)
+(const @spirv.OpFunction u32 54)
+(const @spirv.OpFunctionParameter u32 55)
+(const @spirv.OpFunctionEnd u32 56)
+(const @spirv.OpVariable u32 59)
+(const @spirv.OpLoad u32 61)
+(const @spirv.OpStore u32 62)
+(const @spirv.OpAccessChain u32 65)
+(const @spirv.OpDecorate u32 71)
+(const @spirv.OpMemberDecorate u32 72)
+(const @spirv.OpCompositeConstruct u32 80)
+(const @spirv.OpCompositeExtract u32 81)
+(const @spirv.OpFAdd u32 129)
+(const @spirv.OpFSub u32 131)
+(const @spirv.OpFMul u32 133)
+(const @spirv.OpFDiv u32 136)
+(const @spirv.OpVectorTimesScalar u32 142)
+(const @spirv.OpLogicalOr u32 166)
+(const @spirv.OpSelect u32 169)
+(const @spirv.OpIEqual u32 170)
+(const @spirv.OpFOrdLessThan u32 184)
+(const @spirv.OpFOrdGreaterThan u32 186)
+(const @spirv.OpLabel u32 248)
+(const @spirv.OpReturn u32 253)
+(const @spirv.OpReturnValue u32 254)
+
+(type @spirv.Buf (struct
+  [Words (array u32 @spirv.MaxWords)]
+  [Count u32]
+  [NextId u32]))
+
+(func @spirv.Buf.Reset {:params [[b (ptr @spirv.Buf)]] :effects [State]}
+  (store (addr b .Count) 5)
+  (store (addr b .NextId) 1)
+  (ret))
+
+(func @spirv.Buf.NewId {:params [[b (ptr @spirv.Buf)]] :ret u32 :effects [State]}
+  (let id u32 (load (addr b .NextId)))
+  (store (addr b .NextId) (add.wrap id 1))
+  (ret id))
+
+(func @spirv.Buf.Put {:params [[b (ptr @spirv.Buf)] [w u32]] :effects [State]}
+  (let c u32 (load (addr b .Count)))
+  (if (< (convert.wrap c) @spirv.MaxWords) (do
+    (store (addr b .Words [c]) w)
+    (store (addr b .Count) (add.wrap c 1))))
+  (ret))
+
+(func @spirv.Buf.Op {:params [[b (ptr @spirv.Buf)] [op u32] [nWords u32]] :effects [State]}
+  (call @spirv.Buf.Put b (bit_or (shl nWords 16) op))
+  (ret))
+
+(func @spirv.Buf.Op1 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 2)
+  (call @spirv.Buf.Put b a)
+  (ret))
+
+(func @spirv.Buf.Op2 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32] [c u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 3)
+  (call @spirv.Buf.Put b a)
+  (call @spirv.Buf.Put b c)
+  (ret))
+
+(func @spirv.Buf.Op3 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32] [c u32] [d u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 4)
+  (call @spirv.Buf.Put b a)
+  (call @spirv.Buf.Put b c)
+  (call @spirv.Buf.Put b d)
+  (ret))
+
+(func @spirv.Buf.Op4 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32] [c u32] [d u32] [e u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 5)
+  (call @spirv.Buf.Put b a)
+  (call @spirv.Buf.Put b c)
+  (call @spirv.Buf.Put b d)
+  (call @spirv.Buf.Put b e)
+  (ret))
+
+(func @spirv.Buf.Op5 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32] [c u32] [d u32] [e u32] [f u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 6)
+  (call @spirv.Buf.Put b a)
+  (call @spirv.Buf.Put b c)
+  (call @spirv.Buf.Put b d)
+  (call @spirv.Buf.Put b e)
+  (call @spirv.Buf.Put b f)
+  (ret))
+
+(func @spirv.Buf.Op6 {:params [[b (ptr @spirv.Buf)] [op u32] [a u32] [c u32] [d u32] [e u32] [f u32] [g u32]] :effects [State]}
+  (call @spirv.Buf.Op b op 7)
+  (call @spirv.Buf.Put b a)
+  (call @spirv.Buf.Put b c)
+  (call @spirv.Buf.Put b d)
+  (call @spirv.Buf.Put b e)
+  (call @spirv.Buf.Put b f)
+  (call @spirv.Buf.Put b g)
+  (ret))
+
+(func @spirv.Buf.Finish {:params [[b (ptr @spirv.Buf)] [out (slice u8)]] :ret usize :effects [State]}
+  (let cnt u32 (load (addr b .Count)))
+  (let nBytes usize (mul.wrap (convert.wrap cnt) 4))
+  (if (> nBytes (len out)) (do (ret 0)))
+  (store (addr b .Words [0]) @spirv.Magic)
+  (store (addr b .Words [1]) @spirv.Version13)
+  (store (addr b .Words [2]) @spirv.GeneratorMagic)
+  (store (addr b .Words [3]) (load (addr b .NextId)))
+  (store (addr b .Words [4]) 0)
+  (loop [[i u32 0]]
+    (if (>= i cnt) (do (break)))
+    (let w u32 (load (addr b .Words [i])))
+    (let off usize (mul.wrap (convert.wrap i) 4))
+    (store (addr out [off]) (convert.wrap w))
+    (store (addr out [(add.wrap off 1)]) (convert.wrap (shr w 8)))
+    (store (addr out [(add.wrap off 2)]) (convert.wrap (shr w 16)))
+    (store (addr out [(add.wrap off 3)]) (convert.wrap (shr w 24)))
+    (next (add.wrap i 1)))
+  (ret nBytes))
+
+; Emit a complete, spirv-val clean SPIR-V 1.3 Vertex Shader for 2D quads (Tetris cells & UI).
+; PushConstant layout (32 bytes): { x, y, w, h, r, g, b, a : f32 }
+; Outputs: gl_Position (BuiltIn Position), Location 0 v_color (vec4), Location 1 v_uv (vec2).
+(func @spirv.EmitQuadVert {:params [[out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let b (ptr @spirv.Buf) (new))
+  (call @spirv.Buf.Reset b)
+
+  ; Allocate IDs up front
+  (let idMain u32 (call @spirv.Buf.NewId b))
+  (let idVoid u32 (call @spirv.Buf.NewId b))
+  (let idFnVoid u32 (call @spirv.Buf.NewId b))
+  (let idBool u32 (call @spirv.Buf.NewId b))
+  (let idI32 u32 (call @spirv.Buf.NewId b))
+  (let idF32 u32 (call @spirv.Buf.NewId b))
+  (let idVec2 u32 (call @spirv.Buf.NewId b))
+  (let idVec4 u32 (call @spirv.Buf.NewId b))
+  (let idPCStruct u32 (call @spirv.Buf.NewId b))
+  (let idPtrPC u32 (call @spirv.Buf.NewId b))
+  (let idPtrPCF32 u32 (call @spirv.Buf.NewId b))
+  (let idPtrInI32 u32 (call @spirv.Buf.NewId b))
+  (let idPtrOutVec4 u32 (call @spirv.Buf.NewId b))
+  (let idPtrOutVec2 u32 (call @spirv.Buf.NewId b))
+  (let idVarPC u32 (call @spirv.Buf.NewId b))
+  (let idVarVertIdx u32 (call @spirv.Buf.NewId b))
+  (let idVarPos u32 (call @spirv.Buf.NewId b))
+  (let idVarColor u32 (call @spirv.Buf.NewId b))
+  (let idVarUV u32 (call @spirv.Buf.NewId b))
+
+  ; Constants
+  (let idI0 u32 (call @spirv.Buf.NewId b))
+  (let idI1 u32 (call @spirv.Buf.NewId b))
+  (let idI2 u32 (call @spirv.Buf.NewId b))
+  (let idI3 u32 (call @spirv.Buf.NewId b))
+  (let idI4 u32 (call @spirv.Buf.NewId b))
+  (let idI5 u32 (call @spirv.Buf.NewId b))
+  (let idI6 u32 (call @spirv.Buf.NewId b))
+  (let idI7 u32 (call @spirv.Buf.NewId b))
+  (let idF0 u32 (call @spirv.Buf.NewId b))
+  (let idF1 u32 (call @spirv.Buf.NewId b))
+
+  ; 1. Capability & MemoryModel
+  (call @spirv.Buf.Op1 b @spirv.OpCapability 1)
+  (call @spirv.Buf.Op2 b @spirv.OpMemoryModel 0 1)
+
+  ; 2. OpEntryPoint Vertex %main "main" %gl_VertexIndex %gl_Position %v_color %v_uv
+  ; "main\0" = 0x006E6961 ('m'=109, 'a'=97, 'i'=105, 'n'=110 -> 1 word + 1 NUL word = 2 words!)
+  (call @spirv.Buf.Op b @spirv.OpEntryPoint 9)
+  (call @spirv.Buf.Put b @spirv.ExecVertex)
+  (call @spirv.Buf.Put b idMain)
+  (call @spirv.Buf.Put b 1852400000)
+  (call @spirv.Buf.Put b 0)
+  (call @spirv.Buf.Put b idVarVertIdx)
+  (call @spirv.Buf.Put b idVarPos)
+  (call @spirv.Buf.Put b idVarColor)
+  (call @spirv.Buf.Put b idVarUV)
+  ; Fix "main" word: 'm'(0x6d) | 'a'(0x61)<<8 | 'i'(0x69)<<16 | 'n'(0x6e)<<24 = 0x6e69616d = 1852400000 - 27? Let's compute exact!
+  ; 109 + 97*256 + 105*65536 + 110*16777216 = 1852400000 - 27? No: 109+24832+6881280+1845493760 = 1852399981!
+  (store (addr b .Words [(sub.wrap (load (addr b .Count)) 6)]) 1852399981)
+
+  ; 3. Decorations
+  (call @spirv.Buf.Op2 b @spirv.OpDecorate idPCStruct @spirv.DecBlock)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 0 @spirv.DecOffset 0)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 1 @spirv.DecOffset 4)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 2 @spirv.DecOffset 8)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 3 @spirv.DecOffset 12)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 4 @spirv.DecOffset 16)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 5 @spirv.DecOffset 20)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 6 @spirv.DecOffset 24)
+  (call @spirv.Buf.Op4 b @spirv.OpMemberDecorate idPCStruct 7 @spirv.DecOffset 28)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarVertIdx @spirv.DecBuiltIn @spirv.BuiltInVertexIndex)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarPos @spirv.DecBuiltIn @spirv.BuiltInPosition)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarColor @spirv.DecLocation 0)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarUV @spirv.DecLocation 1)
+
+  ; 4. Types & Constants
+  (call @spirv.Buf.Op1 b @spirv.OpTypeVoid idVoid)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFunction idFnVoid idVoid)
+  (call @spirv.Buf.Op1 b @spirv.OpTypeBool idBool)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeInt idI32 32 1)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFloat idF32 32)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeVector idVec2 idF32 2)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeVector idVec4 idF32 4)
+  ; PushConstant struct with 8 f32 fields
+  (call @spirv.Buf.Op b @spirv.OpTypeStruct 10)
+  (call @spirv.Buf.Put b idPCStruct)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Put b idF32)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrPC @spirv.SCPushConstant idPCStruct)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrPCF32 @spirv.SCPushConstant idF32)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrInI32 @spirv.SCInput idI32)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrOutVec4 @spirv.SCOutput idVec4)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrOutVec2 @spirv.SCOutput idVec2)
+
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI0 0)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI1 1)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI2 2)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI3 3)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI4 4)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI5 5)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI6 6)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idI32 idI7 7)
+  ; 0.0f = 0x00000000, 1.0f = 0x3F800000 = 1065353216
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idF0 0)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idF1 1065353216)
+
+  ; 5. Global Variables
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrPC idVarPC @spirv.SCPushConstant)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrInI32 idVarVertIdx @spirv.SCInput)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrOutVec4 idVarPos @spirv.SCOutput)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrOutVec4 idVarColor @spirv.SCOutput)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrOutVec2 idVarUV @spirv.SCOutput)
+
+  ; 6. Function main()
+  (call @spirv.Buf.Op4 b @spirv.OpFunction idVoid idMain 0 idFnVoid)
+  (let lbl0 u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op1 b @spirv.OpLabel lbl0)
+
+  ; Load VertexIndex and compute quad corner (u, v) for 6 vertices:
+  ; 0:(0,0), 1:(1,0), 2:(1,1), 3:(0,0), 4:(1,1), 5:(0,1)
+  (let vi u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idI32 vi idVarVertIdx)
+  (let eq1 u32 (call @spirv.Buf.NewId b))
+  (let eq2 u32 (call @spirv.Buf.NewId b))
+  (let eq4 u32 (call @spirv.Buf.NewId b))
+  (let eq5 u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpIEqual idBool eq1 vi idI1)
+  (call @spirv.Buf.Op4 b @spirv.OpIEqual idBool eq2 vi idI2)
+  (call @spirv.Buf.Op4 b @spirv.OpIEqual idBool eq4 vi idI4)
+  (call @spirv.Buf.Op4 b @spirv.OpIEqual idBool eq5 vi idI5)
+  (let u12 u32 (call @spirv.Buf.NewId b))
+  (let isU u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool u12 eq1 eq2)
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool isU u12 eq4)
+  (let v24 u32 (call @spirv.Buf.NewId b))
+  (let isV u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool v24 eq2 eq4)
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool isV v24 eq5)
+  (let uF u32 (call @spirv.Buf.NewId b))
+  (let vF u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 uF isU idF1 idF0)
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 vF isV idF1 idF0)
+
+  ; Load push constants x, y, w, h, r, g, b, a
+  (let pxPtr u32 (call @spirv.Buf.NewId b)) (let px u32 (call @spirv.Buf.NewId b))
+  (let pyPtr u32 (call @spirv.Buf.NewId b)) (let py u32 (call @spirv.Buf.NewId b))
+  (let pwPtr u32 (call @spirv.Buf.NewId b)) (let pw u32 (call @spirv.Buf.NewId b))
+  (let phPtr u32 (call @spirv.Buf.NewId b)) (let ph u32 (call @spirv.Buf.NewId b))
+  (let prPtr u32 (call @spirv.Buf.NewId b)) (let pr u32 (call @spirv.Buf.NewId b))
+  (let pgPtr u32 (call @spirv.Buf.NewId b)) (let pg u32 (call @spirv.Buf.NewId b))
+  (let pbPtr u32 (call @spirv.Buf.NewId b)) (let pb u32 (call @spirv.Buf.NewId b))
+  (let paPtr u32 (call @spirv.Buf.NewId b)) (let pa u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 pxPtr idVarPC idI0)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 px pxPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 pyPtr idVarPC idI1)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 py pyPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 pwPtr idVarPC idI2)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 pw pwPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 phPtr idVarPC idI3)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 ph phPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 prPtr idVarPC idI4)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 pr prPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 pgPtr idVarPC idI5)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 pg pgPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 pbPtr idVarPC idI6)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 pb pbPtr)
+  (call @spirv.Buf.Op4 b @spirv.OpAccessChain idPtrPCF32 paPtr idVarPC idI7)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idF32 pa paPtr)
+
+  ; posX = px + uF * pw; posY = py + vF * ph
+  (let uw u32 (call @spirv.Buf.NewId b))
+  (let vh u32 (call @spirv.Buf.NewId b))
+  (let posX u32 (call @spirv.Buf.NewId b))
+  (let posY u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpFMul idF32 uw uF pw)
+  (call @spirv.Buf.Op4 b @spirv.OpFMul idF32 vh vF ph)
+  (call @spirv.Buf.Op4 b @spirv.OpFAdd idF32 posX px uw)
+  (call @spirv.Buf.Op4 b @spirv.OpFAdd idF32 posY py vh)
+
+  ; Store outputs
+  (let posVec u32 (call @spirv.Buf.NewId b))
+  (let colVec u32 (call @spirv.Buf.NewId b))
+  (let uvVec u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op6 b @spirv.OpCompositeConstruct idVec4 posVec posX posY idF0 idF1)
+  (call @spirv.Buf.Op6 b @spirv.OpCompositeConstruct idVec4 colVec pr pg pb pa)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeConstruct idVec2 uvVec uF vF)
+  (call @spirv.Buf.Op2 b @spirv.OpStore idVarPos posVec)
+  (call @spirv.Buf.Op2 b @spirv.OpStore idVarColor colVec)
+  (call @spirv.Buf.Op2 b @spirv.OpStore idVarUV uvVec)
+
+  (call @spirv.Buf.Op b @spirv.OpReturn 1)
+  (call @spirv.Buf.Op b @spirv.OpFunctionEnd 1)
+
+  (ret (call @spirv.Buf.Finish b out)))
+
+; Emit a complete, spirv-val clean SPIR-V 1.3 Fragment Shader for beveled 2D quads.
+; Inputs: Location 0 v_color (vec4), Location 1 v_uv (vec2).
+; Output: Location 0 out_color (vec4).
+(func @spirv.EmitQuadFrag {:params [[out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let b (ptr @spirv.Buf) (new))
+  (call @spirv.Buf.Reset b)
+
+  (let idMain u32 (call @spirv.Buf.NewId b))
+  (let idVoid u32 (call @spirv.Buf.NewId b))
+  (let idFnVoid u32 (call @spirv.Buf.NewId b))
+  (let idBool u32 (call @spirv.Buf.NewId b))
+  (let idF32 u32 (call @spirv.Buf.NewId b))
+  (let idVec2 u32 (call @spirv.Buf.NewId b))
+  (let idVec3 u32 (call @spirv.Buf.NewId b))
+  (let idVec4 u32 (call @spirv.Buf.NewId b))
+  (let idPtrInVec4 u32 (call @spirv.Buf.NewId b))
+  (let idPtrInVec2 u32 (call @spirv.Buf.NewId b))
+  (let idPtrOutVec4 u32 (call @spirv.Buf.NewId b))
+  (let idVarInColor u32 (call @spirv.Buf.NewId b))
+  (let idVarInUV u32 (call @spirv.Buf.NewId b))
+  (let idVarOutColor u32 (call @spirv.Buf.NewId b))
+  (let idLo u32 (call @spirv.Buf.NewId b))
+  (let idHi u32 (call @spirv.Buf.NewId b))
+  (let idBright u32 (call @spirv.Buf.NewId b))
+  (let idDark u32 (call @spirv.Buf.NewId b))
+  (let idOne u32 (call @spirv.Buf.NewId b))
+
+  ; 1. Capability & MemoryModel
+  (call @spirv.Buf.Op1 b @spirv.OpCapability 1)
+  (call @spirv.Buf.Op2 b @spirv.OpMemoryModel 0 1)
+
+  ; 2. OpEntryPoint Fragment %main "main" %in_color %in_uv %out_color
+  (call @spirv.Buf.Op b @spirv.OpEntryPoint 8)
+  (call @spirv.Buf.Put b @spirv.ExecFragment)
+  (call @spirv.Buf.Put b idMain)
+  (call @spirv.Buf.Put b 1852399981)
+  (call @spirv.Buf.Put b 0)
+  (call @spirv.Buf.Put b idVarInColor)
+  (call @spirv.Buf.Put b idVarInUV)
+  (call @spirv.Buf.Put b idVarOutColor)
+
+  ; 3. OpExecutionMode %main OriginUpperLeft (7)
+  (call @spirv.Buf.Op2 b @spirv.OpExecutionMode idMain 7)
+
+  ; 4. Decorations
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarInColor @spirv.DecLocation 0)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarInUV @spirv.DecLocation 1)
+  (call @spirv.Buf.Op3 b @spirv.OpDecorate idVarOutColor @spirv.DecLocation 0)
+
+  ; 5. Types & Constants
+  (call @spirv.Buf.Op1 b @spirv.OpTypeVoid idVoid)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFunction idFnVoid idVoid)
+  (call @spirv.Buf.Op1 b @spirv.OpTypeBool idBool)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFloat idF32 32)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeVector idVec2 idF32 2)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeVector idVec3 idF32 3)
+  (call @spirv.Buf.Op3 b @spirv.OpTypeVector idVec4 idF32 4)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrInVec4 @spirv.SCInput idVec4)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrInVec2 @spirv.SCInput idVec2)
+  (call @spirv.Buf.Op3 b @spirv.OpTypePointer idPtrOutVec4 @spirv.SCOutput idVec4)
+
+  ; 0.08f = 0x3DA3D70A = 1034147594; 0.92f = 0x3F6B851F = 1064011039
+  ; 1.25f = 0x3FA00000 = 1067450368; 0.65f = 0x3F266666 = 1059481190; 1.0f = 1065353216
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idLo 1034147594)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idHi 1064011039)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idBright 1067450368)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idDark 1059481190)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idOne 1065353216)
+
+  ; 6. Global Variables
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrInVec4 idVarInColor @spirv.SCInput)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrInVec2 idVarInUV @spirv.SCInput)
+  (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrOutVec4 idVarOutColor @spirv.SCOutput)
+
+  ; 7. Function main()
+  (call @spirv.Buf.Op4 b @spirv.OpFunction idVoid idMain 0 idFnVoid)
+  (let lbl0 u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op1 b @spirv.OpLabel lbl0)
+
+  (let col u32 (call @spirv.Buf.NewId b))
+  (let uv u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idVec4 col idVarInColor)
+  (call @spirv.Buf.Op3 b @spirv.OpLoad idVec2 uv idVarInUV)
+
+  (let ux u32 (call @spirv.Buf.NewId b))
+  (let uy u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 ux uv 0)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 uy uv 1)
+
+  ; Bevel: top/left (< 0.08) -> *1.25; bottom/right (> 0.92) -> *0.65; else *1.0
+  (let ltX u32 (call @spirv.Buf.NewId b))
+  (let ltY u32 (call @spirv.Buf.NewId b))
+  (let isTL u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpFOrdLessThan idBool ltX ux idLo)
+  (call @spirv.Buf.Op4 b @spirv.OpFOrdLessThan idBool ltY uy idLo)
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool isTL ltX ltY)
+
+  (let gtX u32 (call @spirv.Buf.NewId b))
+  (let gtY u32 (call @spirv.Buf.NewId b))
+  (let isBR u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpFOrdGreaterThan idBool gtX ux idHi)
+  (call @spirv.Buf.Op4 b @spirv.OpFOrdGreaterThan idBool gtY uy idHi)
+  (call @spirv.Buf.Op4 b @spirv.OpLogicalOr idBool isBR gtX gtY)
+
+  (let s1 u32 (call @spirv.Buf.NewId b))
+  (let scale u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 s1 isBR idDark idOne)
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 scale isTL idBright s1)
+
+  (let cr u32 (call @spirv.Buf.NewId b))
+  (let cg u32 (call @spirv.Buf.NewId b))
+  (let cb u32 (call @spirv.Buf.NewId b))
+  (let ca u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 cr col 0)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 cg col 1)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 cb col 2)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 ca col 3)
+
+  (let rgb u32 (call @spirv.Buf.NewId b))
+  (let scaledRgb u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op5 b @spirv.OpCompositeConstruct idVec3 rgb cr cg cb)
+  (call @spirv.Buf.Op4 b @spirv.OpVectorTimesScalar idVec3 scaledRgb rgb scale)
+
+  (let sr u32 (call @spirv.Buf.NewId b))
+  (let sg u32 (call @spirv.Buf.NewId b))
+  (let sb u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 sr scaledRgb 0)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 sg scaledRgb 1)
+  (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 sb scaledRgb 2)
+
+  (let finalCol u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op6 b @spirv.OpCompositeConstruct idVec4 finalCol sr sg sb ca)
+  (call @spirv.Buf.Op2 b @spirv.OpStore idVarOutColor finalCol)
+
+  (call @spirv.Buf.Op b @spirv.OpReturn 1)
+  (call @spirv.Buf.Op b @spirv.OpFunctionEnd 1)
+
+  (ret (call @spirv.Buf.Finish b out)))
+
+; Compile a pure f32 ir.Module function into a standalone SPIR-V 1.3 helper module
+; (no GPU-specific syntax in .fms — stage is passed externally!).
+(func @spirv.CompilePureF32Func {:params [[m (ptr @ir.Module)] [fid u32] [out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let b (ptr @spirv.Buf) (new))
+  (call @spirv.Buf.Reset b)
+
+  (let idMain u32 (call @spirv.Buf.NewId b))
+  (let idHelper u32 (call @spirv.Buf.NewId b))
+  (let idVoid u32 (call @spirv.Buf.NewId b))
+  (let idFnVoid u32 (call @spirv.Buf.NewId b))
+  (let idF32 u32 (call @spirv.Buf.NewId b))
+  (let idFnHelper u32 (call @spirv.Buf.NewId b))
+
+  (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
+  (let pStart u32 (load (addr fn .ParamStart)))
+  (let pCnt u32 (load (addr fn .ParamCount)))
+
+  ; 1. Capability, MemoryModel, EntryPoint GLCompute
+  (call @spirv.Buf.Op1 b @spirv.OpCapability 1)
+  (call @spirv.Buf.Op2 b @spirv.OpMemoryModel 0 1)
+  (call @spirv.Buf.Op b @spirv.OpEntryPoint 5)
+  (call @spirv.Buf.Put b @spirv.ExecGLCompute)
+  (call @spirv.Buf.Put b idMain)
+  (call @spirv.Buf.Put b 1852399981)
+  (call @spirv.Buf.Put b 0)
+  ; OpExecutionMode %main LocalSize 1 1 1 (17)
+  (call @spirv.Buf.Op5 b @spirv.OpExecutionMode idMain 17 1 1 1)
+
+  ; 2. Types
+  (call @spirv.Buf.Op1 b @spirv.OpTypeVoid idVoid)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFunction idFnVoid idVoid)
+  (call @spirv.Buf.Op2 b @spirv.OpTypeFloat idF32 32)
+  ; OpTypeFunction %idFnHelper %idF32 %idF32...
+  (call @spirv.Buf.Op b @spirv.OpTypeFunction (add.wrap 3 pCnt))
+  (call @spirv.Buf.Put b idFnHelper)
+  (call @spirv.Buf.Put b idF32)
+  (loop [[pi u32 0]]
+    (if (>= pi pCnt) (do (break)))
+    (call @spirv.Buf.Put b idF32)
+    (next (add.wrap pi 1)))
+
+  ; 3. Helper function lowered from Low-MIR ir.Func (pure f32 arithmetic)
+  (let valMap (slice u32) (new_slice 512 512))
+  (call @spirv.Buf.Op4 b @spirv.OpFunction idF32 idHelper 0 idFnHelper)
+  (loop [[pi u32 0]]
+    (if (>= pi pCnt) (do (break)))
+    (let pv u32 (load (addr m .ParamVals [(add.wrap pStart pi)])))
+    (let pid u32 (call @spirv.Buf.NewId b))
+    (call @spirv.Buf.Op2 b @spirv.OpFunctionParameter idF32 pid)
+    (if (< pv 512) (do (store (addr valMap [(convert.wrap pv)]) pid)))
+    (next (add.wrap pi 1)))
+  (let hLbl u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op1 b @spirv.OpLabel hLbl)
+
+  (let bStart u32 (load (addr fn .BlockStart)))
+  (let bCnt u32 (load (addr fn .BlockCount)))
+  (loop [[bi u32 0]]
+    (if (>= bi bCnt) (do (break)))
+    (let blk (ptr @ir.Block) (addr m .Blocks [(add.wrap bStart bi)]))
+    (let iStart u32 (load (addr blk .InstStart)))
+    (let iCnt u32 (load (addr blk .InstCount)))
+    (loop [[ii u32 0]]
+      (if (>= ii iCnt) (do (break)))
+      (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart ii)]))
+      (let op u8 (load (addr ins .Op)))
+      (let aux u8 (load (addr ins .Aux)))
+      (let dst u32 (load (addr ins .Dst)))
+      (let a u32 (load (addr ins .A)))
+      (let bv u32 (load (addr ins .B)))
+      (if (= op @ir.OpBinary) (do
+        (let sop u32
+          (if (= aux @ir.BinFAdd) (do (yield @spirv.OpFAdd))
+            (do (if (= aux @ir.BinFSub) (do (yield @spirv.OpFSub))
+              (do (if (= aux @ir.BinFMul) (do (yield @spirv.OpFMul))
+                (do (if (= aux @ir.BinFDiv) (do (yield @spirv.OpFDiv)) (do (yield 0))))))))))
+        (if (!= sop 0) (do
+          (let rid u32 (call @spirv.Buf.NewId b))
+          (let la u32 (load (addr valMap [(convert.wrap a)])))
+          (let lb u32 (load (addr valMap [(convert.wrap bv)])))
+          (call @spirv.Buf.Op4 b sop idF32 rid la lb)
+          (if (< dst 512) (do (store (addr valMap [(convert.wrap dst)]) rid)))))))
+      (if (and (= op @ir.OpReturn) (= aux 1) (!= a 0)) (do
+        (let rv u32 (load (addr valMap [(convert.wrap a)])))
+        (call @spirv.Buf.Op1 b @spirv.OpReturnValue rv)))
+      (next (add.wrap ii 1)))
+    (next (add.wrap bi 1)))
+  (call @spirv.Buf.Op b @spirv.OpFunctionEnd 1)
+
+  ; 4. Entry point stub main()
+  (call @spirv.Buf.Op4 b @spirv.OpFunction idVoid idMain 0 idFnVoid)
+  (let mLbl u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op1 b @spirv.OpLabel mLbl)
+  (call @spirv.Buf.Op b @spirv.OpReturn 1)
+  (call @spirv.Buf.Op b @spirv.OpFunctionEnd 1)
+
+  (ret (call @spirv.Buf.Finish b out)))

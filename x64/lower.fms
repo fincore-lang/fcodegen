@@ -14,6 +14,7 @@
   [ExtIdx (array u32 @x64.MaxFuncs)]
   [ExtFuncId (array u32 256)]
   [ExtCount u32]
+  [IsWin64 bool]
   [FrameSz i32]))
 
 (func @x64.put8 {:params [[buf (slice u8)] [off usize] [v u64]] :effects [State]}
@@ -877,10 +878,71 @@
         (call @x64.State.emit1 s 233)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [c])))))
 
-      ; OpCall: SysV AMD64 ABI (extern C ABI with GP+XMM+GOT, or internal direct call)
+      ; OpCall: SysV AMD64 ABI or Win64 C ABI for extern, or internal direct call
       (if (= op @ir.OpCall) (do
         (if (load (addr m .Funcs [a] .IsExtern))
-          (do
+          (do (if (load (addr ctx .IsWin64))
+            (do
+              ; Win64 C ABI: args 0..3 in RCX/RDX/R8/R9 (or XMM0..XMM3), 32B shadow space + stack args 4+
+              (let stCnt u32 (if (> c 4) (do (yield (sub.wrap c 4))) (do (yield 0))))
+              (let totalStack u32 (call @ir.alignUp (add.wrap 32 (mul.wrap stCnt 8)) 16))
+              ; sub rsp, totalStack (48 81 EC imm32)
+              (call @x64.State.emit1 s 72)
+              (call @x64.State.emit1 s 129)
+              (call @x64.State.emit1 s 236)
+              (call @x64.State.emit4 s totalStack)
+              ; Store stack args 4..c-1 at [rsp + 32 + (ai-4)*8]
+              (loop [[ai u32 4]]
+                (if (>= ai c) (do (break)))
+                (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+                (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+                (let soff u32 (add.wrap 32 (mul.wrap (sub.wrap ai 4) 8)))
+                ; mov [rsp + soff], rax (48 89 84 24 imm32)
+                (call @x64.State.emit1 s 72)
+                (call @x64.State.emit1 s 137)
+                (call @x64.State.emit1 s 132)
+                (call @x64.State.emit1 s 36)
+                (call @x64.State.emit4 s soff)
+                (next (add.wrap ai 1)))
+              ; Load register args 0..3
+              (loop [[ai u32 0]]
+                (if (or (>= ai c) (>= ai 4)) (do (break)))
+                (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+                (let aty u32 (load (addr m .ValType [av])))
+                (if (or (= aty @ir.TyF32) (= aty @ir.TyF64))
+                  (do
+                    (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+                    (call @x64.State.emit1 s 102)
+                    (call @x64.State.emit1 s 72)
+                    (call @x64.State.emit1 s 15)
+                    (call @x64.State.emit1 s 110)
+                    (call @x64.State.emit1 s (add.wrap 192 (convert.wrap (mul.wrap ai 8)))))
+                  (do
+                    (let wreg u8
+                      (if (= ai 0) (do (yield @x64.RCX))
+                        (do (if (= ai 1) (do (yield @x64.RDX))
+                          (do (if (= ai 2) (do (yield @x64.R8)) (do (yield @x64.R9))))))))
+                    (call @x64.emitLoadSlot s wreg (load (addr ctx .ValOff [av])))))
+                (next (add.wrap ai 1)))
+              ; call qword ptr [rip + rel32(IAT[extSlot])] (FF 15 rel32)
+              (let extSlot u32 (sub.wrap (load (addr ctx .ExtIdx [a])) 1))
+              (call @x64.State.emit1 s 255)
+              (call @x64.State.emit1 s 21)
+              (call @x64.State.addFixup s @x64.FixGot32 extSlot)
+              ; add rsp, totalStack (48 81 C4 imm32)
+              (call @x64.State.emit1 s 72)
+              (call @x64.State.emit1 s 129)
+              (call @x64.State.emit1 s 196)
+              (call @x64.State.emit4 s totalStack)
+              (if (!= dst 0) (do
+                (if (or (= ty @ir.TyF32) (= ty @ir.TyF64)) (do
+                  (call @x64.State.emit1 s 102)
+                  (call @x64.State.emit1 s 72)
+                  (call @x64.State.emit1 s 15)
+                  (call @x64.State.emit1 s 126)
+                  (call @x64.State.emit1 s 192)))
+                (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX))))
+            (do
             ; Classify args into GP (0..5), FP (0..7), and stack overflow
             (let gpArgs (slice u32) (new_slice 6 6))
             (let fpArgs (slice u32) (new_slice 8 8))
@@ -972,7 +1034,7 @@
                 (call @x64.State.emit1 s 15)
                 (call @x64.State.emit1 s 126)
                 (call @x64.State.emit1 s 192)))
-              (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX))))
+              (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX))))))
           (do
         (let stackArgs u32 (if (> c 6) (do (yield (sub.wrap c 6))) (do (yield 0))))
         (let needPad bool (= (bit_and stackArgs 1) 1))
@@ -1942,3 +2004,115 @@
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
   (ret (call @x64.WriteELF64 s outELF)))
+
+; Ensure an extern function (lib, sym) exists in m.Funcs and ctx.Ext*, returning its extSlot index.
+(func @x64.ensureWinImport {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [lib str] [sym str]] :ret u32 :effects [Alloc State]}
+  (let libId u32 (call @ir.StrPool.Intern (addr m .Strings) (bytes_of lib)))
+  (let symId u32 (call @ir.StrPool.Intern (addr m .Strings) (bytes_of sym)))
+  (let ec u32 (load (addr ctx .ExtCount)))
+  (let found u32
+    (loop [[ei u32 0]]
+      (if (>= ei ec) (do (break ec)))
+      (let fid u32 (load (addr ctx .ExtFuncId [ei])))
+      (if (and (= (load (addr m .Funcs [fid] .ExtLibStr)) libId)
+               (= (load (addr m .Funcs [fid] .ExtSymStr)) symId))
+        (do (break ei)))
+      (next (add.wrap ei 1))))
+  (if (< found ec) (do (ret found)))
+  (let emptyPtys (slice u32) (new_slice 0 0))
+  (let nfid u32 (call @ir.Module.AddFunc m sym emptyPtys @ir.TyU64))
+  (store (addr m .Funcs [nfid] .IsExtern) true)
+  (store (addr m .Funcs [nfid] .ExtLibStr) libId)
+  (store (addr m .Funcs [nfid] .ExtSymStr) symId)
+  (store (addr ctx .ExtIdx [nfid]) (add.wrap ec 1))
+  (store (addr ctx .ExtFuncId [ec]) nfid)
+  (store (addr ctx .ExtCount) (add.wrap ec 1))
+  (ret ec))
+
+; CompileModuleWin64 compiles m using Win64 C ABI into a runnable Windows PE32+ (.exe) binary.
+(func @x64.CompileModuleWin64 {:params [[m (ptr @ir.Module)] [subsystem u16] [outPE (slice u8)]] :ret usize :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (call @x64.State.Reset s)
+  (store (addr ctx .IsWin64) true)
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (if (= fcnt 0) (do (ret 0)))
+  (call @x64.emitGlobalsToRodata s ctx m)
+
+  (store (addr ctx .ExtCount) 0)
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (store (addr ctx .FuncLbl [f]) (call @x64.State.NewLabel s))
+    (if (load (addr m .Funcs [f] .IsExtern)) (do
+      (let ec u32 (load (addr ctx .ExtCount)))
+      (if (< ec 256) (do
+        (store (addr ctx .ExtIdx [f]) (add.wrap ec 1))
+        (store (addr ctx .ExtFuncId [ec]) f)
+        (store (addr ctx .ExtCount) (add.wrap ec 1))))))
+    (next (add.wrap f 1)))
+
+  (let vaSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "VirtualAlloc")))
+  (let exitSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "ExitProcess")))
+  (let entryIdx u32 (call @x64.findEntryFunc m))
+
+  ; _start (Win64): xor rbp, rbp; sub rsp, 40; VirtualAlloc(0, 64 MiB, 0x3000, 4) -> R15/R12; call main; ExitProcess(rax)
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 237)
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 131)
+  (call @x64.State.emit1 s 236)
+  (call @x64.State.emit1 s 40)
+  ; xor ecx, ecx (31 C9); mov edx, 67108864 (BA ...); mov r8d, 0x3000 (41 B8 ...); mov r9d, 4 (41 B9 ...)
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 201)
+  (call @x64.State.emit1 s 186)
+  (call @x64.State.emit4 s 67108864)
+  (call @x64.State.emit1 s 65)
+  (call @x64.State.emit1 s 184)
+  (call @x64.State.emit4 s 12288)
+  (call @x64.State.emit1 s 65)
+  (call @x64.State.emit1 s 185)
+  (call @x64.State.emit4 s 4)
+  ; call [rip + IAT[vaSlot]]
+  (call @x64.State.emit1 s 255)
+  (call @x64.State.emit1 s 21)
+  (call @x64.State.addFixup s @x64.FixGot32 vaSlot)
+  ; mov r15, rax (49 89 C7); mov r12, r15 (4D 89 FC); add r15, 4096 (49 81 C7 00 10 00 00)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 199)
+  (call @x64.State.emit1 s 77)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 252)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 129)
+  (call @x64.State.emit1 s 199)
+  (call @x64.State.emit4 s 4096)
+  (let rwTot u32 (load (addr ctx .RwTotal)))
+  (if (> rwTot 0) (do
+    (call @x64.State.emit1 s 77)
+    (call @x64.State.emit1 s 137)
+    (call @x64.State.emit1 s 253)
+    (call @x64.State.emit1 s 73)
+    (call @x64.State.emit1 s 129)
+    (call @x64.State.emit1 s 199)
+    (call @x64.State.emit4 s rwTot)))
+  ; call entryFunc
+  (call @x64.State.emit1 s 232)
+  (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [entryIdx])))
+  ; mov rcx, rax (48 89 C1); call [rip + IAT[exitSlot]]
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 193)
+  (call @x64.State.emit1 s 255)
+  (call @x64.State.emit1 s 21)
+  (call @x64.State.addFixup s @x64.FixGot32 exitSlot)
+
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
+      (call @x64.lowerFunc s ctx m f)))
+    (next (add.wrap f 1)))
+
+  (ret (call @pe64.WritePE64 s ctx m subsystem outPE)))
