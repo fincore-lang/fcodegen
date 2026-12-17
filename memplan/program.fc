@@ -1,0 +1,74 @@
+// Places for the objects of a whole program (`memplan/program.fc`).
+//
+// Every object gets a place from the planner: a frame, the frame of the caller, or a pool with a
+// proven number of slots. An object without a bound for its number or its size has no place. The
+// program is then refused with the reason, unless its builder asked for a heap and gave its
+// size. Then such an object goes to the heap, and Heap lists it with the reason.
+package memplan pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const (
+	MaxHeapSites usize = 8192
+
+	// The analysis does not cover the program, so nothing is known about its objects.
+	WhyNotAnalysed u8 = 254
+)
+
+type HeapSite struct {
+	Node u32
+	Why  u8 // reason of the planner, or WhyNotAnalysed
+}
+
+type ProgramPlan struct {
+	Plan  highmir.Plan
+	Sites u32 // allocations of the program
+	Heap  [MaxHeapSites]HeapSite // those without another place
+	HeapN usize
+	Full  bool // the list is not complete
+}
+
+func HeapText(why u8) string {
+	if why == WhyNotAnalysed { return "the program is too large for the analysis of memory, so no bound is known" }
+	return highverify.RejectText(why)
+}
+
+func (o *ProgramPlan) note(node u32, why u8) {
+	if o.HeapN >= MaxHeapSites { o.Full = true; return }
+	o.Heap[o.HeapN] = HeapSite{Node: node, Why: why}
+	o.HeapN++
+}
+
+// ForProgram finds the places for an execution of `root`. It returns false when an object needs
+// the heap and `heap` is false; Heap has the reasons in both cases.
+func ForProgram(g const *highmir.Graph, lay highmir.Layout, root u32, heap bool, budget u32, x *highverify.Analysis, p *highverify.Planner, o *ProgramPlan) bool {
+	o.Plan.Reset()
+	o.Sites = 0
+	o.HeapN = 0
+	o.Full = false
+	for id := u32(1); id < g.NodeCount; id++ { if highmir.Allocates(g.Nodes[id].Op) { o.Sites++ } }
+	if o.Sites == 0 { o.Plan.Active = false; return true }
+	t := highverify.DefaultTarget()
+	t.FrameBytes = 65536
+	t.Heap = true // to learn the reason also when no heap is allowed
+	t.Arena = 0 // the check of the translation has no rule for an arena
+	x.OnlyMemory = true
+	if x.Run(g, lay, root, budget) && p.Choose(g, x, root, &t) && p.Write(g, x, &t, &o.Plan) {
+		for i := usize(0); i < p.SiteN; i++ {
+			s := &p.Sites[i]
+			if s.Options[s.Chosen].Place == highmir.PlaceHeap { o.note(s.Node, p.WhyHeap(i)) }
+		}
+		return o.HeapN == 0 || (heap && !o.Full)
+	}
+	// Without an analysis every object needs the heap.
+	o.Plan.Reset()
+	for id := u32(1); id < g.NodeCount; id++ {
+		if !highmir.Allocates(g.Nodes[id].Op) { continue }
+		o.note(id, WhyNotAnalysed)
+		if !o.Plan.Put(highmir.Placed{Node: id, Func: g.Regions[g.Nodes[id].In].Func, Place: highmir.PlaceHeap}) { o.Full = true }
+	}
+	return heap && !o.Full
+}

@@ -36,6 +36,10 @@ func Name(p u8) string {
 	return "no target"
 }
 
+// MayHeap: the target can give a program a heap when its builder asks for one. A target without
+// an operating system has none, unless its profile says so here.
+func MayHeap(p u8) bool { return p == LinuxX64 || p == LinuxRV64 }
+
 func same(a const []byte, s string) bool { return ir.BytesEqStr(a, s) }
 
 // Kind identifies a primitive by its name and its parameter types.

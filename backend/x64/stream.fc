@@ -29,6 +29,7 @@ func StreamBegin(m const *ir.Module, s *State, ss *StreamState, win64 bool) {
 	s.BssLen += 512
 	s.BssProcArgs = s.BssLen
 	s.BssLen += 24
+	assignLargeGlobals(m, s)
 
 	// Pre-reserve runtime helper label IDs (emitted lazily in StreamFinish only if Need* == true)
 	ss.RT.LblRegionEnter = s.NewLabel()

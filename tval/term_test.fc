@@ -107,3 +107,25 @@ func TestSolverAtFullWidth(t *testing.T) {
 	if x.Same(x.Bin(tval.TmMul, a, b), x.Bin(tval.TmMul, b, a)) != tval.SameTerm { t.Error("product") }
 	if x.Same(x.Bin(tval.TmSlt, a, b), c) != tval.Differs { t.Error("signed and unsigned order") }
 }
+
+// A size that is a multiple of 8 stays the same when it is rounded up to 8, and no other size does.
+func TestRoundUp(t *testing.T) {
+	sizes := [8]i64{1, 4, 8, 12, 16, 24, 40, 7}
+	for i := usize(0); i < 8; i++ {
+		for mask := i64(2); mask <= 64 && mask > 0; mask = mask * 2 {
+			for add := i64(0); add < 70; add++ {
+				x.Reset()
+				for j := usize(0); j < 600; j++ { known[j] = false }
+				v := x.Var()
+				val[v] = rnd()
+				known[v] = true
+				m := x.Bin(tval.TmMul, v, x.Num(sizes[i]))
+				r := x.Bin(tval.TmAnd, x.Bin(tval.TmAdd, m, x.Num(add)), x.Num(-mask))
+				want := (val[v]*u64(sizes[i]) + u64(add)) & u64(-mask)
+				if value(r) != want { t.Error("a round up changed the value"); return }
+				if add == mask-1 && sizes[i]&(mask-1) == 0 && r != m { t.Error("a multiple stays"); return }
+				if add == mask-1 && sizes[i]&(mask-1) != 0 && r == m { t.Error("not a multiple"); return }
+			}
+		}
+	}
+}

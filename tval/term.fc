@@ -211,6 +211,15 @@ func (x *Terms) Bin(op u8, a u32, b u32) u32 {
 			if p.Op == TmAnd && x.isNum(p.B) { return x.Bin2(TmAnd, p.A, x.Num(x.T[p.B].K&k)) }
 			// The sign is above the bits that stay.
 			if p.Op == TmSext && i64(q.Bits) <= p.K { return x.Bin2(TmAnd, p.A, b) }
+			// Instructions for 8 bits keep the upper part of a register; the mask removes it.
+			if (u64(k)&(u64(k)+1)) == 0 && (p.Op == TmAnd || p.Op == TmOr) { return x.low(a, b, 4) }
+			// A round up of a sum: when the low n bits of one part are 0, only the number is rounded.
+			low := u64(k) ^ 0xFFFFFFFFFFFFFFFF
+			if low != 0 && (low&(low+1)) == 0 {
+				n := bitsOf(low)
+				if x.zeros(a, 4) >= n { return a }
+				if p.Op == TmAdd && x.isNum(p.B) && x.zeros(p.A, 4) >= n { return x.Bin2(TmAdd, p.A, x.Num(x.T[p.B].K&k)) }
+			}
 		}
 	}
 	if op == TmOr || op == TmXor {
@@ -248,6 +257,54 @@ func (x *Terms) Bin(op u8, a u32, b u32) u32 {
 	var n u8 = 64
 	if op == TmAnd { n = p.Bits; if q.Bits < n { n = q.Bits } } else if op == TmOr || op == TmXor { n = more(p.Bits, q.Bits) } else if op == TmEq || op == TmUlt || op == TmSlt { n = 1 } else if op == TmAdd && p.Bits < 63 && q.Bits < 63 { n = more(p.Bits, q.Bits) + 1 } else if op == TmShr && num && i64(p.Bits) > k&63 { n = p.Bits - u8(k&63) } else if op == TmShr && num { return x.Num(0) } else if op == TmShl && num && i64(p.Bits)+(k&63) < 64 { n = p.Bits + u8(k&63) } else if op == TmRemU || op == TmDivU { n = p.Bits }
 	return x.put(Term{Op: op, Bits: n, A: a, B: b})
+}
+
+// zeros is a number of low bits that are 0 in every value of a.
+func (x const *Terms) zeros(a u32, depth u32) u8 decreases(depth) {
+	p := x.T[a]
+	if p.Op == TmConst {
+		if p.K == 0 { return 64 }
+		return bitsOf(u64(p.K)^(u64(p.K)-1)) - 1
+	}
+	if depth == 0 { return 0 }
+	if p.Op == TmShl && x.isNum(p.B) {
+		n := i64(x.zeros(p.A, depth-1)) + (x.T[p.B].K & 63)
+		if n > 64 { return 64 }
+		return u8(n)
+	}
+	if p.Op != TmMul && p.Op != TmAdd && p.Op != TmSub && p.Op != TmAnd && p.Op != TmOr { return 0 }
+	l := x.zeros(p.A, depth-1)
+	r := x.zeros(p.B, depth-1)
+	if p.Op == TmMul { if l+r > 64 { return 64 }; return l + r }
+	if p.Op == TmAnd { return more(l, r) }
+	if l < r { return l }
+	return r
+}
+
+// low is a & mask for a mask of the low bits. It goes through & and |, so that parts which are only
+// above the mask disappear.
+func (x *Terms) low(a u32, mask u32, depth u32) u32 decreases(depth) {
+	p := x.T[a]
+	k := x.T[mask].K
+	if p.Op == TmConst { return x.Num(p.K & k) }
+	if p.Bits <= x.T[mask].Bits { return a }
+	if p.Op == TmAnd && x.isNum(p.B) {
+		c := x.T[p.B].K & k
+		if c == 0 { return x.Num(0) }
+		return x.Bin2(TmAnd, p.A, x.Num(c))
+	}
+	if depth > 0 && (p.Op == TmAnd || p.Op == TmOr) {
+		l := x.low(p.A, mask, depth-1)
+		r := x.low(p.B, mask, depth-1)
+		if l == r { return l }
+		if x.T[l].Op == TmConst { c := l; l = r; r = c }
+		if x.T[r].Op == TmConst && x.T[r].K == 0 { if p.Op == TmAnd { return r }; return l }
+		if l > r && x.T[r].Op != TmConst { c := l; l = r; r = c }
+		n := more(x.T[l].Bits, x.T[r].Bits)
+		if p.Op == TmAnd { n = x.T[l].Bits; if x.T[r].Bits < n { n = x.T[r].Bits } }
+		return x.put(Term{Op: p.Op, Bits: n, A: l, B: r})
+	}
+	return x.put(Term{Op: TmAnd, Bits: x.T[mask].Bits, A: a, B: mask})
 }
 
 // Bin2 is Bin for one more rewrite. The chain ends, because each rule makes the term smaller.

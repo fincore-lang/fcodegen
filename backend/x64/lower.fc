@@ -529,8 +529,20 @@ func emitEntryWrapper(m const *ir.Module, s *State, win64 bool) {
 	}
 }
 
-// CompileModule lowers an entire fMIR Module to MInst, applies ISLE peepholes,
-// and encodes native x86-64 machine code ready for LinkELF64 or LinkPE32Plus.
+// behind: a large global of zeros comes after everything else in .bss. So the model of the
+// processor, which has only the start of .bss, runs a program with a large heap too.
+func behind(m const *ir.Module, size u32) bool { return size > 65536 && m.GlobalRelocCount == 0 }
+
+func assignLargeGlobals(m const *ir.Module, s *State) {
+	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 2048; gi++ {
+		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
+		if s.GlobInRodata[gi] || !behind(m, sz) { continue }
+		s.BssLen = (s.BssLen + 15) & ^u32(15)
+		s.GlobOff[gi] = s.BssLen
+		s.BssLen += sz
+	}
+}
+
 func assignModuleGlobals(m const *ir.Module, s *State) {
 	for gi := u32(0); gi < m.GlobalCount && usize(gi) < 2048; gi++ {
 		g := m.Globals[gi]
@@ -539,7 +551,7 @@ func assignModuleGlobals(m const *ir.Module, s *State) {
 		if !g.IsMut && g.InitConst > 0 && g.InitConst-1 < m.Strings.StrCount {
 			s.GlobOff[gi] = s.AddRodataAligned(m.Strings.Slice(g.InitConst-1), sz)
 			s.GlobInRodata[gi] = true
-		} else {
+		} else if behind(m, sz) { s.GlobInRodata[gi] = false } else {
 			s.BssLen = (s.BssLen + 7) & ^u32(7)
 			s.GlobOff[gi] = s.BssLen
 			s.GlobInRodata[gi] = false
@@ -617,6 +629,7 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 		s.BssLen += WinArgsBytes
 		rt.LblWinArgs = s.NewLabel()
 	}
+	assignLargeGlobals(m, s)
 	if rt.NeedCont {
 		rt.LblContStart = s.NewLabel()
 		rt.LblContYield = s.NewLabel()
