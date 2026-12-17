@@ -96,13 +96,13 @@ func codeOf(i usize) string {
 }
 
 func TestThreeExecutionsForEveryPlace(t *testing.T) {
-	var chosen [6]u32
+	var chosen [9]u32
 	tops := [7]u32{13, 7, 4, 7, 255, 255, 7}
 	for i := usize(0); i < 7; i++ {
 		if !load(t, codeOf(i)) { return }
 		for place := highmir.PlaceFrame; place <= highmir.PlaceRC; place++ {
 			tg := memplan.Target()
-			for k := usize(1); k < 6; k++ { tg.Cost[k] = 1000 }
+			for k := usize(1); k < 9; k++ { tg.Cost[k] = 1000 }
 			tg.Cost[place] = 1
 			if r := memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph); r != memplan.FitOk { t.Error(highverify.RejectText(pn.Why)); continue }
 			stack := ph.Stack
@@ -139,7 +139,7 @@ func TestEachReservationCountsOnce(t *testing.T) {
 	if !load(t, pair) { return }
 	tg = memplan.Target()
 	tg.Cost[highmir.PlaceArena] = 0
-	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Arena != 4096+16 || ph.Static != 0 { t.Error("the arena is one page with its header") }
+	if memplan.Fit(&g, &an, 0, &tg, &pn, &plan, &m, &lw, &st, &ph) != memplan.FitOk || ph.Arena != pn.Best.Region+8 || pn.Best.Region == 0 || ph.Static != 0 { t.Error("the arena has its objects and the mark") }
 	q := ph.Frames[0]
 	if q.Objects != 0 || q.Size != memplan.SavedBytes+q.Values+q.Control+q.Padding || q.Values == 0 { t.Error("parts of the frame") }
 }

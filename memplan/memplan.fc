@@ -49,9 +49,7 @@ type Physical struct {
 
 func Target() highverify.Target {
 	t := highverify.DefaultTarget()
-	t.ArenaPage = 4096
-	t.ArenaHead = riscv64.RegionHdr
-	t.ArenaUnit = 16
+	t.ArenaHead = u32(highmir.ArenaHead)
 	return t
 }
 
@@ -73,14 +71,14 @@ func Account(g const *highmir.Graph, x const *highverify.Analysis, p *highverify
 		if s.FrameSize[lw.Retain()]+find > out.Leaf { out.Leaf = s.FrameSize[lw.Retain()] + find }
 		if s.FrameSize[lw.Take()] > out.Leaf { out.Leaf = s.FrameSize[lw.Take()] }
 	}
+	if lw.Move() != 0 && s.FrameSize[lw.Move()] > out.Leaf { out.Leaf = s.FrameSize[lw.Move()] }
 	out.Stack = p.StackOf(g, x, &frames)
 	if out.Stack != highverify.Endless { out.Stack += u64(out.Leaf) }
-	out.Arena = 0
-	if s.NeedRegion {
-		if s.RegionBytes < plan.ArenaBytes { return false }
-		out.Arena = u64(s.RegionBytes) + u64(riscv64.RegionHdr)
-	}
-	out.Static = u64(s.DataLen)
+	// The arena is a global like the pools.
+	out.Arena = plan.ArenaSize()
+	out.Static = u64(s.DataLen) + u64(s.BssLen)
+	if out.Static < out.Arena { return false }
+	out.Static -= out.Arena
 	return out.Arena == p.Best.Arena && out.Static == p.Best.Static
 }
 

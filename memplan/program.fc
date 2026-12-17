@@ -8,6 +8,7 @@ package memplan pure
 
 import (
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/highverify"
 )
 
@@ -36,6 +37,38 @@ func HeapText(why u8) string {
 	return highverify.RejectText(why)
 }
 
+func sayNumber(out []byte, n *usize, v i64) {
+	if v > 0x7FFFFFFF { ir.BufAppendStr(out, n, "any number"); return }
+	if v < 0 { v = 0 }
+	ir.BufAppendU64(out, n, u64(v))
+}
+
+// Missing says in words which bound nobody could prove for an object in the heap, and MissingAt
+// is the node of that place. The result is 0 when the reason alone says everything.
+func Missing(g const *highmir.Graph, x const *highverify.Analysis, h const *HeapSite, out []byte) usize {
+	n := usize(0)
+	if h.Why != highverify.RejSize && h.Why != highverify.RejGrowth && h.Why != highverify.RejSlots || len(out) < 400 { return 0 }
+	c := x.Rng.Why(g, h.Node)
+	if h.Why != highverify.RejSize { c = x.Rng.WhyOften(g, h.Node) }
+	if c.Kind == highverify.CauseLoop { ir.BufAppendStr(out, &n, "no bound for the repetitions of this loop, which makes it grow") } else if c.Kind == highverify.CauseCalls { ir.BufAppendStr(out, &n, "it grows here, and no bound is known for how often this runs") } else if c.Kind == highverify.CauseValue { ir.BufAppendStr(out, &n, "no bound for a number from here") }
+	if c.If != 0 {
+		if n > 0 { ir.BufAppendStr(out, &n, "; ") }
+		q := x.Rng.LimitOf(c.If)
+		ir.BufAppendStr(out, &n, "the new length can be ")
+		sayNumber(out, &n, q.A)
+		ir.BufAppendStr(out, &n, ", and the capacity is only known to be at least ")
+		sayNumber(out, &n, q.B)
+	}
+	return n
+}
+
+func MissingAt(g const *highmir.Graph, x const *highverify.Analysis, h const *HeapSite) u32 {
+	c := x.Rng.Why(g, h.Node)
+	if h.Why != highverify.RejSize { c = x.Rng.WhyOften(g, h.Node) }
+	if c.Kind == highverify.CauseNone { return h.Node }
+	return c.Node
+}
+
 func (o *ProgramPlan) note(node u32, why u8) {
 	if o.HeapN >= MaxHeapSites { o.Full = true; return }
 	o.Heap[o.HeapN] = HeapSite{Node: node, Why: why}
@@ -54,7 +87,7 @@ func ForProgram(g const *highmir.Graph, lay highmir.Layout, root u32, heap bool,
 	t := highverify.DefaultTarget()
 	t.FrameBytes = 65536
 	t.Heap = true // to learn the reason also when no heap is allowed
-	t.Arena = 0 // the check of the translation has no rule for an arena
+	t.ArenaHead = u32(highmir.ArenaHead)
 	x.OnlyMemory = true
 	if x.Run(g, lay, root, budget) && p.Choose(g, x, root, &t) && p.Write(g, x, &t, &o.Plan) {
 		for i := usize(0); i < p.SiteN; i++ {
