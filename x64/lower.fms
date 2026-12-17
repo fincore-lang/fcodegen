@@ -15,7 +15,30 @@
   [ExtFuncId (array u32 256)]
   [ExtCount u32]
   [IsWin64 bool]
-  [FrameSz i32]))
+  [FrameSz i32]
+  [FuncCodeOff (array u32 @x64.MaxFuncs)]
+  [FuncCodeEnd (array u32 @x64.MaxFuncs)]
+  [StartSize u32]
+  [LineOffs (array u32 65536)]
+  [LineFiles (array u16 65536)]
+  [LineNums (array u32 65536)]
+  [LineCount u32]
+  [LastLineFile u16]
+  [LastLineNum u32]))
+
+(func @x64.addLineEntry {:params [[ctx (ptr @x64.SimpleCtx)] [codeOff u32] [fileId u16] [line u32]] :effects [State]}
+  (if (= line 0) (do (ret)))
+  (let cnt u32 (load (addr ctx .LineCount)))
+  (if (> cnt 0) (do
+    (if (and (= fileId (load (addr ctx .LastLineFile))) (= line (load (addr ctx .LastLineNum)))) (do (ret)))))
+  (if (>= cnt 65536) (do (ret)))
+  (store (addr ctx .LineOffs [cnt]) codeOff)
+  (store (addr ctx .LineFiles [cnt]) fileId)
+  (store (addr ctx .LineNums [cnt]) line)
+  (store (addr ctx .LineCount) (add.wrap cnt 1))
+  (store (addr ctx .LastLineFile) fileId)
+  (store (addr ctx .LastLineNum) line)
+  (ret))
 
 (func @x64.put8 {:params [[buf (slice u8)] [off usize] [v u64]] :effects [State]}
   (call @x64.put4 buf off (convert.wrap v))
@@ -173,8 +196,13 @@
   (let bCnt u32 (load (addr fn .BlockCount)))
 
   (let flbl u32 (load (addr ctx .FuncLbl [fid])))
-  (store (addr s .Labels [flbl]) (load (addr s .CodeLen)))
+  (let funcStartOff u32 (load (addr s .CodeLen)))
+  (store (addr s .Labels [flbl]) funcStartOff)
   (store (addr s .LabelBound [flbl]) true)
+  (store (addr ctx .FuncCodeOff [fid]) funcStartOff)
+  (let declLine u32 (load (addr fn .DeclLine)))
+  (if (> declLine 0) (do
+    (call @x64.addLineEntry ctx funcStartOff (load (addr fn .FileID)) declLine)))
   (loop [[bi u32 0]]
     (if (>= bi bCnt) (do (break)))
     (let bid u32 (add.wrap bStart bi))
@@ -223,6 +251,9 @@
     (loop [[ii u32 0]]
       (if (>= ii iCnt) (do (break)))
       (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart ii)]))
+      (let insLine u32 (load (addr ins .Line)))
+      (if (> insLine 0) (do
+        (call @x64.addLineEntry ctx (load (addr s .CodeLen)) (load (addr ins .File)) insLine)))
       (let op u8 (load (addr ins .Op)))
       (let aux u8 (load (addr ins .Aux)))
       (let dst u32 (load (addr ins .Dst)))
@@ -1412,6 +1443,7 @@
 
       (next (add.wrap ii 1)))
     (next (add.wrap bi 1)))
+  (store (addr ctx .FuncCodeEnd [fid]) (load (addr s .CodeLen)))
   (ret))
 
 (func @x64.emitGlobalsToRodata {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)]] :effects [State]}
@@ -1470,7 +1502,352 @@
     (next (add.wrap i 1)))
   (ret))
 
-(func @x64.WriteELF64 {:params [[s (ptr @x64.State)] [out (slice u8)]] :ret usize :effects [State]}
+; ---- ELF64 Debug Symbols (.symtab/.strtab) & DWARF v4 (.debug_line/.debug_abbrev/.debug_info) ----
+
+(func @x64.dbgPutULEB128 {:params [[buf (slice u8)] [pos usize] [val u64]] :ret usize :effects [State]}
+  (let outPos usize
+    (loop [[v u64 val] [p usize pos]]
+      (let b0 u8 (convert.wrap (bit_and v 127)))
+      (let nextV u64 (shr v 7))
+      (if (= nextV 0)
+        (do
+          (store (addr buf [p]) b0)
+          (break (add.wrap p 1)))
+        (do
+          (store (addr buf [p]) (bit_or b0 128))
+          (next nextV (add.wrap p 1))))))
+  (ret outPos))
+
+(func @x64.dbgPutSLEB128 {:params [[buf (slice u8)] [pos usize] [val i64]] :ret usize :effects [State]}
+  (let outPos usize
+    (loop [[v i64 val] [p usize pos]]
+      (let vu u64 (convert.wrap v))
+      (let b0 u8 (convert.wrap (bit_and vu 127)))
+      (let nextV i64 (shr v 7))
+      (let signSet bool (!= (bit_and b0 64) 0))
+      (let done bool (or (and (= nextV 0) (not signSet)) (and (= nextV (const -1)) signSet)))
+      (if done
+        (do
+          (store (addr buf [p]) b0)
+          (break (add.wrap p 1)))
+        (do
+          (store (addr buf [p]) (bit_or b0 128))
+          (next nextV (add.wrap p 1))))))
+  (ret outPos))
+
+(func @x64.putShdr {:params [[out (slice u8)] [off usize] [shName u32] [shType u32] [shFlags u64] [shAddr u64] [shOff u64] [shSize u64] [shLink u32] [shInfo u32] [shAlign u64] [shEntSz u64]] :effects [State]}
+  (call @x64.put4 out off shName)
+  (call @x64.put4 out (add.wrap off 4) shType)
+  (call @x64.put8 out (add.wrap off 8) shFlags)
+  (call @x64.put8 out (add.wrap off 16) shAddr)
+  (call @x64.put8 out (add.wrap off 24) shOff)
+  (call @x64.put8 out (add.wrap off 32) shSize)
+  (call @x64.put4 out (add.wrap off 40) shLink)
+  (call @x64.put4 out (add.wrap off 44) shInfo)
+  (call @x64.put8 out (add.wrap off 48) shAlign)
+  (call @x64.put8 out (add.wrap off 56) shEntSz)
+  (ret))
+
+(func @x64.appendDebugSections {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [out (slice u8)] [baseOff usize]] :ret usize :effects [Alloc State]}
+  (let codeLen u32 (load (addr s .CodeLen)))
+  (let codeOff u64 @x64.ELFCodeOff)
+  (let codeVaddr u64 (add.wrap @x64.ELFBaseVaddr codeOff))
+  (let fcnt u32 (load (addr m .FuncCount)))
+
+  ; 1. Build .strtab and collect defined function symbols
+  (let strtabCap usize (const 262144))
+  (let strtab (slice u8) (new_slice strtabCap strtabCap))
+  (store (addr strtab [0]) 0)
+  ; "_start\0" at offset 1..7
+  (let startStr (slice u8) (bytes_of (text "_start")))
+  (loop [[k usize 0]]
+    (if (>= k 6) (do (break)))
+    (store (addr strtab [(add.wrap 1 k)]) (load (addr startStr [k])))
+    (next (add.wrap k 1)))
+  (store (addr strtab [7]) 0)
+
+  (let symStrOffs (slice u32) (new_slice @x64.MaxFuncs @x64.MaxFuncs))
+  (let defFuncs (slice u32) (new_slice @x64.MaxFuncs @x64.MaxFuncs))
+  (let symMeta (slice u32) (new_slice 2 2))
+  (store (addr symMeta [0]) 0) ; defFuncCount
+  (store (addr symMeta [1]) 8) ; strtabLen
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (let fOff u32 (load (addr ctx .FuncCodeOff [f])))
+    (let fEnd u32 (load (addr ctx .FuncCodeEnd [f])))
+    (if (and (not (load (addr m .Funcs [f] .IsExtern))) (> fEnd fOff)) (do
+      (let sid u32 (load (addr m .Funcs [f] .NameStr)))
+      (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
+      (let nlen usize (len nm))
+      (let sp u32 (load (addr symMeta [1])))
+      (let spU usize (convert.wrap sp))
+      (if (< (add.wrap spU (add.wrap nlen 1)) strtabCap) (do
+        (let dc u32 (load (addr symMeta [0])))
+        (store (addr defFuncs [(convert.wrap dc)]) f)
+        (store (addr symStrOffs [(convert.wrap dc)]) sp)
+        (store (addr symMeta [0]) (add.wrap dc 1))
+        (loop [[k usize 0]]
+          (if (>= k nlen) (do (break)))
+          (store (addr strtab [(add.wrap spU k)]) (load (addr nm [k])))
+          (next (add.wrap k 1)))
+        (store (addr strtab [(add.wrap spU nlen)]) 0)
+        (store (addr symMeta [1]) (add.wrap sp (add.wrap (convert.wrap nlen) 1)))))))
+    (next (add.wrap f 1)))
+
+  (let defCnt u32 (load (addr symMeta [0])))
+  (let strtabLen usize (convert.wrap (load (addr symMeta [1]))))
+  ; .symtab entries: 0=NULL, 1=_start, 2..defCnt+1=functions
+  (let symtabSz usize (mul.wrap (convert.wrap (add.wrap 2 defCnt)) 24))
+
+  ; 2. Build DWARF v4 .debug_line
+  (let dlineCap usize (const 1048576))
+  (let dline (slice u8) (new_slice dlineCap dlineCap))
+  ; Header: unit_length(4), version=4(2), header_length(4)
+  (call @x64.put4 dline 0 0)
+  (call @x64.put2 dline 4 4)
+  (call @x64.put4 dline 6 0)
+  (call @x64.put1 dline 10 1)   ; min_inst_len = 1
+  (call @x64.put1 dline 11 1)   ; max_ops_per_inst = 1 (DWARF v4)
+  (call @x64.put1 dline 12 1)   ; default_is_stmt = 1
+  (call @x64.put1 dline 13 251) ; line_base = -5
+  (call @x64.put1 dline 14 14)  ; line_range = 14
+  (call @x64.put1 dline 15 13)  ; opcode_base = 13
+  ; standard_opcode_lengths[1..12]: 0,1,1,1,1,0,0,0,1,0,0,1
+  (call @x64.put1 dline 16 0)
+  (call @x64.put1 dline 17 1)
+  (call @x64.put1 dline 18 1)
+  (call @x64.put1 dline 19 1)
+  (call @x64.put1 dline 20 1)
+  (call @x64.put1 dline 21 0)
+  (call @x64.put1 dline 22 0)
+  (call @x64.put1 dline 23 0)
+  (call @x64.put1 dline 24 1)
+  (call @x64.put1 dline 25 0)
+  (call @x64.put1 dline 26 0)
+  (call @x64.put1 dline 27 1)
+  ; include_directories = empty (0)
+  (call @x64.put1 dline 28 0)
+  ; file_names table
+  (let fileCnt0 u32 (load (addr m .Strings .FileCount)))
+  (let lpPos0 usize
+    (if (= fileCnt0 0)
+      (do
+        (let dn (slice u8) (bytes_of (text "<input>.fms")))
+        (let dnl usize (len dn))
+        (loop [[k usize 0]]
+          (if (>= k dnl) (do (break)))
+          (store (addr dline [(add.wrap 29 k)]) (load (addr dn [k])))
+          (next (add.wrap k 1)))
+        (let p1 usize (add.wrap 29 dnl))
+        (store (addr dline [p1]) 0)
+        (store (addr dline [(add.wrap p1 1)]) 0)
+        (store (addr dline [(add.wrap p1 2)]) 0)
+        (store (addr dline [(add.wrap p1 3)]) 0)
+        (yield (add.wrap p1 4)))
+      (do
+        (let pEnd usize
+          (loop [[fi u32 0] [p usize 29]]
+            (if (>= fi fileCnt0) (do (break p)))
+            (let pid u32 (load (addr m .Strings .Files [fi] .PathID)))
+            (let fsl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) pid))
+            (let fln usize (len fsl))
+            (loop [[k usize 0]]
+              (if (>= k fln) (do (break)))
+              (store (addr dline [(add.wrap p k)]) (load (addr fsl [k])))
+              (next (add.wrap k 1)))
+            (let p1 usize (add.wrap p fln))
+            (store (addr dline [p1]) 0)
+            (store (addr dline [(add.wrap p1 1)]) 0)
+            (store (addr dline [(add.wrap p1 2)]) 0)
+            (store (addr dline [(add.wrap p1 3)]) 0)
+            (next (add.wrap fi 1) (add.wrap p1 4))))
+        (yield pEnd))))
+  ; Terminate file_names table
+  (store (addr dline [lpPos0]) 0)
+  (let progStart usize (add.wrap lpPos0 1))
+  (call @x64.put4 dline 6 (convert.wrap (sub.wrap progStart 10)))
+
+  ; Line Number Program
+  (let lineCnt u32 (load (addr ctx .LineCount)))
+  (let dlineLen usize
+    (if (= lineCnt 0)
+      (do (yield progStart))
+      (do
+        ; DW_LNE_set_address (0x00, 0x09, 0x02, u64 addr)
+        (let firstAddr u64 (add.wrap codeVaddr (convert.wrap (load (addr ctx .LineOffs [0])))))
+        (store (addr dline [progStart]) 0)
+        (store (addr dline [(add.wrap progStart 1)]) 9)
+        (store (addr dline [(add.wrap progStart 2)]) 2)
+        (call @x64.put8 dline (add.wrap progStart 3) firstAddr)
+        (let pAfterSet usize (add.wrap progStart 11))
+        (let pAfterLines usize
+          (loop [[i u32 0] [p usize pAfterSet] [curFile u32 1] [curLine u32 1] [curAddr u64 firstAddr]]
+            (if (or (>= i lineCnt) (>= (add.wrap p 32) dlineCap)) (do (break p)))
+            (let wantFile u32 (add.wrap (convert.wrap (load (addr ctx .LineFiles [i]))) 1))
+            (let wantLine u32 (load (addr ctx .LineNums [i])))
+            (let wantAddr u64 (add.wrap codeVaddr (convert.wrap (load (addr ctx .LineOffs [i])))))
+            (let p1 usize
+              (if (!= wantFile curFile)
+                (do
+                  (store (addr dline [p]) 4) ; DW_LNS_set_file
+                  (yield (call @x64.dbgPutULEB128 dline (add.wrap p 1) (convert.wrap wantFile))))
+                (do (yield p))))
+            (let p2 usize
+              (if (!= wantLine curLine)
+                (do
+                  (let wl64 i64 (convert.wrap wantLine))
+                  (let cl64 i64 (convert.wrap curLine))
+                  (let dl i64 (sub.wrap wl64 cl64))
+                  (store (addr dline [p1]) 3) ; DW_LNS_advance_line
+                  (yield (call @x64.dbgPutSLEB128 dline (add.wrap p1 1) dl)))
+                (do (yield p1))))
+            (let p3 usize
+              (if (> wantAddr curAddr)
+                (do
+                  (store (addr dline [p2]) 2) ; DW_LNS_advance_pc
+                  (yield (call @x64.dbgPutULEB128 dline (add.wrap p2 1) (sub.wrap wantAddr curAddr))))
+                (do (yield p2))))
+            ; DW_LNS_copy (1)
+            (store (addr dline [p3]) 1)
+            (let nextAddr u64 (if (> wantAddr curAddr) (do (yield wantAddr)) (do (yield curAddr))))
+            (next (add.wrap i 1) (add.wrap p3 1) wantFile wantLine nextAddr)))
+        ; Advance PC to end of .text if needed, then DW_LNE_end_sequence (0x00, 0x01, 0x01)
+        (let lastOff u32 (load (addr ctx .LineOffs [(sub.wrap lineCnt 1)])))
+        (let pEndPc usize
+          (if (> codeLen lastOff)
+            (do
+              (store (addr dline [pAfterLines]) 2)
+              (yield (call @x64.dbgPutULEB128 dline (add.wrap pAfterLines 1) (convert.wrap (sub.wrap codeLen lastOff)))))
+            (do (yield pAfterLines))))
+        (store (addr dline [pEndPc]) 0)
+        (store (addr dline [(add.wrap pEndPc 1)]) 1)
+        (store (addr dline [(add.wrap pEndPc 2)]) 1)
+        (yield (add.wrap pEndPc 3)))))
+  (call @x64.put4 dline 0 (convert.wrap (sub.wrap dlineLen 4)))
+
+  ; 3. Build .debug_abbrev (14 bytes)
+  (let dabbrevSz usize 14)
+  ; 4. Build .debug_info (40 bytes)
+  (let dinfoSz usize 40)
+  ; 5. Build .shstrtab (71 bytes): "\0.text\0.symtab\0.strtab\0.debug_line\0.debug_abbrev\0.debug_info\0.shstrtab\0"
+  (let shstrBytes (slice u8) (bytes_of (text "\00.text\00.symtab\00.strtab\00.debug_line\00.debug_abbrev\00.debug_info\00.shstrtab\00")))
+  (let shstrSz usize (len shstrBytes))
+
+  ; Compute section offsets after baseOff (8-byte aligned for .symtab and section headers)
+  (let base32 u32 (convert.wrap baseOff))
+  (let symtabOff usize (convert.wrap (call @ir.alignUp base32 8)))
+  (let strtabOff usize (add.wrap symtabOff symtabSz))
+  (let dlineOff usize (add.wrap strtabOff strtabLen))
+  (let dabbrevOff usize (add.wrap dlineOff dlineLen))
+  (let dinfoOff usize (add.wrap dabbrevOff dabbrevSz))
+  (let shstrOff usize (add.wrap dinfoOff dinfoSz))
+  (let shstrEnd32 u32 (convert.wrap (add.wrap shstrOff shstrSz)))
+  (let shdrOff usize (convert.wrap (call @ir.alignUp shstrEnd32 8)))
+  (let finalSz usize (add.wrap shdrOff 512)) ; 8 section headers * 64 bytes
+  (if (> finalSz (len out)) (do (ret baseOff)))
+
+  ; Zero the appended region [baseOff..finalSz)
+  (loop [[i usize baseOff]]
+    (if (>= i finalSz) (do (break)))
+    (store (addr out [i]) 0)
+    (next (add.wrap i 1)))
+
+  ; Write .symtab: [0]=NULL, [1]=_start, [2..]=defined funcs
+  (let s1Off usize (add.wrap symtabOff 24))
+  (call @x64.put4 out s1Off 1) ; "_start"
+  (call @x64.put1 out (add.wrap s1Off 4) 18) ; STB_GLOBAL | STT_FUNC
+  (call @x64.put2 out (add.wrap s1Off 6) 1)  ; .text section index
+  (call @x64.put8 out (add.wrap s1Off 8) codeVaddr)
+  (call @x64.put8 out (add.wrap s1Off 16) (convert.wrap (load (addr ctx .StartSize))))
+
+  (loop [[di u32 0]]
+    (if (>= di defCnt) (do (break)))
+    (let f u32 (load (addr defFuncs [(convert.wrap di)])))
+    (let eo usize (add.wrap symtabOff (mul.wrap (convert.wrap (add.wrap 2 di)) 24)))
+    (let fOff u32 (load (addr ctx .FuncCodeOff [f])))
+    (let fEnd u32 (load (addr ctx .FuncCodeEnd [f])))
+    (call @x64.put4 out eo (load (addr symStrOffs [(convert.wrap di)])))
+    (call @x64.put1 out (add.wrap eo 4) 18)
+    (call @x64.put2 out (add.wrap eo 6) 1)
+    (call @x64.put8 out (add.wrap eo 8) (add.wrap codeVaddr (convert.wrap fOff)))
+    (call @x64.put8 out (add.wrap eo 16) (convert.wrap (sub.wrap fEnd fOff)))
+    (next (add.wrap di 1)))
+
+  ; Copy .strtab
+  (loop [[i usize 0]]
+    (if (>= i strtabLen) (do (break)))
+    (store (addr out [(add.wrap strtabOff i)]) (load (addr strtab [i])))
+    (next (add.wrap i 1)))
+
+  ; Copy .debug_line
+  (loop [[i usize 0]]
+    (if (>= i dlineLen) (do (break)))
+    (store (addr out [(add.wrap dlineOff i)]) (load (addr dline [i])))
+    (next (add.wrap i 1)))
+
+  ; Write .debug_abbrev
+  (call @x64.put1 out dabbrevOff 1)
+  (call @x64.put1 out (add.wrap dabbrevOff 1) 17) ; DW_TAG_compile_unit
+  (call @x64.put1 out (add.wrap dabbrevOff 2) 0)  ; DW_CHILDREN_no
+  (call @x64.put1 out (add.wrap dabbrevOff 3) 3)  ; DW_AT_name
+  (call @x64.put1 out (add.wrap dabbrevOff 4) 8)  ; DW_FORM_string
+  (call @x64.put1 out (add.wrap dabbrevOff 5) 16) ; DW_AT_stmt_list
+  (call @x64.put1 out (add.wrap dabbrevOff 6) 23) ; DW_FORM_sec_offset
+  (call @x64.put1 out (add.wrap dabbrevOff 7) 17) ; DW_AT_low_pc
+  (call @x64.put1 out (add.wrap dabbrevOff 8) 1)  ; DW_FORM_addr
+  (call @x64.put1 out (add.wrap dabbrevOff 9) 18) ; DW_AT_high_pc
+  (call @x64.put1 out (add.wrap dabbrevOff 10) 6) ; DW_FORM_data4
+  (call @x64.put1 out (add.wrap dabbrevOff 11) 0)
+  (call @x64.put1 out (add.wrap dabbrevOff 12) 0)
+  (call @x64.put1 out (add.wrap dabbrevOff 13) 0)
+
+  ; Write .debug_info (DWARF v4 CU)
+  (call @x64.put4 out dinfoOff 36) ; unit_length = 40 - 4
+  (call @x64.put2 out (add.wrap dinfoOff 4) 4) ; version = 4
+  (call @x64.put4 out (add.wrap dinfoOff 6) 0) ; debug_abbrev_offset = 0
+  (call @x64.put1 out (add.wrap dinfoOff 10) 8) ; address_size = 8
+  (call @x64.put1 out (add.wrap dinfoOff 11) 1) ; abbrev code 1
+  (let cuNm (slice u8) (bytes_of (text "fincore.fms")))
+  (loop [[k usize 0]]
+    (if (>= k 11) (do (break)))
+    (store (addr out [(add.wrap (add.wrap dinfoOff 12) k)]) (load (addr cuNm [k])))
+    (next (add.wrap k 1)))
+  (store (addr out [(add.wrap dinfoOff 23)]) 0)
+  (call @x64.put4 out (add.wrap dinfoOff 24) 0) ; DW_AT_stmt_list = 0
+  (call @x64.put8 out (add.wrap dinfoOff 28) codeVaddr) ; DW_AT_low_pc
+  (call @x64.put4 out (add.wrap dinfoOff 36) codeLen)   ; DW_AT_high_pc (offset from low_pc)
+
+  ; Copy .shstrtab
+  (loop [[i usize 0]]
+    (if (>= i shstrSz) (do (break)))
+    (store (addr out [(add.wrap shstrOff i)]) (load (addr shstrBytes [i])))
+    (next (add.wrap i 1)))
+
+  ; Section Headers (8 sections x 64 bytes)
+  ; [0]: NULL (already zeroed)
+  ; [1]: .text
+  (call @x64.putShdr out (add.wrap shdrOff 64) 1 1 6 codeVaddr codeOff (convert.wrap codeLen) 0 0 16 0)
+  ; [2]: .symtab (sh_link=3 .strtab, sh_info=1, sh_entsize=24)
+  (call @x64.putShdr out (add.wrap shdrOff 128) 7 2 0 0 (convert.wrap symtabOff) (convert.wrap symtabSz) 3 1 8 24)
+  ; [3]: .strtab
+  (call @x64.putShdr out (add.wrap shdrOff 192) 15 3 0 0 (convert.wrap strtabOff) (convert.wrap strtabLen) 0 0 1 0)
+  ; [4]: .debug_line
+  (call @x64.putShdr out (add.wrap shdrOff 256) 23 1 0 0 (convert.wrap dlineOff) (convert.wrap dlineLen) 0 0 1 0)
+  ; [5]: .debug_abbrev
+  (call @x64.putShdr out (add.wrap shdrOff 320) 35 1 0 0 (convert.wrap dabbrevOff) (convert.wrap dabbrevSz) 0 0 1 0)
+  ; [6]: .debug_info
+  (call @x64.putShdr out (add.wrap shdrOff 384) 49 1 0 0 (convert.wrap dinfoOff) (convert.wrap dinfoSz) 0 0 1 0)
+  ; [7]: .shstrtab
+  (call @x64.putShdr out (add.wrap shdrOff 448) 61 3 0 0 (convert.wrap shstrOff) (convert.wrap shstrSz) 0 0 1 0)
+
+  ; Patch ELF64 header section header fields: e_shoff(40), e_shentsize(58), e_shnum(60), e_shstrndx(62)
+  (call @x64.put8 out 40 (convert.wrap shdrOff))
+  (call @x64.put2 out 58 64)
+  (call @x64.put2 out 60 8)
+  (call @x64.put2 out 62 7)
+  (ret finalSz))
+
+(func @x64.WriteELF64 {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [out (slice u8)]] :ret usize :effects [Alloc State]}
   (let codeLen u32 (load (addr s .CodeLen)))
   (let roLen u32 (load (addr s .RoLen)))
   (let roOffInSeg u32 (call @ir.alignUp codeLen 16))
@@ -1535,7 +1912,7 @@
     (store (addr out [(add.wrap roStart (convert.wrap i))]) (load (addr s .RoBuf [i])))
     (next (add.wrap i 1)))
 
-  (ret totalSize))
+  (ret (call @x64.appendDebugSections s ctx m out totalSize)))
 
 ; WriteDynamicELF64 emits a dynamic Linux x64 ELF64 executable with PT_INTERP, PT_DYNAMIC,
 ; .dynstr, .dynsym, .hash, .rela.dyn (R_X86_64_GLOB_DAT + BIND_NOW), and .got.
@@ -1801,7 +2178,7 @@
   (call @x64.put8 out (add.wrap dPos 160) 0)
   (call @x64.put8 out (add.wrap dPos 168) 0)
 
-  (ret totalSize))
+  (ret (call @x64.appendDebugSections s ctx m out totalSize)))
 
 (func @x64.HasMainFunc {:params [[m (ptr @ir.Module)]] :ret bool :effects [State]}
   (let fcnt u32 (load (addr m .FuncCount)))
@@ -1879,6 +2256,7 @@
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
 
+  (store (addr ctx .StartSize) (load (addr s .CodeLen)))
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (if (not (load (addr m .Funcs [f] .IsExtern))) (do
@@ -1887,7 +2265,7 @@
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
-  (ret (call @x64.WriteELF64 s outELF)))
+  (ret (call @x64.WriteELF64 s ctx m outELF)))
 
 ; CompileTestModule compiles all test.* functions in m into a runnable Linux x64 ELF64
 ; test runner that writes '.' per passing test and exits 0 iff all tests return 0.
@@ -1995,6 +2373,7 @@
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
 
+  (store (addr ctx .StartSize) (load (addr s .CodeLen)))
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (if (not (load (addr m .Funcs [f] .IsExtern))) (do
@@ -2003,7 +2382,7 @@
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
-  (ret (call @x64.WriteELF64 s outELF)))
+  (ret (call @x64.WriteELF64 s ctx m outELF)))
 
 ; Ensure an extern function (lib, sym) exists in m.Funcs and ctx.Ext*, returning its extSlot index.
 (func @x64.ensureWinImport {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [lib str] [sym str]] :ret u32 :effects [Alloc State]}
