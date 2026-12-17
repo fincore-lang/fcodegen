@@ -62,11 +62,12 @@ func Missing(g const *highmir.Graph, x const *highverify.Analysis, h const *Heap
 	return n
 }
 
-func MissingAt(g const *highmir.Graph, x const *highverify.Analysis, h const *HeapSite) u32 {
+// MissingAt is the place of Missing: a node, and its execution for Ranges.Caller.
+func MissingAt(g const *highmir.Graph, x const *highverify.Analysis, h const *HeapSite) (u32, u32) {
 	c := x.Rng.Why(g, h.Node)
 	if h.Why != highverify.RejSize { c = x.Rng.WhyOften(g, h.Node) }
-	if c.Kind == highverify.CauseNone { return h.Node }
-	return c.Node
+	if c.Kind == highverify.CauseNone { return h.Node, x.Rng.StateOf(h.Node) }
+	return c.Node, c.At
 }
 
 func (o *ProgramPlan) note(node u32, why u8) {

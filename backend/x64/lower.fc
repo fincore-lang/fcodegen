@@ -587,6 +587,8 @@ func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool 
 	s.Reset()
 	lc.Win64 = win64
 	s.FuncCount = m.FuncCount
+	// A static address here is 8 bytes; a module for a smaller word does not fit this target.
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ { if m.GlobalRelocs[ri].Bytes != 0 { return false } }
 
 	// Assign .rodata / .bss offsets for all module globals + 512B universal aggregate/multi-return buffer
 	assignModuleGlobals(m, s)

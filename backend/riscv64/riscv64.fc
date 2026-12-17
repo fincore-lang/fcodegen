@@ -461,7 +461,7 @@ func (s *State) layoutGlobals(m const *ir.Module) bool {
 	}
 	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
 		gr := m.GlobalRelocs[ri]
-		if gr.GlobalID >= m.GlobalCount { return false }
+		if gr.GlobalID >= m.GlobalCount || gr.Bytes != 0 { return false }
 		at := s.GlobOff[gr.GlobalID] + gr.Offset
 		if gr.Kind == ir.GRelocGlobal {
 			if gr.Target >= m.GlobalCount { return false }
