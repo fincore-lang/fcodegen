@@ -1,5 +1,10 @@
-; Bounded algebraic rewrites. Each rewrite keeps the meaning of the instruction and records an
-; entry of the proof lineage.
+; True bounded E-Graph (aegraph) optimizer over Low-MIR (ir.Module):
+;   1. Union-Find with path compression (egFind / egUnion)
+;   2. Hash-Consing with commutativity canonicalization (GVN / pure CSE)
+;   3. Nondestructive Equality Saturation (identities, commutativity, associativity,
+;      constant reassociation, cancellation, strength reduction, congruence closure)
+;   4. Cost-Based Extraction with strict per-block SSA dominance and proof lineage.
+
 ; isPow2I64 says whether v is 2^k with k >= 1, and gives k.
 (func @opt.isPow2I64 {:params [[v i64]] :ret @opt.Pow2}
   (let zero u32 (const 0))
@@ -15,146 +20,811 @@
 
 ; setConst makes instruction idx the constant v with result dst of type ty.
 (func @opt.setConst {:params [[m (ptr @ir.Module)] [idx u32] [dst u32] [ty u32] [v i64] [flags u32]] :effects [State]}
+  (let oldFile u16 (load (addr m .Insts [(convert.wrap idx)] .File)))
+  (let oldLine u32 (load (addr m .Insts [(convert.wrap idx)] .Line)))
   (let cid u32 (call @ir.Module.AddConst m v))
-  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpConstInt 0 0 dst ty cid 0 0 flags 0))
+  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpConstInt 0 oldFile dst ty cid 0 0 flags oldLine))
   (ret))
 
 ; setCopy makes instruction idx a copy of value src with result dst of type ty.
 (func @opt.setCopy {:params [[m (ptr @ir.Module)] [idx u32] [dst u32] [ty u32] [src u32] [flags u32]] :effects [State]}
-  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpCopy 0 0 dst ty src 0 0 flags 0))
+  (let oldFile u16 (load (addr m .Insts [(convert.wrap idx)] .File)))
+  (let oldLine u32 (load (addr m .Insts [(convert.wrap idx)] .Line)))
+  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpCopy 0 oldFile dst ty src 0 0 flags oldLine))
   (ret))
 
-; shiftConst finds, in the entry block of function func_id and before instruction idx of block
-; bi, a constant instruction with the value sh. It returns its result, or 0 when there is none.
-; Only such a constant is visible at idx.
-(func @opt.shiftConst {:params [[m (ptr @ir.Module)] [func_id u32] [bi u32] [idx u32] [sh u32]] :ret u32 :effects [State]}
+; findVisibleConst finds a constant with value want (and matching size) in entry block or
+; before idx in block bi. Returns its ValueID or 0 if none exists.
+(func @opt.findVisibleConst {:params [[m (ptr @ir.Module)] [func_id u32] [bi u32] [idx u32] [wantTy u32] [want i64]] :ret u32 :effects [State]}
   (let v0 u32 (load (addr m .FuncCount)))
   (if (ule v0 func_id) (do (ret 0)))
-  (let entry u32 (load (addr m .Funcs [(convert.wrap func_id)] .EntryBlock)))
-  (let v1 bool (eq entry 0))
-  (let v2 u32 (load (addr m .BlockCount)))
-  (if (or v1 (ule v2 entry)) (do (ret 0)))
-  (let eb @ir.Block (load (addr m .Blocks [(convert.wrap entry)])))
-  (let from u32 (field eb .InstStart))
-  (let end u32 (add.wrap from (field eb .InstCount)))
-  (let lim u32 (if (and (eq entry bi) (ult idx end)) (do (yield idx)) (do (yield end))))
-  (let want i64 (convert.wrap sh))
-  (let zero u32 (const 0))
-  (let consts u32 (load (addr m .ConstCount)))
-  (let found u32 (loop [[ci u32 from]]
-    (if (ule lim ci) (do (break zero)))
-    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap ci)])))
-    (let a u32 (field ins .A))
-    (let dst u32 (field ins .Dst))
-    (if (or (or (ne (field ins .Op) @ir.OpConstInt) (ule consts a)) (eq dst 0)) (do (next (add.wrap ci 1))))
-    (let v i64 (call @ir.Module.Const m a))
-    (if (eq v want) (do (break dst)))
-    (next (add.wrap ci 1))))
-  (ret found))
-
-; RunEGraphRewrites applies algebraic identities and strength reduction to the integer
-; OpBinary instructions of m. is_const and const_val say which values are known constants;
-; OptimizeSteps fills them. It returns the number of rewrites.
-(func @opt.RunEGraphRewrites {:params [[m (ptr @ir.Module)] [is_const (slice bool)] [const_val (slice i64)]] :ret u32 :effects [State]}
   (let types (ptr @ir.TypeTable) (addr m .Types))
-  (let len usize (field is_const 1))
+  (let wantSz u32 (call @ir.TypeTable.SizeOf types wantTy))
+  (let consts u32 (load (addr m .ConstCount)))
+  (let entry u32 (load (addr m .Funcs [(convert.wrap func_id)] .EntryBlock)))
+  (let bc u32 (load (addr m .BlockCount)))
+  ; Search entry block first
+  (if (and (ne entry 0) (ult entry bc)) (do
+    (let eb @ir.Block (load (addr m .Blocks [(convert.wrap entry)])))
+    (let from u32 (field eb .InstStart))
+    (let end u32 (add.wrap from (field eb .InstCount)))
+    (let lim u32 (if (and (eq entry bi) (ult idx end)) (do (yield idx)) (do (yield end))))
+    (let foundE u32
+      (loop [[ci u32 from]]
+        (if (ule lim ci) (do (break 0)))
+        (let ins @ir.Inst (load (addr m .Insts [(convert.wrap ci)])))
+        (let dst u32 (field ins .Dst))
+        (if (and (eq (field ins .Op) @ir.OpConstInt) (and (ult (field ins .A) consts) (ne dst 0))) (do
+          (let v i64 (call @ir.Module.Const m (field ins .A)))
+          (if (eq v want) (do
+            (let tsz u32 (call @ir.TypeTable.SizeOf types (field ins .TypeID)))
+            (if (eq tsz wantSz) (do (break dst)))))))
+        (next (add.wrap ci 1))))
+    (if (ne foundE 0) (do (ret foundE)))))
+  ; Search current block bi before idx (if bi != entry)
+  (if (and (ne bi entry) (ult bi bc)) (do
+    (let cb @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (let from2 u32 (field cb .InstStart))
+    (let foundB u32
+      (loop [[ci u32 from2]]
+        (if (ule idx ci) (do (break 0)))
+        (let ins @ir.Inst (load (addr m .Insts [(convert.wrap ci)])))
+        (let dst u32 (field ins .Dst))
+        (if (and (eq (field ins .Op) @ir.OpConstInt) (and (ult (field ins .A) consts) (ne dst 0))) (do
+          (let v i64 (call @ir.Module.Const m (field ins .A)))
+          (if (eq v want) (do
+            (let tsz u32 (call @ir.TypeTable.SizeOf types (field ins .TypeID)))
+            (if (eq tsz wantSz) (do (break dst)))))))
+        (next (add.wrap ci 1))))
+    (if (ne foundB 0) (do (ret foundB)))))
+  (ret 0))
+
+; countValUsesInFunc counts total references to targetVal across function func_id (capped at 2).
+(func @opt.countValUsesInFunc {:params [[m (ptr @ir.Module)] [func_id u32] [targetVal u32]] :ret u32 :effects [State]}
+  (if (= targetVal 0) (do (ret 2)))
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap func_id)])))
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let argCnt u32 (load (addr m .ArgCount)))
+  (let uses u32
+    (loop [[rel u32 0] [ii u32 0] [cnt u32 0]]
+      (if (or (>= cnt 2) (>= rel bc)) (do (break cnt)))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+      (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 cnt)))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+      (let op u8 (field ins .Op))
+      (let aux u8 (field ins .Aux))
+      (let a u32 (field ins .A))
+      (let b u32 (field ins .B))
+      (let c u32 (field ins .C))
+      (let nx u32 (add.wrap ii 1))
+      (if (or (= op @ir.OpNop) (or (= op @ir.OpConstInt) (or (= op @ir.OpConstFloat) (or (= op @ir.OpConstBytes) (or (= op @ir.OpBr) (= op @ir.OpLoc))))))
+        (do (next rel nx cnt)))
+      (if (or (= op @ir.OpCall) (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall))) (do
+        (let c1 u32 (if (and (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall)) (= a targetVal)) (do (yield (add.wrap cnt 1))) (do (yield cnt))))
+        (let c2 u32
+          (loop [[k u32 0] [cc u32 c1]]
+            (if (or (>= k c) (>= (add.wrap b k) argCnt)) (do (break cc)))
+            (let av u32 (load (addr m .Args [(convert.wrap (add.wrap b k))])))
+            (let nc u32 (if (= av targetVal) (do (yield (add.wrap cc 1))) (do (yield cc))))
+            (next (add.wrap k 1) nc)))
+        (next rel nx c2)))
+      (let cA u32 (if (= a targetVal) (do (yield (add.wrap cnt 1))) (do (yield cnt))))
+      (let cB u32 (if (and (!= op @ir.OpFieldAddr) (and (!= op @ir.OpLoad) (and (!= op @ir.OpUnary) (and (!= op @ir.OpCopy) (and (!= op @ir.OpCast) (= b targetVal)))))) (do (yield (add.wrap cA 1))) (do (yield cA))))
+      (let cC u32 (if (and (or (= op @ir.OpSelect) (= op @ir.OpFatMake)) (= c targetVal)) (do (yield (add.wrap cB 1))) (do (yield cB))))
+      (next rel nx cC)))
+  (ret uses))
+
+; materializeConst finds or safely creates a constant `want` of type `wantTy` before `idx` in `bi`.
+; If no existing constant is visible, it can reuse an earlier OpNop slot in `bi`, or overwrite
+; single-use `candReuseVal` (when defined earlier in `bi` and used only once by `idx`).
+(func @opt.materializeConst {:params [[m (ptr @ir.Module)] [func_id u32] [bi u32] [idx u32] [wantTy u32] [want i64] [candReuseVal u32]] :ret u32 :effects [State]}
+  (let vis u32 (call @opt.findVisibleConst m func_id bi idx wantTy want))
+  (if (ne vis 0) (do (ret vis)))
+  ; Look for an OpNop slot earlier in block bi
+  (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+  (let bStart u32 (field blk .InstStart))
+  (let nopSlot u32
+    (loop [[ci u32 bStart]]
+      (if (ule idx ci) (do (break @opt.EGNone)))
+      (if (eq (load (addr m .Insts [(convert.wrap ci)] .Op)) @ir.OpNop) (do (break ci)))
+      (next (add.wrap ci 1))))
+  (if (ne nopSlot @opt.EGNone) (do
+    (let nv u32 (call @ir.Module.NewVal m wantTy))
+    (if (ne nv 0) (do
+      (let cid u32 (call @ir.Module.AddConst m want))
+      (let fl u32 (bit_or @ir.PFPure @ir.PFNoPanic))
+      (store (addr m .Insts [(convert.wrap nopSlot)]) (make @ir.OpConstInt 0 0 nv wantTy cid 0 0 fl 0))
+      (store (addr m .ValDefInst [(convert.wrap nv)]) (add.wrap nopSlot 1))
+      (ret nv)))))
+  ; Otherwise, if candReuseVal is defined earlier in block bi and has only 1 use (this inst), overwrite it
+  (if (ne candReuseVal 0) (do
+    (let defIdx u32
+      (loop [[ci u32 bStart]]
+        (if (ule idx ci) (do (break @opt.EGNone)))
+        (let d u32 (load (addr m .Insts [(convert.wrap ci)] .Dst)))
+        (if (eq d candReuseVal) (do (break ci)))
+        (next (add.wrap ci 1))))
+    (if (ne defIdx @opt.EGNone) (do
+      (let defOp u8 (load (addr m .Insts [(convert.wrap defIdx)] .Op)))
+      (let canOv bool (or (eq defOp @ir.OpConstInt) (eq defOp @ir.OpBinary)))
+      (if canOv (do
+        (let uses u32 (call @opt.countValUsesInFunc m func_id candReuseVal))
+        (if (eq uses 1) (do
+          (let fl u32 (bit_or @ir.PFPure @ir.PFNoPanic))
+          (call @opt.setConst m defIdx candReuseVal wantTy want fl)
+          (ret candReuseVal)))))))))
+  (ret 0))
+
+; ---- E-Graph Core: Union-Find + Hash-Consing + Congruence Closure ----
+
+(func @opt.egReset {:params [[eg (ptr @opt.EGraph)]] :effects [State]}
+  (let st u32 (add.wrap (load (addr eg .Stamp)) 1))
+  (store (addr eg .Stamp) st)
+  (store (addr eg .NodeCount) 0)
+  (store (addr eg .ClassCount) 0)
+  (store (addr eg .InstCount) 0)
+  (loop [[i usize 0]]
+    (if (>= i @opt.EGHashSize) (do (break)))
+    (store (addr eg .HashTab [i]) 0)
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @opt.egIsCommutative {:params [[aux u8]] :ret bool}
+  (if (or (= aux @ir.BinAdd) (= aux @ir.BinMul)) (do (ret true)))
+  (if (or (= aux @ir.BinAnd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))) (do (ret true)))
+  (ret false))
+
+(func @opt.egBinCost {:params [[aux u8]] :ret u32}
+  (if (= aux @ir.BinMul) (do (ret 5)))
+  (if (or (= aux @ir.BinSDiv) (or (= aux @ir.BinUDiv) (or (= aux @ir.BinSRem) (= aux @ir.BinURem)))) (do (ret 15)))
+  (ret 2))
+
+; Union-Find Find with path compression (bounded to 32 steps).
+(func @opt.egFind {:params [[eg (ptr @opt.EGraph)] [cid u32]] :ret u32 :effects [State]}
+  (let root u32
+    (loop [[c u32 cid] [step u32 0]]
+      (if (>= step 32) (do (break c)))
+      (let p u32 (load (addr eg .Classes [(convert.wrap c)] .Parent)))
+      (if (= p c) (do (break c)))
+      (next p (add.wrap step 1))))
+  ; Path compression
+  (loop [[c u32 cid] [step u32 0]]
+    (if (or (>= step 32) (= c root)) (do (break)))
+    (let p u32 (load (addr eg .Classes [(convert.wrap c)] .Parent)))
+    (store (addr eg .Classes [(convert.wrap c)] .Parent) root)
+    (next p (add.wrap step 1)))
+  (ret root))
+
+; Union-Find Union: merges e-classes c1 and c2, preserving constants, earliest BestVal, and node lists.
+; Returns true if two distinct classes were merged.
+(func @opt.egUnion {:params [[eg (ptr @opt.EGraph)] [c1 u32] [c2 u32]] :ret bool :effects [State]}
+  (let r1 u32 (call @opt.egFind eg c1))
+  (let r2 u32 (call @opt.egFind eg c2))
+  (if (= r1 r2) (do (ret false)))
+  ; Keep the lower-numbered root (earlier in block) as representative
+  (let keep u32 (if (< r1 r2) (do (yield r1)) (do (yield r2))))
+  (let drop u32 (if (< r1 r2) (do (yield r2)) (do (yield r1))))
+  (let pk (ptr @opt.EClass) (addr eg .Classes [(convert.wrap keep)]))
+  (let pd (ptr @opt.EClass) (addr eg .Classes [(convert.wrap drop)]))
+  (store (addr pd .Parent) keep)
+  ; Merge constant fact
+  (if (and (not (load (addr pk .HasConst))) (load (addr pd .HasConst))) (do
+    (store (addr pk .HasConst) true)
+    (store (addr pk .ConstVal) (load (addr pd .ConstVal)))))
+  ; Merge earliest dominating SSA value
+  (let kv u32 (load (addr pk .BestVal)))
+  (let dv u32 (load (addr pd .BestVal)))
+  (if (and (= kv 0) (!= dv 0)) (do
+    (store (addr pk .BestVal) dv)
+    (store (addr pk .BestValTy) (load (addr pd .BestValTy)))))
+  ; Splice drop's node linked list onto keep's node linked list
+  (let dHead u32 (load (addr pd .FirstNode)))
+  (if (!= dHead @opt.EGNone) (do
+    (let kHead u32 (load (addr pk .FirstNode)))
+    (if (= kHead @opt.EGNone)
+      (do (store (addr pk .FirstNode) dHead))
+      (do
+        ; Walk to tail of drop's list (bounded) and link to kHead
+        (let tail u32
+          (loop [[cur u32 dHead] [step u32 0]]
+            (if (>= step 256) (do (break cur)))
+            (let nx u32 (load (addr eg .Nodes [(convert.wrap cur)] .NextInClass)))
+            (if (= nx @opt.EGNone) (do (break cur)))
+            (next nx (add.wrap step 1))))
+        (store (addr eg .Nodes [(convert.wrap tail)] .NextInClass) kHead)
+        (store (addr pk .FirstNode) dHead)))
+    (store (addr pd .FirstNode) @opt.EGNone)))
+  (ret true))
+
+(func @opt.egHashNode {:params [[kind u8] [aux u8] [a u32] [b u32] [imm i64] [ty u32]] :ret u32}
+  (let h0 u64 (convert.wrap kind))
+  (let h1 u64 (bit_xor (mul.wrap h0 2654435761) (convert.wrap aux)))
+  (let h2 u64 (bit_xor (mul.wrap h1 2654435761) (convert.wrap a)))
+  (let h3 u64 (bit_xor (mul.wrap h2 2654435761) (convert.wrap b)))
+  (let immu u64 (convert.wrap imm))
+  (let h4 u64 (bit_xor (mul.wrap h3 2654435761) immu))
+  (let h5 u64 (bit_xor (mul.wrap h4 2654435761) (convert.wrap ty)))
+  (let h32 u32 (convert.wrap (bit_xor h5 (shr h5 17))))
+  (ret (bit_and h32 @opt.EGHashMask)))
+
+; Hash-cons an e-node into eg. Returns its e-class ID (or @opt.EGNone if table full).
+(func @opt.egAddNode {:params [[eg (ptr @opt.EGraph)] [kind u8] [aux u8] [a0 u32] [b0 u32] [imm i64] [ty u32]] :ret u32 :effects [State]}
+  ; Canonicalize child e-classes for compound ops
+  (let ca0 u32 (if (or (= kind @opt.EGBin) (or (= kind @opt.EGUn) (= kind @opt.EGCmp))) (do (yield (call @opt.egFind eg a0))) (do (yield a0))))
+  (let cb0 u32 (if (or (= kind @opt.EGBin) (= kind @opt.EGCmp)) (do (yield (call @opt.egFind eg b0))) (do (yield b0))))
+  ; Commutativity canonicalization: a <= b for Add, Mul, And, Or, Xor, Eq, Ne
+  (let comm bool (or (and (= kind @opt.EGBin) (call @opt.egIsCommutative aux)) (and (= kind @opt.EGCmp) (or (= aux @ir.CmpEq) (= aux @ir.CmpNe)))))
+  (let a u32 (if (and comm (> ca0 cb0)) (do (yield cb0)) (do (yield ca0))))
+  (let b u32 (if (and comm (> ca0 cb0)) (do (yield ca0)) (do (yield cb0))))
+
+  (let h u32 (call @opt.egHashNode kind aux a b imm ty))
+  (let slot u32
+    (loop [[step u32 0]]
+      (if (>= step 64) (do (break @opt.EGNone)))
+      (let idx u32 (bit_and (add.wrap h step) @opt.EGHashMask))
+      (let entry u32 (load (addr eg .HashTab [(convert.wrap idx)])))
+      (if (= entry 0) (do (break idx)))
+      (let ni u32 (sub.wrap entry 1))
+      (let nd (ptr @opt.ENode) (addr eg .Nodes [(convert.wrap ni)]))
+      (if (and (= (load (addr nd .Kind)) kind)
+               (and (= (load (addr nd .Aux)) aux)
+                    (and (= (load (addr nd .A)) a)
+                         (and (= (load (addr nd .B)) b)
+                              (and (= (load (addr nd .Imm)) imm)
+                                   (= (load (addr nd .Ty)) ty))))))
+        (do (break (add.wrap idx 65536)))) ; hit marker
+      (next (add.wrap step 1))))
+  (if (= slot @opt.EGNone) (do (ret @opt.EGNone)))
+  (if (>= slot 65536) (do
+    (let hitIdx u32 (sub.wrap slot 65536))
+    (let ni u32 (sub.wrap (load (addr eg .HashTab [(convert.wrap hitIdx)])) 1))
+    (ret (call @opt.egFind eg (load (addr eg .Nodes [(convert.wrap ni)] .Class))))))
+
+  ; Allocate new ENode and EClass
+  (let nc u32 (load (addr eg .NodeCount)))
+  (let cc u32 (load (addr eg .ClassCount)))
+  (if (or (>= (convert.wrap nc) @opt.EGMaxNodes) (>= (convert.wrap cc) @opt.EGMaxNodes)) (do (ret @opt.EGNone)))
+  (store (addr eg .Nodes [(convert.wrap nc)]) (make kind aux a b imm ty cc @opt.EGNone))
+  (let isC bool (= kind @opt.EGConst))
+  (let initVal u32 (if (= kind @opt.EGVal) (do (yield a)) (do (yield 0))))
+  (let initCost u32 (if isC (do (yield 0)) (do (if (= kind @opt.EGVal) (do (yield 1)) (do (yield 100))))))
+  (store (addr eg .Classes [(convert.wrap cc)]) (make cc isC imm initVal ty nc initCost (add.wrap nc 1)))
+  (store (addr eg .HashTab [(convert.wrap slot)]) (add.wrap nc 1))
+  (store (addr eg .NodeCount) (add.wrap nc 1))
+  (store (addr eg .ClassCount) (add.wrap cc 1))
+  (ret cc))
+
+(func @opt.egAddConst {:params [[eg (ptr @opt.EGraph)] [v i64] [ty u32]] :ret u32 :effects [State]}
+  (ret (call @opt.egAddNode eg @opt.EGConst 0 0 0 v ty)))
+
+(func @opt.egAddBin {:params [[eg (ptr @opt.EGraph)] [aux u8] [a u32] [b u32] [ty u32]] :ret u32 :effects [State]}
+  (ret (call @opt.egAddNode eg @opt.EGBin aux a b 0 ty)))
+
+(func @opt.egBindVal {:params [[eg (ptr @opt.EGraph)] [valId u32] [cid u32]] :effects [State]}
+  (let vi usize (convert.wrap valId))
+  (if (or (= valId 0) (>= vi @ir.MaxVals)) (do (ret)))
+  (store (addr eg .ValClass [vi]) (add.wrap cid 1))
+  (store (addr eg .ValStamp [vi]) (load (addr eg .Stamp)))
+  (ret))
+
+; Get or create the e-class for SSA ValueID v (consulting known global constants is_const/const_val).
+(func @opt.egGetVal {:params [[eg (ptr @opt.EGraph)] [v u32] [is_const (slice bool)] [const_val (slice i64)] [ty u32]] :ret u32 :effects [State]}
+  (let vi usize (convert.wrap v))
+  (if (or (= v 0) (>= vi @ir.MaxVals)) (do (ret @opt.EGNone)))
+  (let st u32 (load (addr eg .Stamp)))
+  (if (= (load (addr eg .ValStamp [vi])) st) (do
+    (let raw u32 (load (addr eg .ValClass [vi])))
+    (if (> raw 0) (do (ret (call @opt.egFind eg (sub.wrap raw 1)))))))
+  ; Check if v is a known constant from entry/earlier block
+  (let lenC usize (field is_const 1))
+  (if (< vi lenC) (do
+    (if (load (addr is_const [vi])) (do
+      (let cv i64 (load (addr const_val [vi])))
+      (let cc u32 (call @opt.egAddConst eg cv ty))
+      (if (!= cc @opt.EGNone) (do
+        (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+          (store (addr eg .Classes [(convert.wrap cc)] .BestVal) v)
+          (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+        (call @opt.egBindVal eg v cc)))
+      (ret cc)))))
+  ; External SSA value (param or defined in an earlier dominating block)
+  (let vc u32 (call @opt.egAddNode eg @opt.EGVal 0 v 0 0 ty))
+  (if (!= vc @opt.EGNone) (do
+    (call @opt.egBindVal eg v vc)))
+  (ret vc))
+
+; Rebuild hash-consing table after unions to establish congruence closure.
+(func @opt.egRebuild {:params [[eg (ptr @opt.EGraph)]] :ret bool :effects [State]}
+  (loop [[i usize 0]]
+    (if (>= i @opt.EGHashSize) (do (break)))
+    (store (addr eg .HashTab [i]) 0)
+    (next (add.wrap i 1)))
+  (let nc u32 (load (addr eg .NodeCount)))
+  (let merged bool
+    (loop [[ni u32 0] [ch bool false]]
+      (if (>= ni nc) (do (break ch)))
+      (let nd (ptr @opt.ENode) (addr eg .Nodes [(convert.wrap ni)]))
+      (let kind u8 (load (addr nd .Kind)))
+      (let aux u8 (load (addr nd .Aux)))
+      (let a0 u32 (load (addr nd .A)))
+      (let b0 u32 (load (addr nd .B)))
+      (let imm i64 (load (addr nd .Imm)))
+      (let ty u32 (load (addr nd .Ty)))
+      (let ca0 u32 (if (or (= kind @opt.EGBin) (or (= kind @opt.EGUn) (= kind @opt.EGCmp))) (do (yield (call @opt.egFind eg a0))) (do (yield a0))))
+      (let cb0 u32 (if (or (= kind @opt.EGBin) (= kind @opt.EGCmp)) (do (yield (call @opt.egFind eg b0))) (do (yield b0))))
+      (let comm bool (or (and (= kind @opt.EGBin) (call @opt.egIsCommutative aux)) (and (= kind @opt.EGCmp) (or (= aux @ir.CmpEq) (= aux @ir.CmpNe)))))
+      (let a u32 (if (and comm (> ca0 cb0)) (do (yield cb0)) (do (yield ca0))))
+      (let b u32 (if (and comm (> ca0 cb0)) (do (yield ca0)) (do (yield cb0))))
+      (store (addr nd .A) a)
+      (store (addr nd .B) b)
+      (let myC u32 (call @opt.egFind eg (load (addr nd .Class))))
+      (store (addr nd .Class) myC)
+      ; Re-insert into HashTab; if canonical duplicate exists, union their e-classes!
+      (let h u32 (call @opt.egHashNode kind aux a b imm ty))
+      (let didMerge bool
+        (loop [[step u32 0]]
+          (if (>= step 64) (do (break false)))
+          (let idx u32 (bit_and (add.wrap h step) @opt.EGHashMask))
+          (let entry u32 (load (addr eg .HashTab [(convert.wrap idx)])))
+          (if (= entry 0) (do
+            (store (addr eg .HashTab [(convert.wrap idx)]) (add.wrap ni 1))
+            (break false)))
+          (let oi u32 (sub.wrap entry 1))
+          (let od (ptr @opt.ENode) (addr eg .Nodes [(convert.wrap oi)]))
+          (if (and (= (load (addr od .Kind)) kind)
+                   (and (= (load (addr od .Aux)) aux)
+                        (and (= (load (addr od .A)) a)
+                             (and (= (load (addr od .B)) b)
+                                  (and (= (load (addr od .Imm)) imm)
+                                       (= (load (addr od .Ty)) ty))))))
+            (do
+              (let otherC u32 (call @opt.egFind eg (load (addr od .Class))))
+              (break (call @opt.egUnion eg myC otherC))))
+          (next (add.wrap step 1))))
+      (next (add.wrap ni 1) (or ch didMerge))))
+  (ret merged))
+
+; ---- Equality Saturation Rules ----
+
+; Apply algebraic rewrites, associativity/constant-reassociation, cancellation, and strength reduction.
+(func @opt.egSaturate {:params [[eg (ptr @opt.EGraph)] [types (ptr @ir.TypeTable)]] :effects [State]}
+  (loop [[round u32 0]]
+    (if (>= round @opt.EGMaxSatRounds) (do (break)))
+    (let nc u32 (load (addr eg .NodeCount)))
+    (let changed bool
+      (loop [[ni u32 0] [ch bool false]]
+        (if (>= ni nc) (do (break ch)))
+        (let nd @opt.ENode (load (addr eg .Nodes [(convert.wrap ni)])))
+        (if (!= (field nd .Kind) @opt.EGBin) (do (next (add.wrap ni 1) ch)))
+        (let aux u8 (field nd .Aux))
+        (let ty u32 (field nd .Ty))
+        (let ca u32 (call @opt.egFind eg (field nd .A)))
+        (let cb u32 (call @opt.egFind eg (field nd .B)))
+        (let cc u32 (call @opt.egFind eg (field nd .Class)))
+        (let hasA bool (load (addr eg .Classes [(convert.wrap ca)] .HasConst)))
+        (let hasB bool (load (addr eg .Classes [(convert.wrap cb)] .HasConst)))
+        (let va i64 (load (addr eg .Classes [(convert.wrap ca)] .ConstVal)))
+        (let vb i64 (load (addr eg .Classes [(convert.wrap cb)] .ConstVal)))
+        (let tySz u32 (call @ir.TypeTable.SizeOf types ty))
+        (let tyBits i64 (convert.wrap (mul.wrap tySz 8)))
+
+        ; 1. Constant folding inside E-Graph (64-bit integer)
+        (let ch1 bool
+          (if (and hasA (and hasB (= tySz 8)))
+            (do
+              (let fd @opt.Folded (call @opt.foldBin aux va vb))
+              (if (field fd .Ok)
+                (do
+                  (let kC u32 (call @opt.egAddConst eg (field fd .Val) ty))
+                  (if (!= kC @opt.EGNone) (do (yield (or ch (call @opt.egUnion eg cc kC)))) (do (yield ch))))
+                (do (yield ch))))
+            (do (yield ch))))
+
+        ; 2. Self-identities: x - x == 0, x ^ x == 0, x & x == x, x | x == x
+        (let ch2 bool
+          (if (= ca cb)
+            (do
+              (if (or (= aux @ir.BinSub) (= aux @ir.BinXor))
+                (do
+                  (let zC u32 (call @opt.egAddConst eg 0 ty))
+                  (if (!= zC @opt.EGNone) (do (yield (or ch1 (call @opt.egUnion eg cc zC)))) (do (yield ch1))))
+                (do
+                  (if (or (= aux @ir.BinAnd) (= aux @ir.BinOr))
+                    (do (yield (or ch1 (call @opt.egUnion eg cc ca))))
+                    (do (yield ch1))))))
+            (do (yield ch1))))
+
+        ; 3. Right constant identities: x+0, x-0, x|0, x^0, x<<0, x>>0 -> x; x*1, x/1 -> x; x*0, x&0 -> 0
+        (let isShift bool (or (= aux @ir.BinShl) (or (= aux @ir.BinLShr) (= aux @ir.BinAShr))))
+        (let zeroRightId bool (or (= aux @ir.BinAdd) (or (= aux @ir.BinSub) (or (= aux @ir.BinOr) (or (= aux @ir.BinXor) isShift)))))
+        (let ch3 bool
+          (if hasB
+            (do
+              (if (and (= vb 0) zeroRightId) (do (yield (or ch2 (call @opt.egUnion eg cc ca))))
+                (do (if (and (= vb 1) (or (= aux @ir.BinMul) (or (= aux @ir.BinSDiv) (= aux @ir.BinUDiv))))
+                  (do (yield (or ch2 (call @opt.egUnion eg cc ca))))
+                  (do (if (and (= vb 0) (or (= aux @ir.BinMul) (= aux @ir.BinAnd)))
+                    (do
+                      (let zC u32 (call @opt.egAddConst eg 0 ty))
+                      (if (!= zC @opt.EGNone) (do (yield (or ch2 (call @opt.egUnion eg cc zC)))) (do (yield ch2))))
+                    (do (yield ch2))))))))
+            (do (yield ch2))))
+
+        ; 4. Left constant identities: 0+x, 0|x, 0^x, 1*x -> x; 0*x, 0&x -> 0
+        (let ch4 bool
+          (if hasA
+            (do
+              (if (and (= va 0) (or (= aux @ir.BinAdd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))
+                (do (yield (or ch3 (call @opt.egUnion eg cc cb))))
+                (do (if (and (= va 1) (= aux @ir.BinMul))
+                  (do (yield (or ch3 (call @opt.egUnion eg cc cb))))
+                  (do (if (and (= va 0) (or (= aux @ir.BinMul) (= aux @ir.BinAnd)))
+                    (do
+                      (let zC u32 (call @opt.egAddConst eg 0 ty))
+                      (if (!= zC @opt.EGNone) (do (yield (or ch3 (call @opt.egUnion eg cc zC)))) (do (yield ch3))))
+                    (do (yield ch3))))))))
+            (do (yield ch3))))
+
+        ; 5. Strength reduction (2^k):
+        ;    x * 2^k == x << k (and x * 2 == x + x)
+        ;    x udiv 2^k == x lshr k
+        ;    x urem 2^k == x & (2^k - 1)
+        (let ch5 bool
+          (if hasB
+            (do
+              (let p2 @opt.Pow2 (call @opt.isPow2I64 vb))
+              (if (field p2 .Ok)
+                (do
+                  (let sh64 i64 (convert.wrap (field p2 .Shift)))
+                  (if (= aux @ir.BinMul)
+                    (do
+                      (let kC u32 (call @opt.egAddConst eg sh64 ty))
+                      (let shN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinShl ca kC ty))) (do (yield @opt.EGNone))))
+                      (let cA bool (if (!= shN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc shN)))) (do (yield ch4))))
+                      (if (= sh64 1)
+                        (do
+                          (let addN u32 (call @opt.egAddBin eg @ir.BinAdd ca ca ty))
+                          (if (!= addN @opt.EGNone) (do (yield (or cA (call @opt.egUnion eg cc addN)))) (do (yield cA))))
+                        (do (yield cA))))
+                    (do (if (= aux @ir.BinUDiv)
+                      (do
+                        (let kC u32 (call @opt.egAddConst eg sh64 ty))
+                        (let srN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinLShr ca kC ty))) (do (yield @opt.EGNone))))
+                        (if (!= srN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc srN)))) (do (yield ch4))))
+                      (do (if (= aux @ir.BinURem)
+                        (do
+                          (let maskVal i64 (sub.wrap vb 1))
+                          (let mC u32 (call @opt.egAddConst eg maskVal ty))
+                          (let andN u32 (if (!= mC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinAnd ca mC ty))) (do (yield @opt.EGNone))))
+                          (if (!= andN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc andN)))) (do (yield ch4))))
+                        (do (yield ch4))))))))
+                (do (yield ch4))))
+            (do (yield ch4))))
+
+        ; Also check left power-of-2 constant for commutative Mul (2^k * x -> x << k)
+        (let ch5b bool
+          (if (and hasA (= aux @ir.BinMul))
+            (do
+              (let p2 @opt.Pow2 (call @opt.isPow2I64 va))
+              (if (field p2 .Ok)
+                (do
+                  (let sh64 i64 (convert.wrap (field p2 .Shift)))
+                  (let kC u32 (call @opt.egAddConst eg sh64 ty))
+                  (let shN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinShl cb kC ty))) (do (yield @opt.EGNone))))
+                  (if (!= shN @opt.EGNone) (do (yield (or ch5 (call @opt.egUnion eg cc shN)))) (do (yield ch5))))
+                (do (yield ch5))))
+            (do (yield ch5))))
+
+        ; 6. Associativity + constant reassociation + cancellation via e-class child list of ca:
+        ;    (x + c1) + c2 == x + (c1 + c2), (x * c1) * c2 == x * (c1 * c2),
+        ;    (x & c1) & c2 == x & (c1 & c2), (x | c1) | c2 == x | (c1 | c2),
+        ;    (x ^ c1) ^ c2 == x ^ (c1 ^ c2), (x << c1) << c2 == x << (c1 + c2),
+        ;    (x + y) - y == x, (x - y) + y == x, (x ^ y) ^ y == x
+        (let ch6 bool
+          (loop [[cn u32 (load (addr eg .Classes [(convert.wrap ca)] .FirstNode))] [step u32 0] [acc bool ch5b]]
+            (if (or (= cn @opt.EGNone) (>= step 16)) (do (break acc)))
+            (let subN @opt.ENode (load (addr eg .Nodes [(convert.wrap cn)])))
+            (let nextCn u32 (field subN .NextInClass))
+            (if (!= (field subN .Kind) @opt.EGBin) (do (next nextCn (add.wrap step 1) acc)))
+            (let sAux u8 (field subN .Aux))
+            (let sx u32 (call @opt.egFind eg (field subN .A)))
+            (let sy u32 (call @opt.egFind eg (field subN .B)))
+            ; Cancellation: (sx + sy) - cb == sx when sy == cb (or sx == cb -> sy)
+            (if (and (= aux @ir.BinSub) (= sAux @ir.BinAdd)) (do
+              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))))
+            ; Cancellation: (sx - sy) + cb == sx when sy == cb
+            (if (and (= aux @ir.BinAdd) (and (= sAux @ir.BinSub) (= sy cb))) (do
+              (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+            ; Cancellation: (sx ^ sy) ^ cb == sx when sy == cb (or sx == cb -> sy)
+            (if (and (= aux @ir.BinXor) (= sAux @ir.BinXor)) (do
+              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))))
+            ; Constant reassociation on 64-bit integer ops when cb is constant and sx or sy is constant
+            (let isAssocOp bool (or (= aux @ir.BinAdd) (or (= aux @ir.BinMul) (or (= aux @ir.BinAnd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))))
+            (if (and hasB (and (= tySz 8) (and isAssocOp (= sAux aux)))) (do
+              (let sxHasC bool (load (addr eg .Classes [(convert.wrap sx)] .HasConst)))
+              (let syHasC bool (load (addr eg .Classes [(convert.wrap sy)] .HasConst)))
+              (if (or sxHasC syHasC) (do
+                (let baseC u32 (if syHasC (do (yield sx)) (do (yield sy))))
+                (let c1 i64 (if syHasC (do (yield (load (addr eg .Classes [(convert.wrap sy)] .ConstVal)))) (do (yield (load (addr eg .Classes [(convert.wrap sx)] .ConstVal))))))
+                (let folded @opt.Folded (call @opt.foldBin aux c1 vb))
+                (if (field folded .Ok) (do
+                  (let kComb u32 (call @opt.egAddConst eg (field folded .Val) ty))
+                  (if (!= kComb @opt.EGNone) (do
+                    (let reassoc u32 (call @opt.egAddBin eg aux baseC kComb ty))
+                    (if (!= reassoc @opt.EGNone) (do
+                      (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc reassoc)))))))))))))
+            ; Shift reassociation: (sx << c1) << c2 == sx << (c1 + c2) when 0 <= c1, c2 and c1+c2 < width
+            (if (and hasB (and (= aux @ir.BinShl) (= sAux @ir.BinShl))) (do
+              (if (load (addr eg .Classes [(convert.wrap sy)] .HasConst)) (do
+                (let c1 i64 (load (addr eg .Classes [(convert.wrap sy)] .ConstVal)))
+                (if (and (sle 0 c1) (sle 0 vb)) (do
+                  (let sumSh i64 (add.wrap c1 vb))
+                  (if (slt sumSh tyBits) (do
+                    (let kComb u32 (call @opt.egAddConst eg sumSh ty))
+                    (if (!= kComb @opt.EGNone) (do
+                      (let shN u32 (call @opt.egAddBin eg @ir.BinShl sx kComb ty))
+                      (if (!= shN @opt.EGNone) (do
+                        (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc shN)))))))))))))))
+            (next nextCn (add.wrap step 1) acc)))
+
+        ; 7. Symmetric rules inspecting cb's child list:
+        ;    ca + (0 - y) == ca - y; (x + y) + (0 - y) == x; (x - y) + ca when ca == y -> x;
+        ;    ca ^ (sx ^ sy) when ca == sx or ca == sy; constant reassociation when ca is constant!
+        (let ch7 bool
+          (loop [[cn u32 (load (addr eg .Classes [(convert.wrap cb)] .FirstNode))] [step u32 0] [acc bool ch6]]
+            (if (or (= cn @opt.EGNone) (>= step 16)) (do (break acc)))
+            (let subN @opt.ENode (load (addr eg .Nodes [(convert.wrap cn)])))
+            (let nextCn u32 (field subN .NextInClass))
+            (if (!= (field subN .Kind) @opt.EGBin) (do (next nextCn (add.wrap step 1) acc)))
+            (let sAux u8 (field subN .Aux))
+            (let sx u32 (call @opt.egFind eg (field subN .A)))
+            (let sy u32 (call @opt.egFind eg (field subN .B)))
+            ; ca + (0 - sy) == ca - sy
+            (if (and (= aux @ir.BinAdd) (= sAux @ir.BinSub)) (do
+              (if (and (load (addr eg .Classes [(convert.wrap sx)] .HasConst)) (= (load (addr eg .Classes [(convert.wrap sx)] .ConstVal)) 0)) (do
+                (let subC u32 (call @opt.egAddBin eg @ir.BinSub ca sy ty))
+                (if (!= subC @opt.EGNone) (do
+                  (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc subC)))))))))
+            ; ca + (sx - ca) == sx
+            (if (and (= aux @ir.BinAdd) (and (= sAux @ir.BinSub) (= sy ca))) (do
+              (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+            ; ca ^ (sx ^ sy) == sy (if ca == sx) or sx (if ca == sy)
+            (if (and (= aux @ir.BinXor) (= sAux @ir.BinXor)) (do
+              (if (= sx ca) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))
+              (if (= sy ca) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))))
+            ; Constant reassociation when ca is constant and cb = (base op c1)
+            (let isAssocOp bool (or (= aux @ir.BinAdd) (or (= aux @ir.BinMul) (or (= aux @ir.BinAnd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))))
+            (if (and hasA (and (= tySz 8) (and isAssocOp (= sAux aux)))) (do
+              (let sxHasC bool (load (addr eg .Classes [(convert.wrap sx)] .HasConst)))
+              (let syHasC bool (load (addr eg .Classes [(convert.wrap sy)] .HasConst)))
+              (if (or sxHasC syHasC) (do
+                (let baseC u32 (if syHasC (do (yield sx)) (do (yield sy))))
+                (let c1 i64 (if syHasC (do (yield (load (addr eg .Classes [(convert.wrap sy)] .ConstVal)))) (do (yield (load (addr eg .Classes [(convert.wrap sx)] .ConstVal))))))
+                (let folded @opt.Folded (call @opt.foldBin aux va c1))
+                (if (field folded .Ok) (do
+                  (let kComb u32 (call @opt.egAddConst eg (field folded .Val) ty))
+                  (if (!= kComb @opt.EGNone) (do
+                    (let reassoc u32 (call @opt.egAddBin eg aux baseC kComb ty))
+                    (if (!= reassoc @opt.EGNone) (do
+                      (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc reassoc)))))))))))))
+            (next nextCn (add.wrap step 1) acc)))
+
+        (next (add.wrap ni 1) ch7)))
+    (let rebuilt bool (call @opt.egRebuild eg))
+    (if (and (not changed) (not rebuilt)) (do (break)))
+    (next (add.wrap round 1)))
+  (ret))
+
+; ---- Cost-Based Extraction & Per-Block Driver ----
+
+; RunEGraphRewrites runs the bounded E-Graph (Union-Find + Hash-Consing + Equality Saturation
+; + Cost-Based Extraction) over every basic block of m, preserving SSA dominance and proof lineage.
+(func @opt.RunEGraphRewrites {:params [[m (ptr @ir.Module)] [is_const (slice bool)] [const_val (slice i64)]] :ret u32 :effects [Alloc State]}
+  (let eg (ptr @opt.EGraph) (new))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
   (let block_count u32 (load (addr m .BlockCount)))
-  (let zero u32 (const 0))
-  (let one u32 (const 1))
+  (let const_count u32 (load (addr m .ConstCount)))
   (let pure u32 (const @ir.PFPure))
   (let pass u8 (const @ir.PassEGraph))
-  (let kind u8 (const 0))
+  (let kind0 u8 (const 0))
   (let no bool (const false))
-  (let rewrites u32 (loop [[bi u32 one] [ii u32 zero] [r u32 zero]]
-    (if (ule block_count bi) (do (break r)))
-    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
-    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero r)))
-    (let func_id u32 (field blk .FuncID))
-    (let idx u32 (add.wrap (field blk .InstStart) ii))
-    (let nx u32 (add.wrap ii 1))
-    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
-    (let dst u32 (field ins .Dst))
-    (let ty u32 (field ins .TypeID))
-    (if (or (ne (field ins .Op) @ir.OpBinary) (eq dst 0)) (do (next bi nx r)))
-    (let float bool (call @ir.TypeTable.IsFloat types ty))
-    (if float (do (next bi nx r)))
-    (let a u32 (field ins .A))
-    (let b u32 (field ins .B))
-    (let ai usize (convert.wrap a))
-    (let bi_ usize (convert.wrap b))
-    (if (or (ule len ai) (ule len bi_)) (do (next bi nx r)))
-    (let ca bool (load (addr is_const [ai])))
-    (let cb bool (load (addr is_const [bi_])))
-    (let va i64 (load (addr const_val [ai])))
-    (let vb i64 (load (addr const_val [bi_])))
-    (let aux u8 (field ins .Aux))
-    (let flags u32 (field ins .ProofFlags))
-    (let flags_pure u32 (bit_or flags @ir.PFPure))
-    (let flags_const u32 (bit_or flags_pure @ir.PFNoPanic))
-    (let c0 i64 (const 0))
-    (let add bool (eq aux @ir.BinAdd))
-    (let sub bool (eq aux @ir.BinSub))
-    (let mul bool (eq aux @ir.BinMul))
-    (let and_ bool (eq aux @ir.BinAnd))
-    (let or_ bool (eq aux @ir.BinOr))
-    (let xor bool (eq aux @ir.BinXor))
-    (let shift bool (or (or (eq aux @ir.BinShl) (eq aux @ir.BinLShr)) (eq aux @ir.BinAShr)))
-    (let div bool (or (eq aux @ir.BinSDiv) (eq aux @ir.BinUDiv)))
-    ; Self-identities: x - x = 0, x ^ x = 0, x & x = x, x | x = x.
-    (let same bool (eq a b))
-    (if (and same (or sub xor)) (do
-      (call @opt.setConst m idx dst ty c0 flags_const)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r 1))))
-    (if (and same (or and_ or_)) (do
-      (call @opt.setCopy m idx dst ty a flags_pure)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r 1))))
-    ; Right operand: x + 0, x - 0, x | 0, x ^ 0 and shifts by 0 are x; x * 1 and x / 1 are x;
-    ; x * 0 and x & 0 are 0.
-    (let zero_right bool (or (or (or add sub) (or or_ xor)) shift))
-    (if (and (and cb (eq vb 0)) zero_right) (do
-      (call @opt.setCopy m idx dst ty a flags_pure)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r 1))))
-    (if (and (and cb (eq vb 1)) (or mul div)) (do
-      (call @opt.setCopy m idx dst ty a flags_pure)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r 1))))
-    (if (and (and cb (eq vb 0)) (or mul and_)) (do
-      (call @opt.setConst m idx dst ty c0 flags_const)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r 1))))
-    ; Strength reduction: x * 2^k becomes x << k when a constant k is already visible.
-    ; The instruction keeps its place, so the checks of the left operand below still run.
-    (let r2 u32 (if (and cb mul) (do
-      (let p2 @opt.Pow2 (call @opt.isPow2I64 vb))
-      (let sh u32 (field p2 .Shift))
-      (let kdst u32 (if (field p2 .Ok) (do
-        (let got u32 (call @opt.shiftConst m func_id bi idx sh))
-        (yield got)) (do (yield zero))))
-      (let r_sr u32 (if (ne kdst 0) (do
-        (store (addr m .Insts [(convert.wrap idx)] .Aux) @ir.BinShl)
-        (store (addr m .Insts [(convert.wrap idx)] .B) kdst)
-        (let sir u32 (const @ir.PFShiftInRange))
-        (call @ir.Module.AddProofFlags m func_id idx pass sir)
-        (yield (add.wrap r 1))) (do (yield r))))
-      (yield r_sr)) (do (yield r))))
-    ; Left operand: 0 + x, 0 | x, 0 ^ x and 1 * x are x; 0 * x and 0 & x are 0.
-    (if (and (and ca (eq va 0)) (or (or add or_) xor)) (do
-      (call @opt.setCopy m idx dst ty b flags_pure)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r2 1))))
-    (if (and (and ca (eq va 1)) mul) (do
-      (call @opt.setCopy m idx dst ty b flags_pure)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r2 1))))
-    (if (and (and ca (eq va 0)) (or mul and_)) (do
-      (call @opt.setConst m idx dst ty c0 flags_const)
-      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
-      (next bi nx (add.wrap r2 1))))
-    (next bi nx r2)))
+
+  (let totalRewrites u32
+    (loop [[bi u32 1] [rew u32 0]]
+      (if (ule block_count bi) (do (break rew)))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+      (let icnt u32 (field blk .InstCount))
+      (if (= icnt 0) (do (next (add.wrap bi 1) rew)))
+      (let func_id u32 (field blk .FuncID))
+      (let bStart u32 (field blk .InstStart))
+
+      ; 1. Reset per-block E-Graph (O(1) stamped value table)
+      (call @opt.egReset eg)
+
+      ; 2. Build E-Graph from instructions in block bi (Hash-Consing + GVN/CSE)
+      (loop [[ii u32 0]]
+        (if (>= ii icnt) (do (break)))
+        (let idx u32 (add.wrap bStart ii))
+        (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+        (let op u8 (field ins .Op))
+        (let dst u32 (field ins .Dst))
+        (let ty u32 (field ins .TypeID))
+        (if (= dst 0) (do (next (add.wrap ii 1))))
+        (if (call @ir.TypeTable.IsFloat types ty) (do (next (add.wrap ii 1))))
+
+        (if (and (= op @ir.OpConstInt) (< (field ins .A) const_count)) (do
+          (let cv i64 (call @ir.Module.Const m (field ins .A)))
+          (let cc u32 (call @opt.egAddConst eg cv ty))
+          (if (!= cc @opt.EGNone) (do
+            (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+              (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+              (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+            (call @opt.egBindVal eg dst cc)))
+          (next (add.wrap ii 1))))
+
+        (if (= op @ir.OpCopy) (do
+          (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+          (if (!= ca @opt.EGNone) (do
+            (let sa u32 (call @ir.TypeTable.SizeOf types (load (addr m .ValType [(convert.wrap (field ins .A))]))))
+            (let sd u32 (call @ir.TypeTable.SizeOf types ty))
+            (if (= sa sd) (do (call @opt.egBindVal eg dst ca)))))
+          (next (add.wrap ii 1))))
+
+        (if (= op @ir.OpBinary) (do
+          (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+          (let cb u32 (call @opt.egGetVal eg (field ins .B) is_const const_val ty))
+          (if (and (!= ca @opt.EGNone) (!= cb @opt.EGNone)) (do
+            (let cc u32 (call @opt.egAddBin eg (field ins .Aux) ca cb ty))
+            (if (!= cc @opt.EGNone) (do
+              (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+                (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+                (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+              (call @opt.egBindVal eg dst cc)
+              (let k u32 (load (addr eg .InstCount)))
+              (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+                (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+                (store (addr eg .InstClass [(convert.wrap k)]) cc)
+                (store (addr eg .InstCount) (add.wrap k 1))))))))
+          (next (add.wrap ii 1))))
+
+        (if (= op @ir.OpUnary) (do
+          (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+          (if (!= ca @opt.EGNone) (do
+            (let cc u32 (call @opt.egAddNode eg @opt.EGUn (field ins .Aux) ca 0 0 ty))
+            (if (!= cc @opt.EGNone) (do
+              (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+                (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+                (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+              (call @opt.egBindVal eg dst cc)
+              (let k u32 (load (addr eg .InstCount)))
+              (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+                (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+                (store (addr eg .InstClass [(convert.wrap k)]) cc)
+                (store (addr eg .InstCount) (add.wrap k 1))))))))
+          (next (add.wrap ii 1))))
+
+        (if (= op @ir.OpCmp) (do
+          (let opTy u32 (load (addr m .ValType [(convert.wrap (field ins .A))])))
+          (if (not (call @ir.TypeTable.IsFloat types opTy)) (do
+            (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val opTy))
+            (let cb u32 (call @opt.egGetVal eg (field ins .B) is_const const_val opTy))
+            (if (and (!= ca @opt.EGNone) (!= cb @opt.EGNone)) (do
+              (let cc u32 (call @opt.egAddNode eg @opt.EGCmp (field ins .Aux) ca cb 0 ty))
+              (if (!= cc @opt.EGNone) (do
+                (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+                  (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+                  (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+                (call @opt.egBindVal eg dst cc)
+                (let k u32 (load (addr eg .InstCount)))
+                (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+                  (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+                  (store (addr eg .InstClass [(convert.wrap k)]) cc)
+                  (store (addr eg .InstCount) (add.wrap k 1))))))))))
+          (next (add.wrap ii 1))))
+
+        (next (add.wrap ii 1)))
+
+      ; 3. Equality Saturation (bounded rounds + congruence closure)
+      (let recordedCnt u32 (load (addr eg .InstCount)))
+      (if (> recordedCnt 0) (do
+        (call @opt.egSaturate eg types)))
+
+      ; 4. Cost-Based Extraction
+      (let blkRew u32
+        (loop [[k u32 0] [r u32 0]]
+          (if (>= k recordedCnt) (do (break r)))
+          (let idx u32 (load (addr eg .InstIdx [(convert.wrap k)])))
+          (let rc u32 (call @opt.egFind eg (load (addr eg .InstClass [(convert.wrap k)]))))
+          (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+          (let op u8 (field ins .Op))
+          (let dst u32 (field ins .Dst))
+          (let ty u32 (field ins .TypeID))
+          (let flags u32 (field ins .ProofFlags))
+          (let flags_pure u32 (bit_or flags @ir.PFPure))
+          (let flags_const u32 (bit_or flags_pure @ir.PFNoPanic))
+
+          ; Priority 1 (Cost 0): E-class saturated to a constant!
+          (if (load (addr eg .Classes [(convert.wrap rc)] .HasConst)) (do
+            (let cval i64 (load (addr eg .Classes [(convert.wrap rc)] .ConstVal)))
+            (call @opt.setConst m idx dst ty cval flags_const)
+            (call @ir.Module.RecordLineage m func_id idx pass kind0 no pure)
+            (next (add.wrap k 1) (add.wrap r 1))))
+
+          ; Priority 2 (Cost 1): E-class has an earlier dominating SSA value (identity / cancellation / GVN CSE)!
+          (let bv u32 (load (addr eg .Classes [(convert.wrap rc)] .BestVal)))
+          (if (and (!= bv 0) (!= bv dst)) (do
+            (let bvSz u32 (call @ir.TypeTable.SizeOf types (load (addr eg .Classes [(convert.wrap rc)] .BestValTy))))
+            (let dSz u32 (call @ir.TypeTable.SizeOf types ty))
+            (if (= bvSz dSz) (do
+              (call @opt.setCopy m idx dst ty bv flags_pure)
+              (call @ir.Module.RecordLineage m func_id idx pass kind0 no pure)
+              (next (add.wrap k 1) (add.wrap r 1))))))
+
+          ; Priority 3 (Cost 2..5): For OpBinary, extract cheaper or reassociated EGBin in the same e-class!
+          (if (= op @ir.OpBinary) (do
+            (let origAux u8 (field ins .Aux))
+            (let origA u32 (field ins .A))
+            (let origB u32 (field ins .B))
+            (let origCost u32 (call @opt.egBinCost origAux))
+            ; Search e-class node list for strictly cheaper op OR reassociated (base op combinedConst)
+            (let bestNode u32
+              (loop [[cn u32 (load (addr eg .Classes [(convert.wrap rc)] .FirstNode))] [step u32 0] [best u32 @opt.EGNone] [bestC u32 origCost]]
+                (if (or (= cn @opt.EGNone) (>= step 32)) (do (break best)))
+                (let nd @opt.ENode (load (addr eg .Nodes [(convert.wrap cn)])))
+                (let nxCn u32 (field nd .NextInClass))
+                (if (!= (field nd .Kind) @opt.EGBin) (do (next nxCn (add.wrap step 1) best bestC)))
+                (let nAux u8 (field nd .Aux))
+                (let nc u32 (call @opt.egBinCost nAux))
+                (let nA0 u32 (call @opt.egFind eg (field nd .A)))
+                (let nB0 u32 (call @opt.egFind eg (field nd .B)))
+                (let swapC bool (and (call @opt.egIsCommutative nAux) (and (load (addr eg .Classes [(convert.wrap nA0)] .HasConst)) (not (load (addr eg .Classes [(convert.wrap nB0)] .HasConst))))))
+                (let nA u32 (if swapC (do (yield nB0)) (do (yield nA0))))
+                (let nB u32 (if swapC (do (yield nA0)) (do (yield nB0))))
+                (let aVal u32 (load (addr eg .Classes [(convert.wrap nA)] .BestVal)))
+                (let bHasC bool (load (addr eg .Classes [(convert.wrap nB)] .HasConst)))
+                (let bVal u32 (load (addr eg .Classes [(convert.wrap nB)] .BestVal)))
+                ; Prefer strictly cheaper op (e.g. Mul->Shl, UDiv->LShr, URem->And)
+                (if (and (< nc bestC) (and (!= aVal 0) (or bHasC (!= bVal 0)))) (do
+                  (next nxCn (add.wrap step 1) cn nc)))
+                ; Or constant reassociation: same cost, same op, but operand A is an earlier SSA value
+                ; (aVal != origA && aVal != dst) and operand B is a newly combined constant!
+                (if (and (= nc bestC) (and (= nAux origAux) (and bHasC (and (!= aVal 0) (and (!= aVal origA) (and (!= aVal dst) (= best @opt.EGNone))))))) (do
+                  (next nxCn (add.wrap step 1) cn nc)))
+                (next nxCn (add.wrap step 1) best bestC)))
+            (if (!= bestNode @opt.EGNone) (do
+              (let bn @opt.ENode (load (addr eg .Nodes [(convert.wrap bestNode)])))
+              (let bAux u8 (field bn .Aux))
+              (let bA0 u32 (call @opt.egFind eg (field bn .A)))
+              (let bB0 u32 (call @opt.egFind eg (field bn .B)))
+              (let bSwap bool (and (call @opt.egIsCommutative bAux) (and (load (addr eg .Classes [(convert.wrap bA0)] .HasConst)) (not (load (addr eg .Classes [(convert.wrap bB0)] .HasConst))))))
+              (let bA u32 (if bSwap (do (yield bB0)) (do (yield bA0))))
+              (let bB u32 (if bSwap (do (yield bA0)) (do (yield bB0))))
+              (let lhsV u32 (load (addr eg .Classes [(convert.wrap bA)] .BestVal)))
+              (let rhsV u32
+                (if (load (addr eg .Classes [(convert.wrap bB)] .HasConst))
+                  (do
+                    (let wantC i64 (load (addr eg .Classes [(convert.wrap bB)] .ConstVal)))
+                    ; Candidate single-use value to reuse: origB (for strength reduction) or origA (for reassociation)
+                    (let reuseCand u32 (if (!= lhsV origA) (do (yield origA)) (do (yield origB))))
+                    (yield (call @opt.materializeConst m func_id bi idx ty wantC reuseCand)))
+                  (do (yield (load (addr eg .Classes [(convert.wrap bB)] .BestVal))))))
+              (if (and (!= lhsV 0) (and (!= rhsV 0) (and (!= lhsV dst) (!= rhsV dst)))) (do
+                (store (addr m .Insts [(convert.wrap idx)] .Aux) bAux)
+                (store (addr m .Insts [(convert.wrap idx)] .A) lhsV)
+                (store (addr m .Insts [(convert.wrap idx)] .B) rhsV)
+                (if (or (= bAux @ir.BinShl) (= bAux @ir.BinLShr)) (do
+                  (call @ir.Module.AddProofFlags m func_id idx pass @ir.PFShiftInRange)))
+                (call @ir.Module.RecordLineage m func_id idx pass kind0 no pure)
+                (next (add.wrap k 1) (add.wrap r 1))))))))
+
+          (next (add.wrap k 1) r)))
+
+      (next (add.wrap bi 1) (add.wrap rew blkRew))))
+
   (let v0 (ptr u32) (addr m .EGraphRewrites))
   (let v1 u32 (load (addr m .EGraphRewrites)))
-  (store v0 (add.wrap v1 rewrites))
-  (ret rewrites))
+  (store v0 (add.wrap v1 totalRewrites))
+  (ret totalRewrites))

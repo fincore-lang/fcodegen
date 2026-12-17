@@ -56,3 +56,53 @@
 ; The result of isPow2I64: Ok when the number is 2^Shift with Shift >= 1.
 (type @opt.Pow2 (struct [Shift u32] [Ok bool]))
 
+; Bounded per-block E-Graph (aegraph) limits and node kinds.
+(const @opt.EGMaxNodes usize 2048)
+(const @opt.EGHashSize usize 4096)
+(const @opt.EGHashMask u32 4095)
+(const @opt.EGMaxSatRounds u32 4)
+(const @opt.EGMaxInsts usize 1024)
+(const @opt.EGNone u32 4294967295)
+
+(const @opt.EGConst u8 1)
+(const @opt.EGVal   u8 2)
+(const @opt.EGBin   u8 3)
+(const @opt.EGUn    u8 4)
+(const @opt.EGCmp   u8 5)
+
+; An e-node in the E-Graph. NextInClass chains all e-nodes belonging to the same e-class.
+(type @opt.ENode (struct
+  [Kind u8]
+  [Aux u8]
+  [A u32]
+  [B u32]
+  [Imm i64]
+  [Ty u32]
+  [Class u32]
+  [NextInClass u32]))
+
+; An e-class in the Union-Find forest with best known constant and earliest dominating SSA value.
+(type @opt.EClass (struct
+  [Parent u32]
+  [HasConst bool]
+  [ConstVal i64]
+  [BestVal u32]
+  [BestValTy u32]
+  [FirstNode u32]
+  [BestCost u32]
+  [BestNode u32]))
+
+; Reusable per-block E-Graph workspace (Union-Find + Hash-Consing + O(1) stamped value map).
+(type @opt.EGraph (struct
+  [Nodes (array @opt.ENode @opt.EGMaxNodes)]
+  [NodeCount u32]
+  [Classes (array @opt.EClass @opt.EGMaxNodes)]
+  [ClassCount u32]
+  [HashTab (array u32 @opt.EGHashSize)]
+  [ValClass (array u32 @ir.MaxVals)]
+  [ValStamp (array u32 @ir.MaxVals)]
+  [Stamp u32]
+  [InstIdx (array u32 @opt.EGMaxInsts)]
+  [InstClass (array u32 @opt.EGMaxInsts)]
+  [InstCount u32]))
+
