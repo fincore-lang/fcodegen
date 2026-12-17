@@ -815,6 +815,14 @@
   (store (addr st .Steps) 0)
   (let h0 u64 (call @opt.OptState.hash st m))
   (store (addr st .Hash) h0)
+  ; 0. Single-block small function inlining (runs before CopyProp / ConstFold / E-Graph / Andersen).
+  (let ist (ptr @opt.InlineState) (new))
+  (let inlined u32 (call @opt.RunInline m ist))
+  (if (ne inlined 0) (do
+    (let s0 bool (call @opt.OptState.step st m @ir.PassOptCopyProp @ir.ProofRewrite inlined limit))
+    (if s0 (do
+      (let vInl u32 (load (addr st .Steps)))
+      (ret vInl)))))
   (let zero u32 (const 0))
   (let no bool (const false))
   (let reached bool (loop [[round u32 zero]]

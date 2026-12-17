@@ -119,3 +119,17 @@
   [Stamp u32]
   [PromotedCount u32]))
 
+; Single-block small function inliner workspace (O(1) stamped value remapping).
+(const @opt.InlineMaxLeafInsts u32 16)
+(const @opt.InlineMaxNonLeafInsts u32 12)
+(const @opt.InlineMaxBlockInsts u32 384)
+(const @opt.InlineMaxRounds u32 2)
+(const @opt.InlineMaxSites u32 4000)
+
+(type @opt.InlineState (struct
+  [CanInline (array bool @ir.MaxFuncs)]
+  [MapVal    (array u32 @ir.MaxVals)]
+  [MapStamp  (array u32 @ir.MaxVals)]
+  [Stamp     u32]
+  [TotalInlined u32]))
+

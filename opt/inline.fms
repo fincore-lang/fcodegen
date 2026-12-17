@@ -1,0 +1,256 @@
+; Single-Block Small Function Inliner over Low-MIR (ir.Module).
+; Inlines small single-block functions (<= 16 insts for leaf, <= 12 insts for non-leaf)
+; before CopyProp, ConstFold, E-Graph, DCE, and Andersen so downstream passes optimize
+; the inlined body directly in the caller's context.
+
+(func @opt.inlMapGet {:params [[st (ptr @opt.InlineState)] [v u32] [stamp u32]] :ret u32 :effects [State]}
+  (if (= v 0) (do (ret 0)))
+  (let vi usize (convert.wrap v))
+  (if (>= vi @ir.MaxVals) (do (ret v)))
+  (if (= (load (addr st .MapStamp [vi])) stamp) (do
+    (ret (load (addr st .MapVal [vi])))))
+  (ret v))
+
+(func @opt.inlMapSet {:params [[st (ptr @opt.InlineState)] [oldV u32] [newV u32] [stamp u32]] :effects [State]}
+  (if (= oldV 0) (do (ret)))
+  (let vi usize (convert.wrap oldV))
+  (if (>= vi @ir.MaxVals) (do (ret)))
+  (store (addr st .MapVal [vi]) newV)
+  (store (addr st .MapStamp [vi]) stamp)
+  (ret))
+
+(func @opt.canInlineFunc {:params [[m (ptr @ir.Module)] [fid u32]] :ret bool :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (if (or (>= fid fcnt) (>= (convert.wrap fid) @ir.MaxFuncs)) (do (ret false)))
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap fid)])))
+  (if (or (field fn .IsExtern) (!= (field fn .BlockCount) 1)) (do (ret false)))
+  (let bid u32 (field fn .BlockStart))
+  (if (>= bid (load (addr m .BlockCount))) (do (ret false)))
+  (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bid)])))
+  (let icnt u32 (field blk .InstCount))
+  (if (or (= icnt 0) (> icnt @opt.InlineMaxLeafInsts)) (do (ret false)))
+  (let bStart u32 (field blk .InstStart))
+  ; Final instruction must be a single-value or void OpReturn (Aux <= 1)
+  (let lastIns @ir.Inst (load (addr m .Insts [(convert.wrap (sub.wrap (add.wrap bStart icnt) 1))])))
+  (if (or (!= (field lastIns .Op) @ir.OpReturn) (> (field lastIns .Aux) 1)) (do (ret false)))
+
+  ; Inspect all instructions before final OpReturn
+  (let bodyLim u32 (sub.wrap icnt 1))
+  (let scanRes u32
+    (loop [[ii u32 0] [hasCall u32 0]]
+      (if (>= ii bodyLim) (do (break hasCall)))
+      (let op u8 (load (addr m .Insts [(convert.wrap (add.wrap bStart ii))] .Op)))
+      (let bad1 bool (or (= op @ir.OpReturn) (or (= op @ir.OpBr) (or (= op @ir.OpCondBr) (= op @ir.OpSwitch)))))
+      (let bad2 bool (or (= op @ir.OpAlloca) (or (= op @ir.OpAllocLinear) (or (= op @ir.OpRegionEnter) (or (= op @ir.OpRegionAlloc) (= op @ir.OpRegionExit))))))
+      (let bad3 bool (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (or (= op @ir.OpContStart) (or (= op @ir.OpContYield) (or (= op @ir.OpContResume) (= op @ir.OpFuncAddr)))))))
+      (if (or bad1 (or bad2 bad3)) (do (break 99)))
+      (let hc u32 (if (or (= op @ir.OpCall) (or (= op @ir.OpCallIndirect) (= op @ir.OpSyscall))) (do (yield 1)) (do (yield hasCall))))
+      (next (add.wrap ii 1) hc)))
+  (if (= scanRes 99) (do (ret false)))
+  (if (and (= scanRes 1) (> icnt @opt.InlineMaxNonLeafInsts)) (do (ret false)))
+  (ret true))
+
+; Reserve the entire nested argument list before copying any part of a call.
+(func @opt.inlineFits {:params [[m (ptr @ir.Module)] [fid u32] [room u32]] :ret bool :effects [State]}
+  (let bid u32 (load (addr m .Funcs [fid] .BlockStart)))
+  (let b @ir.Block (load (addr m .Blocks [bid])))
+  (if (> (field b .InstCount) room) (do (ret false)))
+  (loop [[i u32 0] [used u32 (load (addr m .ArgCount))]]
+    (if (>= i (field b .InstCount)) (do (break)))
+    (let ins @ir.Inst (load (addr m .Insts [(add.wrap (field b .InstStart) i)])))
+    (let kinds @ir.OperandKinds (call @ir.OperandKindsOf (field ins .Op) (field ins .Aux)))
+    (if (= (field kinds .Args) @ir.ArgsVals) (do
+      (let n u32 (add.wrap used (field ins .C)))
+      (if (>= (convert.wrap n) @ir.MaxArgs) (do (ret false)))
+      (next (add.wrap i 1) n)))
+    (next (add.wrap i 1) used))
+  (ret true))
+
+; RunInline performs up to InlineMaxRounds passes of single-block small function inlining.
+; Returns the total number of inlined call sites.
+(func @opt.RunInline {:params [[m (ptr @ir.Module)] [ist (ptr @opt.InlineState)]] :ret u32 :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (let maxInsts u32 (convert.wrap @ir.MaxInsts))
+  (let maxVals u32 (convert.wrap @ir.MaxVals))
+  (let maxArgs u32 (convert.wrap @ir.MaxArgs))
+
+  (let totalInlined u32
+    (loop [[round u32 0] [tot u32 0]]
+      (if (or (>= round @opt.InlineMaxRounds) (>= tot @opt.InlineMaxSites)) (do (break tot)))
+
+      ; Refresh eligibility table (a previously-small function may have grown after round 0)
+      (loop [[f u32 0]]
+        (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break)))
+        (store (addr ist .CanInline [(convert.wrap f)]) (call @opt.canInlineFunc m f))
+        (next (add.wrap f 1)))
+
+      (let bc u32 (load (addr m .BlockCount)))
+      (let roundInl u32
+        (loop [[bi u32 1] [ri u32 0]]
+          (if (or (>= bi bc) (>= (add.wrap tot ri) @opt.InlineMaxSites)) (do (break ri)))
+          (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+          (let icnt u32 (field blk .InstCount))
+          (if (or (= icnt 0) (>= icnt @opt.InlineMaxBlockInsts)) (do (next (add.wrap bi 1) ri)))
+          (let callerFid u32 (field blk .FuncID))
+          (let bStart u32 (field blk .InstStart))
+
+          ; Quick scan: check if block bi has any inlineable OpCall and estimate extra space needed
+          (let extraInsts u32
+            (loop [[ii u32 0] [ext u32 0]]
+              (if (>= ii icnt) (do (break ext)))
+              (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap bStart ii))])))
+              (if (= (field ins .Op) @ir.OpCall) (do
+                (let callee u32 (field ins .A))
+                (if (and (!= callee callerFid) (and (< callee fcnt) (< (convert.wrap callee) @ir.MaxFuncs))) (do
+                  (if (load (addr ist .CanInline [(convert.wrap callee)])) (do
+                    (let cBlk u32 (load (addr m .Funcs [(convert.wrap callee)] .BlockStart)))
+                    (let cIcnt u32 (load (addr m .Blocks [(convert.wrap cBlk)] .InstCount)))
+                    (next (add.wrap ii 1) (add.wrap ext cIcnt))))))))
+              (next (add.wrap ii 1) ext)))
+
+          (if (= extraInsts 0) (do (next (add.wrap bi 1) ri)))
+
+          ; Capacity guard before cloning block bi to end of m.Insts[]
+          (let curIc u32 (load (addr m .InstCount)))
+          (let curVc u32 (load (addr m .ValCount)))
+          (let curAc u32 (load (addr m .ArgCount)))
+          (let needInsts u32 (add.wrap icnt extraInsts))
+          (if (or (>= (add.wrap curIc (add.wrap needInsts 64)) maxInsts)
+                  (or (>= (add.wrap curVc (add.wrap extraInsts 64)) maxVals)
+                      (>= (add.wrap curAc 256) maxArgs)))
+            (do (break ri)))
+
+          ; Clone block bi to newStart = curIc, expanding each inlineable OpCall in place
+          (let newStart u32 curIc)
+          (let blkInl u32
+            (loop [[ii u32 0] [biInl u32 0]]
+              (if (>= ii icnt) (do (break biInl)))
+              (let origIdx u32 (add.wrap bStart ii))
+              (let ins @ir.Inst (load (addr m .Insts [(convert.wrap origIdx)])))
+              (let curBlkSz u32 (sub.wrap (load (addr m .InstCount)) newStart))
+              (let canDo bool
+                (if (and (= (field ins .Op) @ir.OpCall) (and (< (add.wrap (add.wrap tot ri) biInl) @opt.InlineMaxSites) (< curBlkSz @opt.InlineMaxBlockInsts)))
+                  (do
+                    (let callee u32 (field ins .A))
+                    (if (and (!= callee callerFid) (and (< callee fcnt) (< (convert.wrap callee) @ir.MaxFuncs)))
+                      (do
+                        (if (not (load (addr ist .CanInline [(convert.wrap callee)]))) (do (yield false))
+                          (do
+                            (let tail u32 (sub.wrap (sub.wrap icnt ii) 1))
+                            (let room u32 (sub.wrap @opt.InlineMaxBlockInsts (add.wrap curBlkSz tail)))
+                            (yield (call @opt.inlineFits m callee room)))))
+                      (do (yield false))))
+                  (do (yield false))))
+
+              (if (not canDo)
+                (do
+                  (let wIdx u32 (load (addr m .InstCount)))
+                  (store (addr m .Insts [(convert.wrap wIdx)]) ins)
+                  (store (addr m .InstCount) (add.wrap wIdx 1))
+                  (let d u32 (field ins .Dst))
+                  (if (!= d 0) (do
+                    (store (addr m .ValDefInst [(convert.wrap d)]) (add.wrap wIdx 1))))
+                  (next (add.wrap ii 1) biInl))
+                (do
+                  ; Inline callee!
+                  (let callee u32 (field ins .A))
+                  (let callArgStart u32 (field ins .B))
+                  (let callArgCnt u32 (field ins .C))
+                  (let callDst u32 (field ins .Dst))
+                  (let callTy u32 (field ins .TypeID))
+                  (let callFile u16 (field ins .File))
+                  (let callLine u32 (field ins .Line))
+
+                  (let stamp u32 (add.wrap (load (addr ist .Stamp)) 1))
+                  (store (addr ist .Stamp) stamp)
+
+                  ; Bind callee parameters -> caller arguments
+                  (let cFn @ir.Func (load (addr m .Funcs [(convert.wrap callee)])))
+                  (let cpStart u32 (field cFn .ParamStart))
+                  (let cpCnt u32 (field cFn .ParamCount))
+                  (let bindCnt u32 (if (< cpCnt callArgCnt) (do (yield cpCnt)) (do (yield callArgCnt))))
+                  (loop [[pi u32 0]]
+                    (if (>= pi bindCnt) (do (break)))
+                    (let pv u32 (load (addr m .ParamVals [(convert.wrap (add.wrap cpStart pi))])))
+                    (let av u32 (load (addr m .Args [(convert.wrap (add.wrap callArgStart pi))])))
+                    (call @opt.inlMapSet ist pv av stamp)
+                    (next (add.wrap pi 1)))
+
+                  ; Clone callee's body instructions (all except final OpReturn)
+                  (let cBlk @ir.Block (load (addr m .Blocks [(convert.wrap (field cFn .BlockStart))])))
+                  (let cStart u32 (field cBlk .InstStart))
+                  (let cIcnt u32 (field cBlk .InstCount))
+                  (let cBodyLim u32 (sub.wrap cIcnt 1))
+                  (loop [[ci u32 0]]
+                    (if (>= ci cBodyLim) (do (break)))
+                    (let cins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap cStart ci))])))
+                    (let cop u8 (field cins .Op))
+                    (let caux u8 (field cins .Aux))
+                    (let cdst u32 (field cins .Dst))
+                    (let cty u32 (field cins .TypeID))
+                    (let ca u32 (field cins .A))
+                    (let cb u32 (field cins .B))
+                    (let cc u32 (field cins .C))
+                    (let ok @ir.OperandKinds (call @ir.OperandKindsOf cop caux))
+                    (let na u32
+                      (if (or (= (field ok .A) @ir.OKVal) (and (= (field ok .A) @ir.OKOptVal) (!= ca 0)))
+                        (do (yield (call @opt.inlMapGet ist ca stamp)))
+                        (do (yield ca))))
+                    (let nb u32
+                      (if (= (field ok .Args) @ir.ArgsVals)
+                        (do
+                          (let newAStart u32 (load (addr m .ArgCount)))
+                            (loop [[ak u32 0]]
+                              (if (>= ak cc) (do (break)))
+                              (let oldAv u32 (load (addr m .Args [(convert.wrap (add.wrap cb ak))])))
+                              (let newAv u32 (call @opt.inlMapGet ist oldAv stamp))
+                              (store (addr m .Args [(convert.wrap (add.wrap newAStart ak))]) newAv)
+                              (next (add.wrap ak 1)))
+                            (store (addr m .ArgCount) (add.wrap newAStart cc))
+                            (yield newAStart))
+                        (do (if (or (= (field ok .B) @ir.OKVal) (and (= (field ok .B) @ir.OKOptVal) (!= cb 0)))
+                          (do (yield (call @opt.inlMapGet ist cb stamp)))
+                          (do (yield cb))))))
+                    (let nc u32
+                      (if (or (= (field ok .C) @ir.OKVal) (and (= (field ok .C) @ir.OKOptVal) (!= cc 0)))
+                        (do (yield (call @opt.inlMapGet ist cc stamp)))
+                        (do (yield cc))))
+                    (let newDst u32
+                      (if (!= cdst 0)
+                        (do
+                          (let vty u32 (load (addr m .ValType [(convert.wrap cdst)])))
+                          (let nv u32 (call @ir.Module.NewVal m vty))
+                          (call @opt.inlMapSet ist cdst nv stamp)
+                          (yield nv))
+                        (do (yield 0))))
+                    (let wIdx u32 (load (addr m .InstCount)))
+                    (let useFile u16 (if (!= callLine 0) (do (yield callFile)) (do (yield (field cins .File)))))
+                    (let useLine u32 (if (!= callLine 0) (do (yield callLine)) (do (yield (field cins .Line)))))
+                    (store (addr m .Insts [(convert.wrap wIdx)]) (make cop caux useFile newDst cty na nb nc (field cins .ProofFlags) useLine))
+                    (store (addr m .InstCount) (add.wrap wIdx 1))
+                    (if (!= newDst 0) (do
+                      (store (addr m .ValDefInst [(convert.wrap newDst)]) (add.wrap wIdx 1))))
+                    (next (add.wrap ci 1)))
+
+                  ; Emit OpCopy for return value if callDst != 0
+                  (let retIns @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap cStart cBodyLim))])))
+                  (if (and (!= callDst 0) (and (= (field retIns .Aux) 1) (!= (field retIns .A) 0))) (do
+                    (let mappedRet u32 (call @opt.inlMapGet ist (field retIns .A) stamp))
+                    (let wIdx u32 (load (addr m .InstCount)))
+                    (store (addr m .Insts [(convert.wrap wIdx)]) (make @ir.OpCopy 0 callFile callDst callTy mappedRet 0 0 @ir.PFPure callLine))
+                    (store (addr m .InstCount) (add.wrap wIdx 1))
+                    (store (addr m .ValDefInst [(convert.wrap callDst)]) (add.wrap wIdx 1))))
+                  (next (add.wrap ii 1) (add.wrap biInl 1))))))
+
+          ; Point block bi to its new contiguous instruction slice
+          (let newEnd u32 (load (addr m .InstCount)))
+          (store (addr m .Blocks [(convert.wrap bi)] .InstStart) newStart)
+          (store (addr m .Blocks [(convert.wrap bi)] .InstCount) (sub.wrap newEnd newStart))
+          (store (addr ist .CanInline [callerFid]) (call @opt.canInlineFunc m callerFid))
+          (next (add.wrap bi 1) (add.wrap ri blkInl))))
+
+      (if (= roundInl 0) (do (break tot)))
+      (next (add.wrap round 1) (add.wrap tot roundInl))))
+
+  (store (addr ist .TotalInlined) totalInlined)
+  (ret totalInlined))

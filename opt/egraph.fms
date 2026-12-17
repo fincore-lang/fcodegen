@@ -417,7 +417,7 @@
               (if (field fd .Ok)
                 (do
                   (let kC u32 (call @opt.egAddConst eg (field fd .Val) ty))
-                  (if (!= kC @opt.EGNone) (do (yield (or ch (call @opt.egUnion eg cc kC)))) (do (yield ch))))
+                  (if (!= kC @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc kC) ch))) (do (yield ch))))
                 (do (yield ch))))
             (do (yield ch))))
 
@@ -428,10 +428,10 @@
               (if (or (= aux @ir.BinSub) (= aux @ir.BinXor))
                 (do
                   (let zC u32 (call @opt.egAddConst eg 0 ty))
-                  (if (!= zC @opt.EGNone) (do (yield (or ch1 (call @opt.egUnion eg cc zC)))) (do (yield ch1))))
+                  (if (!= zC @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc zC) ch1))) (do (yield ch1))))
                 (do
                   (if (or (= aux @ir.BinAnd) (= aux @ir.BinOr))
-                    (do (yield (or ch1 (call @opt.egUnion eg cc ca))))
+                    (do (yield (or (call @opt.egUnion eg cc ca) ch1)))
                     (do (yield ch1))))))
             (do (yield ch1))))
 
@@ -441,13 +441,13 @@
         (let ch3 bool
           (if hasB
             (do
-              (if (and (= vb 0) zeroRightId) (do (yield (or ch2 (call @opt.egUnion eg cc ca))))
+              (if (and (= vb 0) zeroRightId) (do (yield (or (call @opt.egUnion eg cc ca) ch2)))
                 (do (if (and (= vb 1) (or (= aux @ir.BinMul) (or (= aux @ir.BinSDiv) (= aux @ir.BinUDiv))))
-                  (do (yield (or ch2 (call @opt.egUnion eg cc ca))))
+                  (do (yield (or (call @opt.egUnion eg cc ca) ch2)))
                   (do (if (and (= vb 0) (or (= aux @ir.BinMul) (= aux @ir.BinAnd)))
                     (do
                       (let zC u32 (call @opt.egAddConst eg 0 ty))
-                      (if (!= zC @opt.EGNone) (do (yield (or ch2 (call @opt.egUnion eg cc zC)))) (do (yield ch2))))
+                      (if (!= zC @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc zC) ch2))) (do (yield ch2))))
                     (do (yield ch2))))))))
             (do (yield ch2))))
 
@@ -456,13 +456,13 @@
           (if hasA
             (do
               (if (and (= va 0) (or (= aux @ir.BinAdd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))
-                (do (yield (or ch3 (call @opt.egUnion eg cc cb))))
+                (do (yield (or (call @opt.egUnion eg cc cb) ch3)))
                 (do (if (and (= va 1) (= aux @ir.BinMul))
-                  (do (yield (or ch3 (call @opt.egUnion eg cc cb))))
+                  (do (yield (or (call @opt.egUnion eg cc cb) ch3)))
                   (do (if (and (= va 0) (or (= aux @ir.BinMul) (= aux @ir.BinAnd)))
                     (do
                       (let zC u32 (call @opt.egAddConst eg 0 ty))
-                      (if (!= zC @opt.EGNone) (do (yield (or ch3 (call @opt.egUnion eg cc zC)))) (do (yield ch3))))
+                      (if (!= zC @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc zC) ch3))) (do (yield ch3))))
                     (do (yield ch3))))))))
             (do (yield ch3))))
 
@@ -481,23 +481,23 @@
                     (do
                       (let kC u32 (call @opt.egAddConst eg sh64 ty))
                       (let shN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinShl ca kC ty))) (do (yield @opt.EGNone))))
-                      (let cA bool (if (!= shN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc shN)))) (do (yield ch4))))
+                      (let cA bool (if (!= shN @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc shN) ch4))) (do (yield ch4))))
                       (if (= sh64 1)
                         (do
                           (let addN u32 (call @opt.egAddBin eg @ir.BinAdd ca ca ty))
-                          (if (!= addN @opt.EGNone) (do (yield (or cA (call @opt.egUnion eg cc addN)))) (do (yield cA))))
+                          (if (!= addN @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc addN) cA))) (do (yield cA))))
                         (do (yield cA))))
                     (do (if (= aux @ir.BinUDiv)
                       (do
                         (let kC u32 (call @opt.egAddConst eg sh64 ty))
                         (let srN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinLShr ca kC ty))) (do (yield @opt.EGNone))))
-                        (if (!= srN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc srN)))) (do (yield ch4))))
+                        (if (!= srN @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc srN) ch4))) (do (yield ch4))))
                       (do (if (= aux @ir.BinURem)
                         (do
                           (let maskVal i64 (sub.wrap vb 1))
                           (let mC u32 (call @opt.egAddConst eg maskVal ty))
                           (let andN u32 (if (!= mC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinAnd ca mC ty))) (do (yield @opt.EGNone))))
-                          (if (!= andN @opt.EGNone) (do (yield (or ch4 (call @opt.egUnion eg cc andN)))) (do (yield ch4))))
+                          (if (!= andN @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc andN) ch4))) (do (yield ch4))))
                         (do (yield ch4))))))))
                 (do (yield ch4))))
             (do (yield ch4))))
@@ -512,7 +512,7 @@
                   (let sh64 i64 (convert.wrap (field p2 .Shift)))
                   (let kC u32 (call @opt.egAddConst eg sh64 ty))
                   (let shN u32 (if (!= kC @opt.EGNone) (do (yield (call @opt.egAddBin eg @ir.BinShl cb kC ty))) (do (yield @opt.EGNone))))
-                  (if (!= shN @opt.EGNone) (do (yield (or ch5 (call @opt.egUnion eg cc shN)))) (do (yield ch5))))
+                  (if (!= shN @opt.EGNone) (do (yield (or (call @opt.egUnion eg cc shN) ch5))) (do (yield ch5))))
                 (do (yield ch5))))
             (do (yield ch5))))
 
@@ -532,15 +532,15 @@
             (let sy u32 (call @opt.egFind eg (field subN .B)))
             ; Cancellation: (sx + sy) - cb == sx when sy == cb (or sx == cb -> sy)
             (if (and (= aux @ir.BinSub) (= sAux @ir.BinAdd)) (do
-              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
-              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))))
+              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sx) acc))))
+              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sy) acc))))))
             ; Cancellation: (sx - sy) + cb == sx when sy == cb
             (if (and (= aux @ir.BinAdd) (and (= sAux @ir.BinSub) (= sy cb))) (do
-              (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+              (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sx) acc))))
             ; Cancellation: (sx ^ sy) ^ cb == sx when sy == cb (or sx == cb -> sy)
             (if (and (= aux @ir.BinXor) (= sAux @ir.BinXor)) (do
-              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
-              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))))
+              (if (= sy cb) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sx) acc))))
+              (if (= sx cb) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sy) acc))))))
             ; Constant reassociation on 64-bit integer ops when cb is constant and sx or sy is constant
             (let isAssocOp bool (or (= aux @ir.BinAdd) (or (= aux @ir.BinMul) (or (= aux @ir.BinAnd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))))
             (if (and hasB (and (= tySz 8) (and isAssocOp (= sAux aux)))) (do
@@ -555,7 +555,7 @@
                   (if (!= kComb @opt.EGNone) (do
                     (let reassoc u32 (call @opt.egAddBin eg aux baseC kComb ty))
                     (if (!= reassoc @opt.EGNone) (do
-                      (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc reassoc)))))))))))))
+                      (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc reassoc) acc))))))))))))
             ; Shift reassociation: (sx << c1) << c2 == sx << (c1 + c2) when 0 <= c1, c2 and c1+c2 < width
             (if (and hasB (and (= aux @ir.BinShl) (= sAux @ir.BinShl))) (do
               (if (load (addr eg .Classes [(convert.wrap sy)] .HasConst)) (do
@@ -567,7 +567,7 @@
                     (if (!= kComb @opt.EGNone) (do
                       (let shN u32 (call @opt.egAddBin eg @ir.BinShl sx kComb ty))
                       (if (!= shN @opt.EGNone) (do
-                        (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc shN)))))))))))))))
+                        (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc shN) acc))))))))))))))
             (next nextCn (add.wrap step 1) acc)))
 
         ; 7. Symmetric rules inspecting cb's child list:
@@ -587,14 +587,14 @@
               (if (and (load (addr eg .Classes [(convert.wrap sx)] .HasConst)) (= (load (addr eg .Classes [(convert.wrap sx)] .ConstVal)) 0)) (do
                 (let subC u32 (call @opt.egAddBin eg @ir.BinSub ca sy ty))
                 (if (!= subC @opt.EGNone) (do
-                  (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc subC)))))))))
+                  (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc subC) acc))))))))
             ; ca + (sx - ca) == sx
             (if (and (= aux @ir.BinAdd) (and (= sAux @ir.BinSub) (= sy ca))) (do
-              (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))
+              (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sx) acc))))
             ; ca ^ (sx ^ sy) == sy (if ca == sx) or sx (if ca == sy)
             (if (and (= aux @ir.BinXor) (= sAux @ir.BinXor)) (do
-              (if (= sx ca) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sy)))))
-              (if (= sy ca) (do (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc sx)))))))
+              (if (= sx ca) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sy) acc))))
+              (if (= sy ca) (do (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc sx) acc))))))
             ; Constant reassociation when ca is constant and cb = (base op c1)
             (let isAssocOp bool (or (= aux @ir.BinAdd) (or (= aux @ir.BinMul) (or (= aux @ir.BinAnd) (or (= aux @ir.BinOr) (= aux @ir.BinXor))))))
             (if (and hasA (and (= tySz 8) (and isAssocOp (= sAux aux)))) (do
@@ -609,7 +609,7 @@
                   (if (!= kComb @opt.EGNone) (do
                     (let reassoc u32 (call @opt.egAddBin eg aux baseC kComb ty))
                     (if (!= reassoc @opt.EGNone) (do
-                      (next nextCn (add.wrap step 1) (or acc (call @opt.egUnion eg cc reassoc)))))))))))))
+                      (next nextCn (add.wrap step 1) (or (call @opt.egUnion eg cc reassoc) acc))))))))))))
             (next nextCn (add.wrap step 1) acc)))
 
         (next (add.wrap ni 1) ch7)))
