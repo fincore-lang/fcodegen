@@ -1,6 +1,6 @@
 ; Self-hosted x86-64 lowering & static Linux ELF64 executable emitter.
 ; Compiles a Low-MIR ir.Module directly to a runnable Linux x86-64 ELF64 binary.
-; Uses a 64 MiB SYS_mmap bump heap in R15 for aggregates, slices, and fat-pointer headers.
+; Uses a 4 GiB virtual SYS_mmap bump heap in R15 for aggregates, slices, and fat-pointer headers.
 
 (const @x64.FixGot32 u8 3)
 
@@ -19,6 +19,11 @@
   [ExtFuncId (array u32 256)]
   [ExtCount u32]
   [IsWin64 bool]
+  [Stack (array @x64.StackFn @x64.MaxFuncs)]
+  [Path (array u32 @x64.MaxFuncs)]
+  [Fibers (array @x64.FiberSite @x64.MaxFibers)]
+  [FiberCount u32] [FiberOverflow bool] [FrameOverflow bool] [StackRejected bool]
+  [EntryStack @x64.StackFn] [BootstrapBytes u32]
   [FrameSz i32]
   [FuncCodeOff (array u32 @x64.MaxFuncs)]
   [FuncCodeEnd (array u32 @x64.MaxFuncs)]
@@ -126,7 +131,7 @@
   (call @x64.State.emit4 s aligned)
   (ret))
 
-; Emit SYS_mmap(0, 64 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) -> R15
+; Emit SYS_mmap(0, 4 GiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) -> R15
 (func @x64.emitInitHeap {:params [[s (ptr @x64.State)]] :effects [State]}
   ; xor edi, edi (31 FF)
   (call @x64.State.emit1 s 49)
@@ -334,6 +339,8 @@
                 (if (and (= (load (addr ins .Op)) @ir.OpAlloca) (and (= (load (addr ins .Aux)) 1) (> (load (addr ins .C)) 0)))
                   (do
                     (let rawSz u32 (load (addr ins .C)))
+                    (if (> (call @x64.stackAdd (convert.wrap (sub.wrap 0 no)) rawSz) 2147483600) (do
+                      (store (addr ctx .FrameOverflow) true)))
                     (let alSz u32 (call @ir.alignUp (if (< rawSz 8) (do (yield 8)) (do (yield rawSz))) 8))
                     (let alI32 i32 (convert.wrap alSz))
                     (let bufOff i32 (sub.wrap no alI32))
@@ -367,13 +374,18 @@
         (yield o))
       (do (yield off3))))
   (let posSz u32 (convert.wrap (sub.wrap 0 off4)))
+  (if (> posSz 2147483632) (do (store (addr ctx .FrameOverflow) true)))
   (let alignedSz u32 (call @ir.alignUp posSz 16))
   (store (addr ctx .FrameSz) (convert.wrap alignedSz))
   (ret))
 
-(func @x64.lowerFunc {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [ra (ptr @x64.RegAllocState)] [m (ptr @ir.Module)] [fid u32]] :effects [Alloc State]}
-  (call @x64.allocFuncRegs ctx ra m fid)
-  (call @x64.assignFuncSlots ctx m fid)
+(func @x64.lowerFunc {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fid u32]] :effects [Alloc State]}
+  (let sf (ptr @x64.StackFn) (addr ctx .Stack [fid]))
+  (store (addr ctx .FrameSz) (convert.wrap (load (addr sf .Frame))))
+  (store (addr ctx .UsedCalleeMask) (load (addr sf .Mask)))
+  (store (addr ctx .SaveRbxOff) (load (addr sf .Rbx)))
+  (store (addr ctx .SaveR14Off) (load (addr sf .R14)))
+  (store (addr ctx .SaveR13Off) (load (addr sf .R13)))
   (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
   (let bStart u32 (load (addr fn .BlockStart)))
   (let bCnt u32 (load (addr fn .BlockCount)))
@@ -570,7 +582,9 @@
             (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
             (let elemSz u32 (if (= sz 0) (do (yield 8)) (do (yield sz))))
             (if (= b 0)
-              (do (call @x64.emitBumpConst s elemSz))
+              (do
+                (let reserve u32 (call @x64.fiberReserve ctx fid dst))
+                (call @x64.emitBumpConst s (if (= reserve 0) (do (yield elemSz)) (do (yield reserve)))))
               (do
                 ; rcx = count * elemSz, rounded up to multiple of 8
                 (call @x64.emitLoadVal s ctx @x64.RCX b)
@@ -708,6 +722,17 @@
 
       ; OpBinary (width-aware: 32-bit for u32/i32, 8-bit mask for u8, 64-bit otherwise)
       (if (= op @ir.OpBinary) (do
+        ; Specialize only this private stack-top sum, never a shared constant.
+        (if (and (= aux @ir.BinAdd) (!= (load (addr sf .FirstFiber)) (load (addr sf .EndFiber)))) (do
+          (let reserve u32 (call @x64.fiberReserve ctx fid dst))
+          (if (!= reserve 0) (do
+            (let buf u32 (if (call @x64.stackConst m a 65520) (do (yield b)) (do (yield a))))
+            (call @x64.emitLoadVal s ctx @x64.RAX buf)
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 5)
+            (call @x64.State.emit4 s (sub.wrap reserve 16))
+            (call @x64.emitStoreVal s ctx dst @x64.RAX)
+            (next (add.wrap ii 1))))))
         (call @x64.emitLoadVal s ctx @x64.RAX a)
         (call @x64.emitLoadVal s ctx @x64.RCX b)
         (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
@@ -1390,7 +1415,7 @@
         (call @x64.State.emit1 s 255)
         (call @x64.State.emit1 s 32)))
 
-      ; OpContStart: start one-shot continuation ContFrame(a) on its own 64 KiB stack
+      ; OpContStart: start one-shot continuation ContFrame(a) on its own planned stack
       (if (= op @ir.OpContStart) (do
         (let lblAfter u32 (call @x64.State.NewLabel s))
         (call @x64.emitLoadVal s ctx @x64.RAX a)
@@ -2452,7 +2477,10 @@
 
 (func @x64.markRoots {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [tests bool]] :effects [State]}
   (let count u32 (load (addr m .FuncCount)))
-  (if (not tests) (do (call @x64.markFunc ctx (call @x64.findEntryFunc m) count)))
+  (if (not tests) (do
+    (let launch u32 (call @x64.findEntryFunc m))
+    (store (addr ctx .Stack [launch] .Root) true)
+    (call @x64.markFunc ctx launch count)))
   (let entry i32 (load (addr m .EntryFunc)))
   (let init i32 (load (addr m .InitFunc)))
   (if (>= entry 0) (do (call @x64.markFunc ctx (convert.wrap entry) count)))
@@ -2463,7 +2491,9 @@
     (if tests (do
       (let sid u32 (load (addr m .Funcs [f] .NameStr)))
       (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
-      (if (call @x64.isTestName nm) (do (call @x64.markFunc ctx f count)))))
+      (if (call @x64.isTestName nm) (do
+        (store (addr ctx .Stack [f] .Root) true)
+        (call @x64.markFunc ctx f count)))))
     (next (add.wrap f 1)))
   (loop [[r u32 0]]
     (if (>= r (load (addr m .GlobalRelocCount))) (do (break)))
@@ -2507,17 +2537,22 @@
     (if (>= ii icTot) (do (break)))
     (if (= (load (addr m .Insts [ii] .Op)) @ir.OpLongJmp) (do (store (addr ctx .HasLongJmp) true) (break)))
     (next (add.wrap ii 1)))
+  (call @x64.planStacks ctx m ra fcnt)
+  (if (or (load (addr ctx .FrameOverflow)) (load (addr ctx .StackRejected))) (do (ret)))
   (store (addr ctx .StartSize) (load (addr s .CodeLen)))
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (if (and (not (load (addr m .Funcs [f] .IsExtern)))
              (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-      (call @x64.lowerFunc s ctx ra m f)))
+      (call @x64.lowerFunc s ctx m f)))
     (next (add.wrap f 1))))
 
 (func @x64.CompileModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
-  (let s (ptr @x64.State) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
+  (ret (call @x64.CompileModuleCtx m outELF ctx)))
+
+(func @x64.CompileModuleCtx {:params [[m (ptr @ir.Module)] [outELF (slice u8)] [ctx (ptr @x64.SimpleCtx)]] :ret usize :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
   (call @x64.State.Reset s)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
@@ -2536,7 +2571,7 @@
         (store (addr ctx .ExtCount) (add.wrap ec 1))))))
     (next (add.wrap f 1)))
 
-  ; _start: init 64 MiB mmap heap in R15, call entryFunc, SYS_exit(rax)
+  ; _start: init 4 GiB virtual mmap heap in R15, call entryFunc, SYS_exit(rax)
   (let entryIdx u32 (call @x64.findEntryFunc m))
   (call @x64.State.emit1 s 72)
   (call @x64.State.emit1 s 49)
@@ -2552,6 +2587,17 @@
     (call @x64.State.emit1 s 129)
     (call @x64.State.emit1 s 199)
     (call @x64.State.emit4 s rwTot)))
+  ; Optional Linux main(argc: usize, argv: ptr). The initial RSP still
+  ; points at argc. No additional stack slots are needed for these arguments.
+  (if (= (load (addr m .Funcs [entryIdx] .ParamCount)) 2) (do
+    (let ps u32 (load (addr m .Funcs [entryIdx] .ParamStart)))
+    (if (and (= (load (addr m .ParamTypes [ps])) @ir.TyU64) (= (load (addr m .ParamTypes [(add.wrap ps 1)])) @ir.TyRawPtr)) (do
+      (call @x64.State.emit1 s 72)
+      (call @x64.State.emit1 s 139)
+      (call @x64.State.emitModRMDisp s @x64.RDI @x64.RSP 0)
+      (call @x64.State.emit1 s 72)
+      (call @x64.State.emit1 s 141)
+      (call @x64.State.emitModRMDisp s @x64.RSI @x64.RSP 8)))))
   (call @x64.State.emit1 s 232)
   (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [entryIdx])))
   (call @x64.State.emit1 s 72)
@@ -2563,6 +2609,7 @@
   (call @x64.State.emit1 s 5)
 
   (call @x64.lowerLiveFuncs s ctx m fcnt)
+  (if (or (load (addr ctx .FrameOverflow)) (load (addr ctx .StackRejected))) (do (ret 0)))
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
@@ -2571,8 +2618,11 @@
 ; CompileTestModule compiles all test.* functions in m into a runnable Linux x64 ELF64
 ; test runner that writes '.' per passing test and exits 0 iff all tests return 0.
 (func @x64.CompileTestModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
-  (let s (ptr @x64.State) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
+  (ret (call @x64.CompileTestModuleCtx m outELF ctx)))
+
+(func @x64.CompileTestModuleCtx {:params [[m (ptr @ir.Module)] [outELF (slice u8)] [ctx (ptr @x64.SimpleCtx)]] :ret usize :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
   (call @x64.State.Reset s)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
@@ -2676,6 +2726,7 @@
   (call @x64.State.emit1 s 5)
 
   (call @x64.lowerLiveFuncs s ctx m fcnt)
+  (if (or (load (addr ctx .FrameOverflow)) (load (addr ctx .StackRejected))) (do (ret 0)))
 
   (if (> (load (addr ctx .ExtCount)) 0) (do
     (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
@@ -2707,8 +2758,11 @@
 
 ; CompileModuleWin64 compiles m using Win64 C ABI into a runnable Windows PE32+ (.exe) binary.
 (func @x64.CompileModuleWin64 {:params [[m (ptr @ir.Module)] [subsystem u16] [outPE (slice u8)]] :ret usize :effects [Alloc State]}
-  (let s (ptr @x64.State) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
+  (ret (call @x64.CompileModuleWin64Ctx m subsystem outPE ctx)))
+
+(func @x64.CompileModuleWin64Ctx {:params [[m (ptr @ir.Module)] [subsystem u16] [outPE (slice u8)] [ctx (ptr @x64.SimpleCtx)]] :ret usize :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
   (call @x64.State.Reset s)
   (store (addr ctx .IsWin64) true)
   (let fcnt u32 (load (addr m .FuncCount)))
@@ -2788,5 +2842,6 @@
   (call @x64.State.addFixup s @x64.FixGot32 exitSlot)
 
   (call @x64.lowerLiveFuncs s ctx m fcnt)
+  (if (or (load (addr ctx .FrameOverflow)) (load (addr ctx .StackRejected))) (do (ret 0)))
 
   (ret (call @pe64.WritePE64 s ctx m subsystem outPE)))

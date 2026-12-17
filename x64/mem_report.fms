@@ -1,0 +1,111 @@
+; Diagnostic stream only. StackFn and FiberSite are the structured source for
+; both the text view and a future HTML view. IDs refer to the unchanged MIR.
+(func @k1a.diag {:params [[msg str]] :effects [State @linux.Syscall]}
+  (call @k1a.writeAll 2 (bytes_of msg)))
+
+(func @k1a.number {:params [[x u32]] :effects [Alloc State @linux.Syscall]}
+  (let buf (ptr (array u8 10)) (new))
+  (let first usize
+    (loop [[p usize 9] [n u32 x]]
+      (store (addr buf [p]) (convert.wrap (add.wrap 48 (rem n 10))))
+      (if (< n 10) (do (break p)))
+      (next (sub.wrap p 1) (div n 10))))
+  (call @k1a.writeAll 2 (slice buf first 10 10)))
+
+(func @k1a.field {:params [[label str] [v u32]] :effects [Alloc State @linux.Syscall]}
+  (call @k1a.diag label)
+  (call @k1a.number v))
+
+(func @k1a.location {:params [[m (ptr @ir.Module)] [file u16] [line u32]] :effects [Alloc State @linux.Syscall]}
+  (call @k1a.diag (text " at="))
+  (if (< (convert.wrap file) (load (addr m .Strings .FileCount))) (do
+    (let path u32 (load (addr m .Strings .Files [file] .PathID)))
+    (call @k1a.writeAll 2 (call @ir.StrPool.Slice (addr m .Strings) path))))
+  (call @k1a.field (text ":") line))
+
+(func @k1a.stackStatus {:params [[reason u8] [peak u32] [reserved bool]] :effects [Alloc State @linux.Syscall]}
+  (if (= reason @x64.StackKnown) (do
+    (if reserved (do (call @k1a.diag (text " status=Fits"))) (do (call @k1a.diag (text " status=Bounded"))))
+    (call @k1a.field (text " stack_bytes=") peak)
+    (ret)))
+  (if (= reason @x64.StackOverflow) (do (call @k1a.diag (text " status=Refused reason=stack-overflow")) (ret)))
+  (call @k1a.diag (text " status=Unknown reason="))
+  (if (= reason @x64.StackCycle) (do (call @k1a.diag (text "unbounded-recursion")) (ret)))
+  (if (= reason @x64.StackIndirect) (do (call @k1a.diag (text "indirect-call")) (ret)))
+  (if (= reason @x64.StackExtern) (do (call @k1a.diag (text "extern-no-contract")) (ret)))
+  (if (= reason @x64.StackSys) (do (call @k1a.diag (text "syscall-no-contract")) (ret)))
+  (if (= reason @x64.StackJump) (do (call @k1a.diag (text "nonlocal-jump")) (ret)))
+  (call @k1a.diag (text "unknown-target")))
+
+(func @k1a.memReport {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :effects [Alloc State @linux.Syscall]}
+  (call @k1a.diag (text "mem-report v1 scope=single-stack total_ram=Unknown units=bytes\n"))
+  (if (load (addr ctx .FrameOverflow)) (do
+    (call @k1a.diag (text "status=Refused reason=frame-overflow\n")) (ret)))
+  (if (load (addr ctx .IsWin64))
+    (do (call @k1a.diag (text "bootstrap win64 stack_prefix=40 status=Unknown reason=extern-no-contract (VirtualAlloc,ExitProcess)\n")))
+    (do (call @k1a.diag (text "bootstrap linux-x64 stack_prefix=0\n"))))
+  (call @k1a.diag (text "entry"))
+  (call @k1a.stackStatus (load (addr ctx .EntryStack .Reason)) (load (addr ctx .EntryStack .Peak)) false)
+  (if (!= (load (addr ctx .EntryStack .Via)) 0) (do
+    (call @k1a.field (text " via=") (sub.wrap (load (addr ctx .EntryStack .Via)) 1))))
+  (call @k1a.diag (text "\n"))
+  (loop [[f u32 0]]
+    (if (>= f (load (addr m .FuncCount))) (do (break)))
+    (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+    (if (not (load (addr sf .Live))) (do (next (add.wrap f 1))))
+    (let fn (ptr @ir.Func) (addr m .Funcs [f]))
+    (if (load (addr sf .Root)) (do (call @k1a.diag (text "root "))))
+    (call @k1a.field (text "fn=") f)
+    (call @k1a.diag (text " name="))
+    (call @k1a.writeAll 2 (call @ir.StrPool.Slice (addr m .Strings) (load (addr fn .NameStr))))
+    (if (< f (load (addr g .FuncCount))) (do
+      (call @k1a.field (text " effects_mask=") (load (addr g .Funcs [f] .Effects)))))
+    (call @k1a.field (text " frame=") (load (addr sf .Frame)))
+    (call @k1a.field (text " outgoing=") (load (addr sf .Outgoing)))
+    (call @k1a.stackStatus (load (addr sf .Reason)) (load (addr sf .Peak)) false)
+    (let via u32 (load (addr sf .Via)))
+    (if (!= via 0) (do
+      (call @k1a.field (text " via=") (sub.wrap via 1))
+      (call @k1a.diag (text " callee="))
+      (call @k1a.writeAll 2 (call @ir.StrPool.Slice (addr m .Strings) (load (addr m .Funcs [(sub.wrap via 1)] .NameStr))))))
+    (let witness u32 (load (addr sf .Site)))
+    (if (!= witness 0)
+      (do
+        (let inst (ptr @ir.Inst) (addr m .Insts [(sub.wrap witness 1)]))
+        (call @k1a.location m (load (addr inst .File)) (load (addr inst .Line))))
+      (do (call @k1a.location m (load (addr fn .FileID)) (load (addr fn .DeclLine)))))
+    (call @k1a.diag (text "\n"))
+    (next (add.wrap f 1)))
+  (loop [[i u32 0]]
+    (if (>= i (load (addr ctx .FiberCount))) (do (break)))
+    (let site (ptr @x64.FiberSite) (addr ctx .Fibers [i]))
+    (let ins (ptr @ir.Inst) (addr m .Insts [(load (addr site .Inst))]))
+    (call @k1a.field (text "fiber owner=") (load (addr site .Owner)))
+    (let t u32 (load (addr site .Target)))
+    (if (!= t 0) (do (call @k1a.field (text " target=") (sub.wrap t 1))))
+    (call @k1a.stackStatus (load (addr site .Reason)) (load (addr site .Need)) true)
+    (if (= (load (addr site .Reserve)) 0)
+      (do (call @k1a.diag (text " reserved=Unknown")))
+      (do (call @k1a.field (text " reserved=") (load (addr site .Reserve)))))
+    (call @k1a.location m (load (addr ins .File)) (load (addr ins .Line)))
+    (call @k1a.diag (text "\n"))
+    (next (add.wrap i 1)))
+  ; AllocSite.ElemCount in this pipeline is Andersen's byte count. Preserve
+  ; the original ID, flags and tier, but report the actual fiber reservation.
+  (loop [[i u32 0]]
+    (if (>= i (load (addr m .AllocCount))) (do (break)))
+    (let site (ptr @ir.AllocSite) (addr m .Allocs [i]))
+    (let f u32 (load (addr site .FuncID)))
+    (if (not (load (addr ctx .Stack [f] .Live))) (do (next (add.wrap i 1))))
+    (let ins (ptr @ir.Inst) (addr m .Insts [(load (addr site .InstIdx))]))
+    (let reserve u32 (call @x64.fiberReserve ctx f (load (addr ins .Dst))))
+    (let size u32 (if (!= reserve 0) (do (yield reserve)) (do (yield (load (addr site .ElemCount))))))
+    (call @k1a.field (text "alloc=") i)
+    (call @k1a.field (text " fn=") f)
+    (call @k1a.field (text " tier=") (convert.wrap (load (addr site .Tier))))
+    (call @k1a.field (text " flags=") (convert.wrap (load (addr site .Flags))))
+    (if (= size 0) (do (call @k1a.diag (text " bytes=Unknown"))) (do (call @k1a.field (text " bytes=") size)))
+    (call @k1a.location m (load (addr ins .File)) (load (addr ins .Line)))
+    (call @k1a.diag (text "\n"))
+    (next (add.wrap i 1)))
+  (if (load (addr ctx .FiberOverflow)) (do (call @k1a.diag (text "status=Unknown reason=fiber-site-capacity\n")))))

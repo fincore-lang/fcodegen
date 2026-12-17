@@ -1,0 +1,290 @@
+; Detect overflow before any signed frame displacement or alignment wraps.
+(func @x64.stackAdd {:params [[a u32] [b u32]] :ret u32}
+  (if (> a @x64.StackLimit) (do (ret @opt.MaxU32)))
+  (if (> b (sub.wrap @x64.StackLimit a)) (do (ret @opt.MaxU32)))
+  (ret (add.wrap a b)))
+
+(func @x64.outBytes {:params [[argc u32] [winExtern bool]] :ret u32}
+  (if (> argc 268435454) (do (ret @opt.MaxU32)))
+  (if winExtern (do
+    (let slots u32 (if (< argc 4) (do (yield 4)) (do (yield argc))))
+    (ret (call @ir.alignUp (mul.wrap slots 8) 16))))
+  (if (<= argc 6) (do (ret 0)))
+  (ret (call @ir.alignUp (mul.wrap (sub.wrap argc 6) 8) 16)))
+
+; SysV extern arguments have separate integer and floating point banks.
+(func @x64.externOut {:params [[m (ptr @ir.Module)] [ins (ptr @ir.Inst)] [win bool]] :ret u32 :effects [State]}
+  (let n u32 (load (addr ins .C)))
+  (if win (do (ret (call @x64.outBytes n true))))
+  (let start u32 (load (addr ins .B)))
+  (let argc u32 (load (addr m .ArgCount)))
+  (if (or (> start argc) (> n (sub.wrap argc start))) (do (ret @opt.MaxU32)))
+  (let bytes u32
+    (loop [[i u32 0] [gp u32 0] [fp u32 0] [extra u32 0]]
+      (if (= i n) (do (break (call @ir.alignUp extra 16))))
+      (let v u32 (load (addr m .Args [(add.wrap start i)])))
+      (let ty u32 (load (addr m .ValType [v])))
+      (let float bool (or (= ty @ir.TyF32) (= ty @ir.TyF64)))
+      (if (and float (< fp 8)) (do (next (add.wrap i 1) gp (add.wrap fp 1) extra)))
+      (if (and (not float) (< gp 6)) (do (next (add.wrap i 1) (add.wrap gp 1) fp extra)))
+      (next (add.wrap i 1) gp fp (add.wrap extra 8))))
+  (ret bytes))
+
+; Via and Site are one-based, so function zero can be a witness.
+(func @x64.stackEdge {:params [[sf (ptr @x64.StackFn)] [extra u32] [child u32] [reason u8] [via u32] [site u32]] :effects [State]}
+  (if (> extra (load (addr sf .Outgoing))) (do (store (addr sf .Outgoing) extra)))
+  (let base u32 (call @x64.stackAdd (load (addr sf .Frame)) 16))
+  (let peak u32 (call @x64.stackAdd base (call @x64.stackAdd extra child)))
+  (let why u8 (if (> peak @x64.StackLimit) (do (yield @x64.StackOverflow)) (do (yield reason))))
+  (let old u8 (load (addr sf .Reason)))
+  (if (or (> why old) (and (= old 0) (> peak (load (addr sf .Peak))))) (do
+    (store (addr sf .Reason) why)
+    (store (addr sf .Peak) peak)
+    (store (addr sf .Via) via)
+    (store (addr sf .Site) site))))
+
+; Iterative postorder DFS. A gray callee witnesses an unbounded same-stack
+; cycle. A suspended parent and its child occupy disjoint stacks.
+(func @x64.stackWalk {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [root u32]] :effects [State]}
+  (store (addr ctx .Path [0]) root)
+  (loop [[depth u32 0]]
+    (let f u32 (load (addr ctx .Path [depth])))
+    (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+    (let fn (ptr @ir.Func) (addr m .Funcs [f]))
+    (let bs u32 (load (addr fn .BlockStart)))
+    (if (= (load (addr sf .Color)) 0) (do
+      (store (addr sf .Color) 1)
+      (store (addr sf .Block) bs)
+      (call @x64.stackEdge sf 0 0 0 0 0)))
+    (let b u32 (load (addr sf .Block)))
+    (if (>= b (add.wrap bs (load (addr fn .BlockCount)))) (do
+      (store (addr sf .Color) 2)
+      (if (= depth 0) (do (break)))
+      (next (sub.wrap depth 1))))
+    (let pos u32 (load (addr sf .Pos)))
+    (if (>= pos (load (addr m .Blocks [b] .InstCount))) (do
+      (store (addr sf .Block) (add.wrap b 1))
+      (store (addr sf .Pos) 0)
+      (next depth)))
+    (let idx u32 (add.wrap pos (load (addr m .Blocks [b] .InstStart))))
+    (let site u32 (add.wrap idx 1))
+    (let ins (ptr @ir.Inst) (addr m .Insts [idx]))
+    (let op u8 (load (addr ins .Op)))
+    (if (= op @ir.OpCall) (do
+      (let a u32 (load (addr ins .A)))
+      (if (>= a (load (addr m .FuncCount))) (do
+        (call @x64.stackEdge sf 0 0 @x64.StackTarget 0 site))
+        (do
+          (let via u32 (add.wrap a 1))
+          (let callee (ptr @x64.StackFn) (addr ctx .Stack [a]))
+          (if (load (addr m .Funcs [a] .IsExtern))
+            (do
+              (let out u32 (call @x64.externOut m ins (load (addr ctx .IsWin64))))
+              (call @x64.stackEdge sf out 8 @x64.StackExtern via site))
+            (do
+              (let out u32 (call @x64.outBytes (load (addr ins .C)) false))
+              (let color u8 (load (addr callee .Color)))
+              (if (not (load (addr callee .Live))) (do (call @x64.stackEdge sf out 0 @x64.StackTarget via site))
+                (do
+                  (if (= color 0) (do
+                    (store (addr ctx .Path [(add.wrap depth 1)]) a)
+                    (next (add.wrap depth 1))))
+                  (if (= color 1)
+                    (do (call @x64.stackEdge sf out 0 @x64.StackCycle via site))
+                    (do (call @x64.stackEdge sf out (load (addr callee .Peak)) (load (addr callee .Reason)) via site)))))))))))
+    ; Arbitrary syscalls can replace the user stack (e.g. clone). Do not
+    ; specialize such a fiber without a target contract.
+    (if (= op @ir.OpSyscall) (do
+      (call @x64.stackEdge sf 0 0 @x64.StackSys 0 site)))
+    (if (= op @ir.OpCallIndirect) (do
+      (call @x64.stackEdge sf (call @x64.outBytes (load (addr ins .C)) false) 8 @x64.StackIndirect 0 site)))
+    (if (or (= op @ir.OpSetJmp) (= op @ir.OpLongJmp)) (do
+      (call @x64.stackEdge sf 0 0 @x64.StackJump 0 site)))
+    (if (or (= op @ir.OpContStart) (= op @ir.OpContResume)) (do
+      (call @x64.stackEdge sf 8 0 0 0 site)))
+    (store (addr sf .Pos) (add.wrap pos 1))
+    (next depth)))
+
+; Decode only the compiler's fresh, single-use stack construction in one
+; block. Refuse to infer a target across calls, arbitrary stores or aliases.
+(func @x64.stackDef {:params [[m (ptr @ir.Module)] [v u32] [op u8] [lo u32] [hi u32]] :ret u32 :effects [State]}
+  (let d u32 (call @opt.bceDef m v))
+  (if (or (<= d lo) (> d hi)) (do (ret 0)))
+  (if (!= (load (addr m .Insts [(sub.wrap d 1)] .Op)) op) (do (ret 0)))
+  (ret d))
+
+(func @x64.stackConst {:params [[m (ptr @ir.Module)] [v u32] [k i64]] :ret bool :effects [State]}
+  (let d u32 (call @x64.stackDef m v @ir.OpConstInt 0 (load (addr m .InstCount))))
+  (if (= d 0) (do (ret false)))
+  (ret (= (call @ir.Module.Const m (load (addr m .Insts [(sub.wrap d 1)] .A))) k)))
+
+; Return the non-constant operand of a single-use 64-bit commutative op.
+(func @x64.stackOperand {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [v u32] [aux u8] [k i64] [lo u32] [hi u32]] :ret u32 :effects [State]}
+  (let d u32 (call @x64.stackDef m v @ir.OpBinary lo hi))
+  (if (or (= d 0) (!= (load (addr ctx .Uses [v])) 1)) (do (ret 0)))
+  (let i (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+  (if (or (!= (load (addr i .Aux)) aux) (!= (load (addr i .TypeID)) @ir.TyU64)) (do (ret 0)))
+  (let a u32 (load (addr i .A)))
+  (let b u32 (load (addr i .B)))
+  (if (call @x64.stackConst m a k) (do (ret b)))
+  (if (call @x64.stackConst m b k) (do (ret a)))
+  (ret 0))
+
+(func @x64.planFiber {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [site (ptr @x64.FiberSite)] [lo u32] [idx u32]] :effects [State]}
+  (store (addr site .Reason) @x64.StackTarget)
+  (let cont u32 (load (addr m .Insts [idx] .A)))
+  (let start u32 (call @x64.stackDef m cont @ir.OpAlloca lo idx))
+  (if (= start 0) (do (ret)))
+  (let header (ptr @ir.Inst) (addr m .Insts [(sub.wrap start 1)]))
+  (if (or (!= (load (addr header .Aux)) 0) (!= (load (addr header .B)) 0)) (do (ret)))
+  (if (!= (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr header .TypeID))) 128) (do (ret)))
+  (let top u32
+    (loop [[i u32 start] [sp u32 0] [fn u32 0]]
+      (if (>= i idx) (do
+        (if (= fn 0) (do (ret)))
+        (store (addr site .Target) fn)
+        (break sp)))
+      (let ins (ptr @ir.Inst) (addr m .Insts [i]))
+      (let op u8 (load (addr ins .Op)))
+      (let nx u32 (add.wrap i 1))
+      (if (= op @ir.OpStore) (do
+        (let ptrV u32 (load (addr ins .A)))
+        (if (!= ptrV cont) (do
+          ; Suspending handles also save a 64-byte slot and update the
+          ; disjoint R12 table. Accept only those two destination shapes.
+          (let off u32 (load (addr ins .C)))
+          (if (> off 56) (do (ret)))
+          (let saved u32 (call @x64.stackDef m ptrV @ir.OpAlloca start i))
+          (if (!= saved 0) (do
+            (let ty u32 (load (addr m .Insts [(sub.wrap saved 1)] .TypeID)))
+            (if (= (call @ir.TypeTable.SizeOf (addr m .Types) ty) 64) (do (next nx sp fn)))))
+          (let fieldDef u32 (call @x64.stackDef m ptrV @ir.OpFieldAddr start i))
+          (if (= fieldDef 0) (do (ret)))
+          (let addrInst (ptr @ir.Inst) (addr m .Insts [(sub.wrap fieldDef 1)]))
+          (if (> (load (addr addrInst .B)) 4032) (do (ret)))
+          (if (= (call @x64.stackDef m (load (addr addrInst .A)) @ir.OpClosureEnv 0 i) 0) (do (ret)))
+          (next nx sp fn)))
+        (if (!= (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr ins .TypeID))) 8) (do (ret)))
+        (let off u32 (load (addr ins .C)))
+        (let val u32 (load (addr ins .B)))
+        (if (= off 96) (do (next nx val fn)))
+        (if (= off 104) (do
+          (let fd u32 (call @x64.stackDef m val @ir.OpFuncAddr start i))
+          (if (= fd 0) (do (ret)))
+          (let target u32 (load (addr m .Insts [(sub.wrap fd 1)] .A)))
+          (if (>= target (load (addr m .FuncCount))) (do (ret)))
+          (next nx sp (add.wrap target 1))))
+        (if (not (or (= off 48) (or (= off 112) (= off 120)))) (do (ret)))
+        (next nx sp fn)))
+      (if (or (= op @ir.OpFieldAddr) (= op @ir.OpLoad)) (do (next nx sp fn)))
+      (if (not (or (or (= op @ir.OpConstInt) (= op @ir.OpBinary)) (or (= op @ir.OpNop) (or (= op @ir.OpAlloca) (or (= op @ir.OpCopy) (= op @ir.OpFuncAddr)))))) (do (ret)))
+      (next nx sp fn)))
+  (let sum u32 (call @x64.stackOperand ctx m top @ir.BinAnd -16 start idx))
+  (if (= sum 0) (do (ret)))
+  (let buf u32 (call @x64.stackOperand ctx m sum @ir.BinAdd 65520 start idx))
+  (let alloc u32 (call @x64.stackDef m buf @ir.OpAlloca start idx))
+  (if (or (= alloc 0) (!= (load (addr ctx .Uses [buf])) 1)) (do (ret)))
+  (let ai (ptr @ir.Inst) (addr m .Insts [(sub.wrap alloc 1)]))
+  (if (or (!= (load (addr ai .Aux)) 0) (!= (load (addr ai .B)) 0)) (do (ret)))
+  (if (!= (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr ai .TypeID))) 65536) (do (ret)))
+  (store (addr site .Reserve) 65536)
+  (let target u32 (sub.wrap (load (addr site .Target)) 1))
+  (if (load (addr m .Funcs [target] .IsExtern)) (do (store (addr site .Reason) @x64.StackExtern) (ret)))
+  (if (> (load (addr m .Funcs [target] .ParamCount)) 1) (do (ret)))
+  (let body (ptr @x64.StackFn) (addr ctx .Stack [target]))
+  (if (not (load (addr body .Live))) (do (ret)))
+  (store (addr site .Reason) (load (addr body .Reason)))
+  (if (!= (load (addr site .Reason)) 0) (do (ret)))
+  ; push cont and sub rsp,8 before CALL. The generated top expression leaves
+  ; 16 bytes unused and rounds down by at most another 15.
+  (let need u32 (call @x64.stackAdd (load (addr body .Peak)) 16))
+  (let size u32 (call @x64.stackAdd need 31))
+  (if (> size 2147483632) (do (store (addr site .Reason) @x64.StackOverflow) (ret)))
+  (store (addr site .Need) need)
+  (store (addr site .Reserve) (call @ir.alignUp size 16))
+  (store (addr site .Buffer) buf)
+  (store (addr site .Sum) sum))
+
+; Root calls are sequential, including a test runner. At Windows process
+; entry sub rsp,40 precedes both the internal entry and the two imported calls.
+; Their return addresses are known, their callee stack usage is not.
+(func @x64.stackEntry {:params [[ctx (ptr @x64.SimpleCtx)] [count u32]] :effects [State]}
+  (let entry (ptr @x64.StackFn) (addr ctx .EntryStack))
+  (if (load (addr ctx .IsWin64)) (do
+    (store (addr ctx .BootstrapBytes) 40)
+    (store (addr entry .Reason) @x64.StackExtern)
+    (store (addr entry .Peak) 48)))
+  (loop [[f u32 0]]
+    (if (>= f count) (do (break)))
+    (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+    (if (= (load (addr sf .Reason)) @x64.StackOverflow) (do (store (addr ctx .StackRejected) true)))
+    (if (load (addr sf .Root)) (do
+      (let peak u32 (call @x64.stackAdd (load (addr ctx .BootstrapBytes)) (load (addr sf .Peak))))
+      (let why u8 (if (not (load (addr sf .Live))) (do (yield @x64.StackTarget)) (do (yield (load (addr sf .Reason))))))
+      (if (> peak @x64.StackLimit) (do
+        (store (addr ctx .StackRejected) true)
+        (store (addr entry .Reason) @x64.StackOverflow)))
+      (if (or (> why (load (addr entry .Reason))) (and (= (load (addr entry .Reason)) 0) (> peak (load (addr entry .Peak))))) (do
+        (store (addr entry .Reason) why)
+        (store (addr entry .Peak) peak)
+        (store (addr entry .Via) (add.wrap f 1))))))
+    (next (add.wrap f 1))))
+
+(func @x64.planStacks {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [ra (ptr @x64.RegAllocState)] [count u32]] :effects [Alloc State]}
+  ; ValReg/ValOff/AllocaStackOff are module-wide SSA tables. Only the
+  ; function-local save offsets and mask must be restored during emission.
+  (loop [[f u32 0]]
+    (if (>= f count) (do (break)))
+    (if (and (not (load (addr m .Funcs [f] .IsExtern))) (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+      (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+      (store (addr sf .Live) true)
+      (call @x64.allocFuncRegs ctx ra m f)
+      (call @x64.assignFuncSlots ctx m f)
+      (store (addr sf .Frame) (convert.wrap (load (addr ctx .FrameSz))))
+      (store (addr sf .Mask) (load (addr ctx .UsedCalleeMask)))
+      (store (addr sf .Rbx) (load (addr ctx .SaveRbxOff)))
+      (store (addr sf .R14) (load (addr ctx .SaveR14Off)))
+      (store (addr sf .R13) (load (addr ctx .SaveR13Off)))
+      (if (or (= (load (addr m .Funcs [f] .BlockCount)) 0) (load (addr ctx .KeepAll))) (do
+        (store (addr sf .Reason) @x64.StackTarget)))))
+    (next (add.wrap f 1)))
+  (loop [[f u32 0]]
+    (if (>= f count) (do (break)))
+    (if (and (load (addr ctx .Stack [f] .Live)) (= (load (addr ctx .Stack [f] .Color)) 0)) (do
+      (call @x64.stackWalk ctx m f)))
+    (next (add.wrap f 1)))
+  (call @x64.stackEntry ctx count)
+  (loop [[f u32 0]]
+    (if (>= f count) (do (break)))
+    (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+    (if (not (load (addr sf .Live))) (do (next (add.wrap f 1))))
+    (store (addr sf .FirstFiber) (load (addr ctx .FiberCount)))
+    (let bs u32 (load (addr m .Funcs [f] .BlockStart)))
+    (let be u32 (add.wrap bs (load (addr m .Funcs [f] .BlockCount))))
+    (loop [[b u32 bs] [j u32 0]]
+      (if (>= b be) (do (break)))
+      (if (>= j (load (addr m .Blocks [b] .InstCount))) (do (next (add.wrap b 1) 0)))
+      (let lo u32 (load (addr m .Blocks [b] .InstStart)))
+      (let idx u32 (add.wrap lo j))
+      (if (= (load (addr m .Insts [idx] .Op)) @ir.OpContStart) (do
+        (let n u32 (load (addr ctx .FiberCount)))
+        (if (>= (convert.wrap n) @x64.MaxFibers) (do (store (addr ctx .FiberOverflow) true) (break)))
+        (let site (ptr @x64.FiberSite) (addr ctx .Fibers [n]))
+        (store (addr site .Owner) f)
+        (store (addr site .Inst) idx)
+        (call @x64.planFiber ctx m site lo idx)
+        (if (= (load (addr site .Reason)) @x64.StackOverflow) (do (store (addr ctx .StackRejected) true)))
+        (store (addr ctx .FiberCount) (add.wrap n 1))))
+      (next b (add.wrap j 1)))
+    (store (addr sf .EndFiber) (load (addr ctx .FiberCount)))
+    (next (add.wrap f 1))))
+
+(func @x64.fiberReserve {:params [[ctx (ptr @x64.SimpleCtx)] [f u32] [v u32]] :ret u32 :effects [State]}
+  (let sf (ptr @x64.StackFn) (addr ctx .Stack [f]))
+  (loop [[i u32 (load (addr sf .FirstFiber))]]
+    (if (>= i (load (addr sf .EndFiber))) (do (break)))
+    (let site (ptr @x64.FiberSite) (addr ctx .Fibers [i]))
+    (if (or (= v (load (addr site .Buffer))) (= v (load (addr site .Sum)))) (do
+      (ret (load (addr site .Reserve)))))
+    (next (add.wrap i 1)))
+  (ret 0))

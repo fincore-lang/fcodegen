@@ -1,0 +1,3 @@
+; Frozen stage-0 bridge calls main with no parameters.
+(func @main {:ret u8 :effects [Alloc State @linux.Syscall]}
+  (ret (call @k1a.run false)))

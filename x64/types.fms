@@ -407,3 +407,25 @@
   [RegVal      (array u32 7)]
   [RegUses     (array u32 7)]))
 
+
+; Stack accounting in bytes. Internal calls on both targets use the same
+; six-register convention. Peak includes CALL's return PC and PUSH RBP.
+; A bound describes one stack, never aggregate live memory or OS headroom.
+(const @x64.StackKnown u8 0)
+(const @x64.StackCycle u8 1)
+(const @x64.StackIndirect u8 2)
+(const @x64.StackExtern u8 3)
+(const @x64.StackJump u8 4)
+(const @x64.StackTarget u8 5)
+(const @x64.StackSys u8 6)
+(const @x64.StackOverflow u8 7)
+(const @x64.StackLimit u32 2147483647)
+(const @x64.MaxFibers usize 4096)
+
+(type @x64.StackFn (struct
+  [Live bool] [Root bool] [Frame u32] [Mask u8] [Rbx i32] [R14 i32] [R13 i32]
+  [Peak u32] [Outgoing u32] [Reason u8] [Via u32] [Site u32]
+  [Color u8] [Block u32] [Pos u32] [FirstFiber u32] [EndFiber u32]))
+
+(type @x64.FiberSite (struct
+  [Owner u32] [Inst u32] [Target u32] [Buffer u32] [Sum u32] [Need u32] [Reserve u32] [Reason u8]))

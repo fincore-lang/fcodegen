@@ -1,0 +1,15 @@
+; Linux entry reads argv[1] only when present and stops at the first mismatch,
+; including the NUL of any shorter argument.
+(func @main {:params [[argc usize] [argv (ptr (array (ptr (array u8 13)) 2))]] :ret u8 :effects [Alloc State @linux.Syscall]}
+  (let report bool
+    (if (< argc 2) (do (yield false))
+      (do
+        (let arg (ptr (array u8 13)) (load (addr argv [1])))
+        (let flag (slice u8) (bytes_of (text "--mem-report")))
+        (let ok bool
+          (loop [[i usize 0]]
+            (if (>= i (len flag)) (do (break (= (load (addr arg [i])) 0))))
+            (if (!= (load (addr arg [i])) (load (addr flag [i]))) (do (break false)))
+            (next (add.wrap i 1))))
+        (yield ok))))
+  (ret (call @k1a.run report)))

@@ -18,13 +18,13 @@
       (next (add.wrap pos got))))
   (ret (slice buf 0 total total)))
 
-(func @k1a.writeAll {:params [[data (slice u8)]] :effects [State @linux.Syscall]}
+(func @k1a.writeAll {:params [[fd u8] [data (slice u8)]] :effects [State @linux.Syscall]}
   (let n usize (len data))
   (loop [[pos usize 0]]
     (if (>= pos n) (do (break)))
     (let chunk (slice u8) (slice data pos n n))
-    (let wrote usize (perform @linux.Syscall.write 1 (str_of chunk)))
-    (if (= wrote 0) (do (break)))
+    (let wrote usize (perform @linux.Syscall.write fd (str_of chunk)))
+    (if (or (= wrote 0) (> wrote (sub.wrap n pos))) (do (break)))
     (next (add.wrap pos wrote)))
   (ret))
 
@@ -34,7 +34,7 @@
   (if (< (len buf) pn) (do (ret false)))
   (ret (call @ir.BytesEq (slice buf 0 pn pn) p)))
 
-(func @main {:ret u8 :effects [Alloc State @linux.Syscall]}
+(func @k1a.run {:params [[report bool]] :ret u8 :effects [Alloc State @linux.Syscall]}
   (let src (slice u8) (call @k1a.readAll))
   (if (= (len src) 0) (do (ret 1)))
   (let isWinGui bool (call @k1a.startsWith src (text "; target: windows-x64-gui")))
@@ -47,14 +47,16 @@
   (let _ u32 (call @opt.OptimizeSteps m ost 32))
   (let outCap usize (const 8388608))
   (let out (slice u8) (new_slice outCap outCap))
+  (let ctx (ptr @x64.SimpleCtx) (new))
   (let elfLen usize
     (if isWinGui
-      (do (yield (call @x64.CompileModuleWin64 m @pe64.SubsystemGUI out)))
+      (do (yield (call @x64.CompileModuleWin64Ctx m @pe64.SubsystemGUI out ctx)))
       (do (if isWinCon
-        (do (yield (call @x64.CompileModuleWin64 m @pe64.SubsystemConsole out)))
+        (do (yield (call @x64.CompileModuleWin64Ctx m @pe64.SubsystemConsole out ctx)))
         (do (if (call @x64.HasMainFunc m)
-          (do (yield (call @x64.CompileModule m out)))
-          (do (yield (call @x64.CompileTestModule m out)))))))))
+          (do (yield (call @x64.CompileModuleCtx m out ctx)))
+          (do (yield (call @x64.CompileTestModuleCtx m out ctx)))))))))
+  (if report (do (call @k1a.memReport g m ctx)))
   (if (= elfLen 0) (do (ret 4)))
-  (call @k1a.writeAll (slice out 0 elfLen elfLen))
+  (call @k1a.writeAll 1 (slice out 0 elfLen elfLen))
   (ret 0))
