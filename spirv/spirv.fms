@@ -52,6 +52,7 @@
 (const @spirv.OpMemberDecorate u32 72)
 (const @spirv.OpCompositeConstruct u32 80)
 (const @spirv.OpCompositeExtract u32 81)
+(const @spirv.OpFNegate u32 127)
 (const @spirv.OpFAdd u32 129)
 (const @spirv.OpFSub u32 131)
 (const @spirv.OpFMul u32 133)
@@ -383,6 +384,7 @@
   (let idBright u32 (call @spirv.Buf.NewId b))
   (let idDark u32 (call @spirv.Buf.NewId b))
   (let idOne u32 (call @spirv.Buf.NewId b))
+  (let idZero u32 (call @spirv.Buf.NewId b))
 
   ; 1. Capability & MemoryModel
   (call @spirv.Buf.Op1 b @spirv.OpCapability 1)
@@ -425,6 +427,7 @@
   (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idBright 1067450368)
   (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idDark 1059481190)
   (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idOne 1065353216)
+  (call @spirv.Buf.Op3 b @spirv.OpConstant idF32 idZero 0)
 
   ; 6. Global Variables
   (call @spirv.Buf.Op3 b @spirv.OpVariable idPtrInVec4 idVarInColor @spirv.SCInput)
@@ -475,10 +478,20 @@
   (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 cb col 2)
   (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 ca col 3)
 
+  ; Negative alpha encodes flat (non-beveled) rendering; positive alpha enables 3D bevel
+  (let isFlat u32 (call @spirv.Buf.NewId b))
+  (let negA u32 (call @spirv.Buf.NewId b))
+  (let outA u32 (call @spirv.Buf.NewId b))
+  (let finalScale u32 (call @spirv.Buf.NewId b))
+  (call @spirv.Buf.Op4 b @spirv.OpFOrdLessThan idBool isFlat ca idZero)
+  (call @spirv.Buf.Op3 b @spirv.OpFNegate idF32 negA ca)
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 outA isFlat negA ca)
+  (call @spirv.Buf.Op5 b @spirv.OpSelect idF32 finalScale isFlat idOne scale)
+
   (let rgb u32 (call @spirv.Buf.NewId b))
   (let scaledRgb u32 (call @spirv.Buf.NewId b))
   (call @spirv.Buf.Op5 b @spirv.OpCompositeConstruct idVec3 rgb cr cg cb)
-  (call @spirv.Buf.Op4 b @spirv.OpVectorTimesScalar idVec3 scaledRgb rgb scale)
+  (call @spirv.Buf.Op4 b @spirv.OpVectorTimesScalar idVec3 scaledRgb rgb finalScale)
 
   (let sr u32 (call @spirv.Buf.NewId b))
   (let sg u32 (call @spirv.Buf.NewId b))
@@ -488,7 +501,7 @@
   (call @spirv.Buf.Op4 b @spirv.OpCompositeExtract idF32 sb scaledRgb 2)
 
   (let finalCol u32 (call @spirv.Buf.NewId b))
-  (call @spirv.Buf.Op6 b @spirv.OpCompositeConstruct idVec4 finalCol sr sg sb ca)
+  (call @spirv.Buf.Op6 b @spirv.OpCompositeConstruct idVec4 finalCol sr sg sb outA)
   (call @spirv.Buf.Op2 b @spirv.OpStore idVarOutColor finalCol)
 
   (call @spirv.Buf.Op b @spirv.OpReturn 1)
