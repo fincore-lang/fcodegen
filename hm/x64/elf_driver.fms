@@ -8,8 +8,10 @@
 (func @driver.writeFramedELF {:params [[src str]] :ret bool :effects [Alloc State @linux.Syscall]}
   (let g (ptr @highmir.Graph) (new))
   (let m (ptr @ir.Module) (new))
+  (let ost (ptr @opt.OptState) (new))
   (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret false)))
   (if (not (call @highmir.Lower g m)) (do (ret false)))
+  (let _ u32 (call @opt.OptimizeSteps m ost 32))
   (let out (slice u8) (new_slice 65536 65536))
   (let n usize (call @x64.CompileModule m out))
   (if (= n 0) (do (ret false)))

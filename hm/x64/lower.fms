@@ -1,11 +1,12 @@
 ; Self-hosted x86-64 lowering & static Linux ELF64 executable emitter.
 ; Compiles a Low-MIR ir.Module directly to a runnable Linux x86-64 ELF64 binary.
+; Uses a 64 MiB SYS_mmap bump heap in R15 for aggregates, slices, and fat-pointer headers.
 
 (type @x64.SimpleCtx (struct
   [ValOff (array i32 @ir.MaxVals)]
-  [ValMetaOff (array i32 @ir.MaxVals)]
   [BlkLbl (array u32 @ir.MaxBlocks)]
   [FuncLbl (array u32 @x64.MaxFuncs)]
+  [GlobRoOff (array u32 @ir.MaxGlobals)]
   [FrameSz i32]))
 
 (func @x64.put8 {:params [[buf (slice u8)] [off usize] [v u64]] :effects [State]}
@@ -42,11 +43,52 @@
   (call @x64.State.emitModRMDisp s reg @x64.RBP disp)
   (ret))
 
-; lea reg, [rbp + disp]
-(func @x64.emitLeaSlot {:params [[s (ptr @x64.State)] [reg u8] [disp i32]] :effects [State]}
-  (call @x64.State.emitRexFor s true reg @x64.RBP)
-  (call @x64.State.emit1 s 141)
-  (call @x64.State.emitModRMDisp s reg @x64.RBP disp)
+; Allocate imm32 bytes from R15 bump heap into RAX:
+; mov rax, r15 (4C 89 F8); add r15, imm32 (49 81 C7 imm32)
+(func @x64.emitBumpConst {:params [[s (ptr @x64.State)] [sz u32]] :effects [State]}
+  (let aligned u32 (call @ir.alignUp (if (< sz 8) (do (yield 8)) (do (yield sz))) 8))
+  (call @x64.State.emit1 s 76)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 248)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 129)
+  (call @x64.State.emit1 s 199)
+  (call @x64.State.emit4 s aligned)
+  (ret))
+
+; Emit SYS_mmap(0, 64 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) -> R15
+(func @x64.emitInitHeap {:params [[s (ptr @x64.State)]] :effects [State]}
+  ; xor edi, edi (31 FF)
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 255)
+  ; mov esi, 536870912 (512 MiB virtual demand-paged bump heap)
+  (call @x64.State.emit1 s 190)
+  (call @x64.State.emit4 s 536870912)
+  ; mov edx, 3 (BA 03 00 00 00)
+  (call @x64.State.emit1 s 186)
+  (call @x64.State.emit4 s 3)
+  ; mov r10d, 34 (41 BA 22 00 00 00)
+  (call @x64.State.emit1 s 65)
+  (call @x64.State.emit1 s 186)
+  (call @x64.State.emit4 s 34)
+  ; mov r8, -1 (49 C7 C0 FF FF FF FF)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 199)
+  (call @x64.State.emit1 s 192)
+  (call @x64.State.emit4 s 4294967295)
+  ; xor r9d, r9d (45 31 C9)
+  (call @x64.State.emit1 s 69)
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 201)
+  ; mov eax, 9 (B8 09 00 00 00); syscall (0F 05)
+  (call @x64.State.emit1 s 184)
+  (call @x64.State.emit4 s 9)
+  (call @x64.State.emit1 s 15)
+  (call @x64.State.emit1 s 5)
+  ; mov r15, rax (49 89 C7)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 199)
   (ret))
 
 (func @x64.cmpToCC {:params [[cmpOp u8]] :ret u8}
@@ -96,32 +138,15 @@
           (if (>= ii iCnt) (do (break c)))
           (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart ii)]))
           (let dst u32 (load (addr ins .Dst)))
-          (let op u8 (load (addr ins .Op)))
           (let c1 i32
             (if (!= dst 0)
               (do
                 (let no i32 (sub.wrap c 8))
                 (store (addr ctx .ValOff [dst]) no)
-                ; Reserve extra 8-byte meta slot for fat pointers / strings
-                (if (or (= op @ir.OpConstBytes) (= op @ir.OpFatMake))
-                  (do
-                    (let mo i32 (sub.wrap no 8))
-                    (store (addr ctx .ValMetaOff [dst]) mo)
-                    (yield mo))
-                  (do (yield no))))
+                (yield no))
               (do (yield c))))
-          (let c2 i32
-            (if (= op @ir.OpAlloca)
-              (do
-                (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr ins .TypeID))))
-                (let aligned u32 (call @ir.alignUp (if (< sz 8) (do (yield 8)) (do (yield sz))) 8))
-                (let ao i32 (sub.wrap c1 (convert.wrap aligned)))
-                (store (addr ctx .ValMetaOff [dst]) ao)
-                (yield ao))
-              (do (yield c1))))
-          (next (add.wrap ii 1) c2)))
+          (next (add.wrap ii 1) c1)))
       (next (add.wrap bi 1) cur2)))
-  ; Round frame size up to multiple of 16 bytes
   (let posSz u32 (convert.wrap (sub.wrap 0 off1)))
   (let alignedSz u32 (call @ir.alignUp posSz 16))
   (store (addr ctx .FrameSz) (convert.wrap alignedSz))
@@ -133,7 +158,6 @@
   (let bStart u32 (load (addr fn .BlockStart)))
   (let bCnt u32 (load (addr fn .BlockCount)))
 
-  ; Bind function label and allocate block labels
   (let flbl u32 (load (addr ctx .FuncLbl [fid])))
   (store (addr s .Labels [flbl]) (load (addr s .CodeLen)))
   (store (addr s .LabelBound [flbl]) true)
@@ -155,14 +179,20 @@
     (call @x64.State.emit1 s 236)
     (call @x64.State.emit4 s (convert.wrap fsz))))
 
-  ; Spill incoming SysV params (RDI, RSI, RDX, RCX, R8, R9) into their stack slots
+  ; Spill incoming SysV params (0..5 from regs, 6+ from [rbp + 16 + (pi-6)*8])
   (let pStart u32 (load (addr fn .ParamStart)))
   (let pCnt u32 (load (addr fn .ParamCount)))
   (loop [[pi u32 0]]
-    (if (or (>= pi pCnt) (>= pi 6)) (do (break)))
+    (if (>= pi pCnt) (do (break)))
     (let pv u32 (load (addr m .ParamVals [(add.wrap pStart pi)])))
-    (let reg u8 (call @x64.argReg pi))
-    (call @x64.emitStoreSlot s (load (addr ctx .ValOff [pv])) reg)
+    (if (< pi 6)
+      (do
+        (let reg u8 (call @x64.argReg pi))
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [pv])) reg))
+      (do
+        (let stackOff i32 (add.wrap 16 (convert.wrap (mul.wrap (sub.wrap pi 6) 8))))
+        (call @x64.emitLoadSlot s @x64.RAX stackOff)
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [pv])) @x64.RAX)))
     (next (add.wrap pi 1)))
 
   ; Emit each basic block
@@ -187,50 +217,118 @@
       (let b u32 (load (addr ins .B)))
       (let c u32 (load (addr ins .C)))
 
-      ; OpConstInt: movabs rax, imm64; mov [rbp + dst], rax
+      ; OpConstInt
       (if (= op @ir.OpConstInt) (do
         (let cv i64 (call @ir.Module.Const m a))
         (call @x64.emitMovImm64 s @x64.RAX (convert.wrap cv))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpConstBytes: rodata string -> movabs rax, <FixAbsRo64>; store ptr & len
+      ; OpConstBytes: boxed 16-byte { ptr, len } header in R15 bump heap
       (if (= op @ir.OpConstBytes) (do
         (let tsl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) a))
         (let roOff u32 (call @x64.State.AddRodata s tsl))
+        ; rax = bump(16)
+        (call @x64.emitBumpConst s 16)
+        ; rcx = rodata_vaddr (48 B9 <FixAbsRo64>)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 185)
+        (call @x64.State.addFixup s @x64.FixAbsRo64 roOff)
+        (call @x64.State.emit4 s 0)
+        ; mov [rax], rcx (48 89 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 8)
+        ; rcx = len; mov [rax+8], rcx (48 89 48 08)
+        (call @x64.emitMovImm64 s @x64.RCX (convert.wrap (len tsl)))
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 8)
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpAddrGlobal: movabs rax, <FixAbsRo64(GlobRoOff[a])>
+      (if (= op @ir.OpAddrGlobal) (do
+        (let roOff u32 (load (addr ctx .GlobRoOff [a])))
         (call @x64.State.emit1 s 72)
         (call @x64.State.emit1 s 184)
         (call @x64.State.addFixup s @x64.FixAbsRo64 roOff)
         (call @x64.State.emit4 s 0)
-        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)
-        (call @x64.emitMovImm64 s @x64.RAX (convert.wrap (len tsl)))
-        (call @x64.emitStoreSlot s (load (addr ctx .ValMetaOff [dst])) @x64.RAX)))
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpCopy / OpFatData
-      (if (or (= op @ir.OpCopy) (= op @ir.OpFatData)) (do
+      ; OpCopy
+      (if (= op @ir.OpCopy) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpFatMeta (length)
+      ; OpFatData: mov rax, [rax + 0] (48 8B 00)
+      (if (= op @ir.OpFatData) (do
+        (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 139)
+        (call @x64.State.emit1 s 0)
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpFatMeta: mov rax, [rax + 8] (48 8B 40 08)
       (if (= op @ir.OpFatMeta) (do
-        (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValMetaOff [a])))
-        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
-
-      ; OpFatMake (ptr = a, len = b)
-      (if (= op @ir.OpFatMake) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
-        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)
-        (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [b])))
-        (call @x64.emitStoreSlot s (load (addr ctx .ValMetaOff [dst])) @x64.RAX)))
-
-      ; OpAlloca: lea rax, [rbp + allocaOff]; store into dst slot
-      (if (= op @ir.OpAlloca) (do
-        (call @x64.emitLeaSlot s @x64.RAX (load (addr ctx .ValMetaOff [dst])))
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 139)
+        (call @x64.State.emit1 s 64)
+        (call @x64.State.emit1 s 8)
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpZeroInit: zero b bytes at ptr a
+      ; OpFatMake: boxed 16-byte { ptr(a), len(b) } in R15 bump heap
+      (if (= op @ir.OpFatMake) (do
+        (call @x64.emitBumpConst s 16)
+        (call @x64.emitLoadSlot s @x64.RCX (load (addr ctx .ValOff [a])))
+        ; mov [rax], rcx (48 89 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 8)
+        (call @x64.emitLoadSlot s @x64.RCX (load (addr ctx .ValOff [b])))
+        ; mov [rax+8], rcx (48 89 48 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 8)
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpAlloca: allocate from R15 bump heap (static b==0 or dynamic count b!=0)
+      (if (= op @ir.OpAlloca) (do
+        (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
+        (let elemSz u32 (if (= sz 0) (do (yield 8)) (do (yield sz))))
+        (if (= b 0)
+          (do (call @x64.emitBumpConst s elemSz))
+          (do
+            ; rcx = count * elemSz, rounded up to multiple of 8
+            (call @x64.emitLoadSlot s @x64.RCX (load (addr ctx .ValOff [b])))
+            (call @x64.emitMovImm64 s @x64.RDX (convert.wrap elemSz))
+            ; imul rcx, rdx (48 0F AF CA)
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 175)
+            (call @x64.State.emit1 s 202)
+            ; add rcx, 7 (48 83 C1 07); and rcx, -8 (48 83 E1 F8)
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 131)
+            (call @x64.State.emit1 s 193)
+            (call @x64.State.emit1 s 7)
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 131)
+            (call @x64.State.emit1 s 225)
+            (call @x64.State.emit1 s 248)
+            ; mov rax, r15 (4C 89 F8); add r15, rcx (49 01 CF)
+            (call @x64.State.emit1 s 76)
+            (call @x64.State.emit1 s 137)
+            (call @x64.State.emit1 s 248)
+            (call @x64.State.emit1 s 73)
+            (call @x64.State.emit1 s 1)
+            (call @x64.State.emit1 s 207)))
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpZeroInit (R15 mmap memory is already zeroed, emit rep stosb for safety)
       (if (= op @ir.OpZeroInit) (do
         (call @x64.emitLoadSlot s @x64.RDI (load (addr ctx .ValOff [a])))
-        ; xor eax, eax (31 C0); mov ecx, b (B9 imm32); rep stosb (F3 AA)
         (call @x64.State.emit1 s 49)
         (call @x64.State.emit1 s 192)
         (call @x64.State.emit1 s 185)
@@ -244,7 +342,6 @@
         (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
         (if (= sz 1)
           (do
-            ; movzx rax, byte [rax + disp32] (48 0F B6 80 disp32)
             (call @x64.State.emit1 s 72)
             (call @x64.State.emit1 s 15)
             (call @x64.State.emit1 s 182)
@@ -252,12 +349,10 @@
             (call @x64.State.emit4 s b))
           (do (if (= sz 4)
             (do
-              ; mov eax, [rax + disp32] (8B 80 disp32)
               (call @x64.State.emit1 s 139)
               (call @x64.State.emit1 s 128)
               (call @x64.State.emit4 s b))
             (do
-              ; mov rax, [rax + disp32] (48 8B 80 disp32)
               (call @x64.State.emit1 s 72)
               (call @x64.State.emit1 s 139)
               (call @x64.State.emit1 s 128)
@@ -271,18 +366,15 @@
         (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
         (if (= sz 1)
           (do
-            ; mov byte [rax + disp32], cl (88 88 disp32)
             (call @x64.State.emit1 s 136)
             (call @x64.State.emit1 s 136)
             (call @x64.State.emit4 s c))
           (do (if (= sz 4)
             (do
-              ; mov dword [rax + disp32], ecx (89 88 disp32)
               (call @x64.State.emit1 s 137)
               (call @x64.State.emit1 s 136)
               (call @x64.State.emit4 s c))
             (do
-              ; mov qword [rax + disp32], rcx (48 89 88 disp32)
               (call @x64.State.emit1 s 72)
               (call @x64.State.emit1 s 137)
               (call @x64.State.emit1 s 136)
@@ -300,7 +392,6 @@
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [b])))
         (let stride u32 (if (= c 0) (do (yield 8)) (do (yield c))))
         (call @x64.emitMovImm64 s @x64.RCX (convert.wrap stride))
-        ; imul rax, rcx (48 0F AF C1)
         (call @x64.State.emit1 s 72)
         (call @x64.State.emit1 s 15)
         (call @x64.State.emit1 s 175)
@@ -309,83 +400,101 @@
         (call @x64.State.encAluRR s 1 @x64.RAX @x64.RCX)
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpBinary
+      ; OpBinary (width-aware: 32-bit for u32/i32, 8-bit mask for u8, 64-bit otherwise)
       (if (= op @ir.OpBinary) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (call @x64.emitLoadSlot s @x64.RCX (load (addr ctx .ValOff [b])))
-        (if (= aux @ir.BinAdd) (do (call @x64.State.encAluRR s 1 @x64.RAX @x64.RCX)))
-        (if (= aux @ir.BinSub) (do (call @x64.State.encAluRR s 41 @x64.RAX @x64.RCX)))
-        (if (= aux @ir.BinAnd) (do (call @x64.State.encAluRR s 33 @x64.RAX @x64.RCX)))
-        (if (= aux @ir.BinOr) (do (call @x64.State.encAluRR s 9 @x64.RAX @x64.RCX)))
-        (if (= aux @ir.BinXor) (do (call @x64.State.encAluRR s 49 @x64.RAX @x64.RCX)))
+        (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
+        (let is32 bool (= sz 4))
+        (if (= aux @ir.BinAdd) (do
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
+          (call @x64.State.emit1 s 1)
+          (call @x64.State.emit1 s 200)))
+        (if (= aux @ir.BinSub) (do
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
+          (call @x64.State.emit1 s 41)
+          (call @x64.State.emit1 s 200)))
+        (if (= aux @ir.BinAnd) (do
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
+          (call @x64.State.emit1 s 33)
+          (call @x64.State.emit1 s 200)))
+        (if (= aux @ir.BinOr) (do
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
+          (call @x64.State.emit1 s 9)
+          (call @x64.State.emit1 s 200)))
+        (if (= aux @ir.BinXor) (do
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
+          (call @x64.State.emit1 s 49)
+          (call @x64.State.emit1 s 200)))
         (if (= aux @ir.BinMul) (do
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 15)
           (call @x64.State.emit1 s 175)
           (call @x64.State.emit1 s 193)))
         (if (or (= aux @ir.BinSDiv) (= aux @ir.BinSRem)) (do
-          ; cqo (48 99); idiv rcx (48 F7 F9)
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 153)
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 247)
           (call @x64.State.emit1 s 249)
           (if (= aux @ir.BinSRem) (do
-            ; mov rax, rdx (48 89 D0)
-            (call @x64.State.emit1 s 72)
+            (if (not is32) (do (call @x64.State.emit1 s 72)))
             (call @x64.State.emit1 s 137)
             (call @x64.State.emit1 s 208)))))
         (if (or (= aux @ir.BinUDiv) (= aux @ir.BinURem)) (do
-          ; xor edx, edx (31 D2); div rcx (48 F7 F1)
           (call @x64.State.emit1 s 49)
           (call @x64.State.emit1 s 210)
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 247)
           (call @x64.State.emit1 s 241)
           (if (= aux @ir.BinURem) (do
-            (call @x64.State.emit1 s 72)
+            (if (not is32) (do (call @x64.State.emit1 s 72)))
             (call @x64.State.emit1 s 137)
             (call @x64.State.emit1 s 208)))))
         (if (= aux @ir.BinShl) (do
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 211)
           (call @x64.State.emit1 s 224)))
         (if (= aux @ir.BinLShr) (do
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 211)
           (call @x64.State.emit1 s 232)))
         (if (= aux @ir.BinAShr) (do
-          (call @x64.State.emit1 s 72)
+          (if (not is32) (do (call @x64.State.emit1 s 72)))
           (call @x64.State.emit1 s 211)
           (call @x64.State.emit1 s 248)))
+        (if (= sz 1) (do
+          ; movzx rax, al (48 0F B6 C0)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 15)
+          (call @x64.State.emit1 s 182)
+          (call @x64.State.emit1 s 192)))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
       ; OpUnary
       (if (= op @ir.OpUnary) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (if (= aux @ir.UnNot) (do
-          ; xor rax, 1 (48 83 F0 01)
           (call @x64.State.emit1 s 72)
           (call @x64.State.emit1 s 131)
           (call @x64.State.emit1 s 240)
           (call @x64.State.emit1 s 1)))
         (if (= aux @ir.UnBitNot) (do
-          ; not rax (48 F7 D0)
           (call @x64.State.emit1 s 72)
           (call @x64.State.emit1 s 247)
           (call @x64.State.emit1 s 208)))
         (if (= aux @ir.UnNeg) (do
-          ; neg rax (48 F7 D8)
           (call @x64.State.emit1 s 72)
           (call @x64.State.emit1 s 247)
           (call @x64.State.emit1 s 216)))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpCmp: cmp rax, rcx (48 39 C8); setcc al (0F 90+cc C0); movzx rax, al (48 0F B6 C0)
+      ; OpCmp (width-aware: 32-bit cmp for u32/i32, 64-bit otherwise)
       (if (= op @ir.OpCmp) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (call @x64.emitLoadSlot s @x64.RCX (load (addr ctx .ValOff [b])))
-        (call @x64.State.emit1 s 72)
+        (let aSz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr m .ValType [a]))))
+        (if (!= aSz 4) (do (call @x64.State.emit1 s 72)))
         (call @x64.State.emit1 s 57)
         (call @x64.State.emit1 s 200)
         (let cc u8 (call @x64.cmpToCC aux))
@@ -398,29 +507,37 @@
         (call @x64.State.emit1 s 192)
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpCast: pass-through with truncation mask if needed
+      ; OpCast
       (if (= op @ir.OpCast) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
+        (let dSz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
         (if (= aux @ir.CastTrunc) (do
-          (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
-          (if (= sz 1) (do
-            ; movzx rax, al (48 0F B6 C0)
+          (if (= dSz 1) (do
             (call @x64.State.emit1 s 72)
             (call @x64.State.emit1 s 15)
             (call @x64.State.emit1 s 182)
             (call @x64.State.emit1 s 192)))
-          (if (= sz 4) (do
-            ; mov eax, eax (89 C0) -> zero-extends 32->64
+          (if (= dSz 4) (do
+            (call @x64.State.emit1 s 137)
+            (call @x64.State.emit1 s 192)))))
+        (if (= aux @ir.CastZExt) (do
+          (let sSz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr m .ValType [a]))))
+          (if (= sSz 1) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 182)
+            (call @x64.State.emit1 s 192)))
+          (if (= sSz 4) (do
             (call @x64.State.emit1 s 137)
             (call @x64.State.emit1 s 192)))))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
-      ; OpBr: jmp rel32 (E9 rel32)
+      ; OpBr
       (if (= op @ir.OpBr) (do
         (call @x64.State.emit1 s 233)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [a])))))
 
-      ; OpCondBr: test rax, rax (48 85 C0); jnz then (0F 85 rel32); jmp else (E9 rel32)
+      ; OpCondBr
       (if (= op @ir.OpCondBr) (do
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (call @x64.State.emit1 s 72)
@@ -432,8 +549,26 @@
         (call @x64.State.emit1 s 233)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [c])))))
 
-      ; OpCall: load args 0..5 into SysV regs, call rel32, store rax
+      ; OpCall: SysV AMD64 regs 0..5 + stack args 6+ (16-byte aligned)
       (if (= op @ir.OpCall) (do
+        (let stackArgs u32 (if (> c 6) (do (yield (sub.wrap c 6))) (do (yield 0))))
+        (let needPad bool (= (bit_and stackArgs 1) 1))
+        (if needPad (do
+          ; sub rsp, 8 (48 83 EC 08)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 131)
+          (call @x64.State.emit1 s 236)
+          (call @x64.State.emit1 s 8)))
+        ; Push stack args in reverse order (c-1 down to 6)
+        (loop [[rem u32 stackArgs]]
+          (if (= rem 0) (do (break)))
+          (let ai u32 (add.wrap 6 (sub.wrap rem 1)))
+          (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+          (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+          ; push rax (50)
+          (call @x64.State.emit1 s 80)
+          (next (sub.wrap rem 1)))
+        ; Load register args 0..5
         (loop [[ai u32 0]]
           (if (or (>= ai c) (>= ai 6)) (do (break)))
           (let av u32 (load (addr m .Args [(add.wrap b ai)])))
@@ -442,10 +577,17 @@
           (next (add.wrap ai 1)))
         (call @x64.State.emit1 s 232)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [a])))
+        (let popBytes u32 (mul.wrap (add.wrap stackArgs (if needPad (do (yield 1)) (do (yield 0)))) 8))
+        (if (> popBytes 0) (do
+          ; add rsp, popBytes (48 81 C4 imm32)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 129)
+          (call @x64.State.emit1 s 196)
+          (call @x64.State.emit4 s popBytes)))
         (if (!= dst 0) (do
           (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))))
 
-      ; OpSyscall: rax = a, rdi = args[b+0], rsi = args[b+1], rdx = args[b+2], syscall (0F 05)
+      ; OpSyscall
       (if (= op @ir.OpSyscall) (do
         (if (> c 0) (do (call @x64.emitLoadSlot s @x64.RDI (load (addr ctx .ValOff [(load (addr m .Args [b]))])))))
         (if (> c 1) (do (call @x64.emitLoadSlot s @x64.RSI (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 1)]))])))))
@@ -466,7 +608,18 @@
     (next (add.wrap bi 1)))
   (ret))
 
-; Patch all FixRel32Lbl and FixAbsRo64 fixups in s.Code.
+(func @x64.emitGlobalsToRodata {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)]] :effects [State]}
+  (let gcnt u32 (load (addr m .GlobalCount)))
+  (loop [[gid u32 0]]
+    (if (>= gid gcnt) (do (break)))
+    (let initId u32 (load (addr m .Globals [gid] .InitConst)))
+    (if (> initId 0) (do
+      (let data (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (sub.wrap initId 1)))
+      (let roOff u32 (call @x64.State.AddRodata s data))
+      (store (addr ctx .GlobRoOff [gid]) roOff)))
+    (next (add.wrap gid 1)))
+  (ret))
+
 (func @x64.patchAllFixups {:params [[s (ptr @x64.State)] [roVaddr u64]] :effects [State]}
   (let fcnt u32 (load (addr s .FixupCount)))
   (loop [[i u32 0]]
@@ -493,7 +646,6 @@
     (next (add.wrap i 1)))
   (ret))
 
-; Write static Linux x86-64 ELF64 executable into out. Returns total ELF bytes written.
 (func @x64.WriteELF64 {:params [[s (ptr @x64.State)] [out (slice u8)]] :ret usize :effects [State]}
   (let codeLen u32 (load (addr s .CodeLen)))
   (let roLen u32 (load (addr s .RoLen)))
@@ -504,13 +656,12 @@
   (let totalSize usize (add.wrap (convert.wrap @x64.ELFCodeOff) (convert.wrap (add.wrap roOffInSeg roLen))))
   (if (> totalSize (len out)) (do (ret 0)))
 
-  ; Zero header page
   (loop [[i usize 0]]
     (if (>= i (convert.wrap @x64.ELFCodeOff)) (do (break)))
     (store (addr out [i]) 0)
     (next (add.wrap i 1)))
 
-  ; ELF64 Header (64 bytes at offset 0)
+  ; ELF64 Header
   (call @x64.put1 out 0 127)
   (call @x64.put1 out 1 69)
   (call @x64.put1 out 2 76)
@@ -521,17 +672,14 @@
   (call @x64.put2 out 16 @x64.ElfTypeExec)
   (call @x64.put2 out 18 @x64.ElfMachineX64)
   (call @x64.put4 out 20 1)
-  ; e_entry = 0x401000
   (call @x64.put8 out 24 (add.wrap @x64.ELFBaseVaddr @x64.ELFCodeOff))
-  ; e_phoff = 64, e_shoff = 0
   (call @x64.put8 out 32 @x64.ElfEhdrSize)
   (call @x64.put8 out 40 0)
-  ; e_ehsize = 64, e_phentsize = 56, e_phnum = 2
   (call @x64.put2 out 52 64)
   (call @x64.put2 out 54 56)
   (call @x64.put2 out 56 2)
 
-  ; Program Header 0: PT_LOAD (PF_R | PF_X = 5), covers entire file at 0x400000
+  ; PT_LOAD (PF_R | PF_X)
   (call @x64.put4 out 64 @x64.PTLoad)
   (call @x64.put4 out 68 (bit_or @x64.PFR @x64.PFX))
   (call @x64.put8 out 72 0)
@@ -541,25 +689,22 @@
   (call @x64.put8 out 104 (convert.wrap totalSize))
   (call @x64.put8 out 112 @x64.PageSize)
 
-  ; Program Header 1: PT_GNU_STACK (PF_R | PF_W = 6)
+  ; PT_GNU_STACK (PF_R | PF_W)
   (call @x64.put4 out 120 @x64.PTGnuStack)
   (call @x64.put4 out 124 (bit_or @x64.PFR @x64.PFW))
   (call @x64.put8 out 168 16)
 
-  ; Copy .text at offset 0x1000
   (let codeStart usize (convert.wrap @x64.ELFCodeOff))
   (loop [[i u32 0]]
     (if (>= i codeLen) (do (break)))
     (store (addr out [(add.wrap codeStart (convert.wrap i))]) (load (addr s .Code [i])))
     (next (add.wrap i 1)))
 
-  ; Zero padding between .text and .rodata
   (loop [[i u32 codeLen]]
     (if (>= i roOffInSeg) (do (break)))
     (store (addr out [(add.wrap codeStart (convert.wrap i))]) 0)
     (next (add.wrap i 1)))
 
-  ; Copy .rodata at offset 0x1000 + roOffInSeg
   (let roStart usize (add.wrap codeStart (convert.wrap roOffInSeg)))
   (loop [[i u32 0]]
     (if (>= i roLen) (do (break)))
@@ -568,7 +713,6 @@
 
   (ret totalSize))
 
-; Find entry function index: prefers "main", otherwise last function in module.
 (func @x64.findEntryFunc {:params [[m (ptr @ir.Module)]] :ret u32 :effects [State]}
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
@@ -582,31 +726,30 @@
       (next (add.wrap f 1))))
   (ret found))
 
-; CompileModule lowers ir.Module m to x86-64 machine code with a Linux _start stub
-; and writes a runnable static ELF64 binary into outELF. Returns ELF byte length.
+(func @x64.isTestName {:params [[nm (slice u8)]] :ret bool :effects [State]}
+  (if (< (len nm) 5) (do (ret false)))
+  (let pref str (text "test."))
+  (ret (call @ir.BytesEq (slice nm 0 5 5) (bytes_of pref))))
+
 (func @x64.CompileModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
   (let s (ptr @x64.State) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
   (call @x64.State.Reset s)
   (let fcnt u32 (load (addr m .FuncCount)))
   (if (= fcnt 0) (do (ret 0)))
+  (call @x64.emitGlobalsToRodata s ctx m)
 
-  ; Allocate labels for all functions
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (store (addr ctx .FuncLbl [f]) (call @x64.State.NewLabel s))
     (next (add.wrap f 1)))
 
-  ; Emit _start stub at offset 0 of .text:
-  ; xor rbp, rbp (48 31 ED)
-  ; call <entryFunc> (E8 rel32)
-  ; mov rdi, rax (48 89 C7)
-  ; mov eax, 60 (B8 3C 00 00 00)
-  ; syscall (0F 05)
+  ; _start: init 64 MiB mmap heap in R15, call entryFunc, SYS_exit(rax)
   (let entryIdx u32 (call @x64.findEntryFunc m))
   (call @x64.State.emit1 s 72)
   (call @x64.State.emit1 s 49)
   (call @x64.State.emit1 s 237)
+  (call @x64.emitInitHeap s)
   (call @x64.State.emit1 s 232)
   (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [entryIdx])))
   (call @x64.State.emit1 s 72)
@@ -617,7 +760,91 @@
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
 
-  ; Lower every function
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (call @x64.lowerFunc s ctx m f)
+    (next (add.wrap f 1)))
+
+  (ret (call @x64.WriteELF64 s outELF)))
+
+; CompileTestModule compiles all test.* functions in m into a runnable Linux x64 ELF64
+; test runner that writes '.' per passing test and exits 0 iff all tests return 0.
+(func @x64.CompileTestModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (call @x64.State.Reset s)
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (if (= fcnt 0) (do (ret 0)))
+  (call @x64.emitGlobalsToRodata s ctx m)
+
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (store (addr ctx .FuncLbl [f]) (call @x64.State.NewLabel s))
+    (next (add.wrap f 1)))
+
+  (let dotStr str (text "."))
+  (let dotRo u32 (call @x64.State.AddRodata s (bytes_of dotStr)))
+  (let failLbl u32 (call @x64.State.NewLabel s))
+
+  ; _start: init heap in R15, save base in R14 (4D 89 FE) so we reset bump heap between tests!
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 237)
+  (call @x64.emitInitHeap s)
+  (call @x64.State.emit1 s 77)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 254)
+
+  ; Call each test.* function
+  (let _ u32
+    (loop [[f u32 0] [tidx u32 1]]
+      (if (>= f fcnt) (do (break tidx)))
+      (let sid u32 (load (addr m .Funcs [f] .NameStr)))
+      (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
+      (if (call @x64.isTestName nm) (do
+        ; Reset bump heap: mov r15, r14 (4D 89 F7)
+        (call @x64.State.emit1 s 77)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 247)
+        ; call test_f
+        (call @x64.State.emit1 s 232)
+        (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [f])))
+        ; test rax, rax (48 85 C0); mov rdi, tidx (BF imm32); jnz failLbl (0F 85 rel32)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 133)
+        (call @x64.State.emit1 s 192)
+        (call @x64.State.emit1 s 191)
+        (call @x64.State.emit4 s tidx)
+        (call @x64.State.emit1 s 15)
+        (call @x64.State.emit1 s 133)
+        (call @x64.State.addFixup s @x64.FixRel32Lbl failLbl)
+        ; Write '.' to stdout: mov edi,1; movabs rsi,dotRo; mov edx,1; mov eax,1; syscall
+        (call @x64.State.emit1 s 191)
+        (call @x64.State.emit4 s 1)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 190)
+        (call @x64.State.addFixup s @x64.FixAbsRo64 dotRo)
+        (call @x64.State.emit4 s 0)
+        (call @x64.State.emit1 s 186)
+        (call @x64.State.emit4 s 1)
+        (call @x64.State.emit1 s 184)
+        (call @x64.State.emit4 s 1)
+        (call @x64.State.emit1 s 15)
+        (call @x64.State.emit1 s 5)
+        (next (add.wrap f 1) (add.wrap tidx 1))))
+      (next (add.wrap f 1) tidx)))
+
+  ; All passed: xor edi, edi (31 FF); jmp exit
+  (call @x64.State.emit1 s 49)
+  (call @x64.State.emit1 s 255)
+  ; failLbl: SYS_exit(rdi)
+  (store (addr s .Labels [failLbl]) (load (addr s .CodeLen)))
+  (store (addr s .LabelBound [failLbl]) true)
+  (call @x64.State.emit1 s 184)
+  (call @x64.State.emit4 s 60)
+  (call @x64.State.emit1 s 15)
+  (call @x64.State.emit1 s 5)
+
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (call @x64.lowerFunc s ctx m f)

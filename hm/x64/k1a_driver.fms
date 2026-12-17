@@ -1,0 +1,45 @@
+; K1a self-hosted .fms -> native Linux x64 ELF64 test compiler driver.
+; Reads .fms source from stdin (fd 0), runs ParseGraph -> Validate -> highmir.Lower
+; -> opt.OptimizeSteps -> x64.CompileTestModule, and writes the ELF64 binary to stdout (fd 1).
+
+(effect @linux.Syscall
+  (op read  {:params [[fd u8] [buf (slice u8)]] :ret usize})
+  (op write {:params [[fd u8] [msg str]] :ret usize}))
+
+(func @k1a.readAll {:ret (slice u8) :effects [Alloc State @linux.Syscall]}
+  (let cap usize (const 4194304))
+  (let buf (slice u8) (new_slice cap cap))
+  (let total usize
+    (loop [[pos usize 0]]
+      (if (>= pos cap) (do (break pos)))
+      (let tail (slice u8) (slice buf pos cap cap))
+      (let got usize (perform @linux.Syscall.read 0 tail))
+      (if (= got 0) (do (break pos)))
+      (next (add.wrap pos got))))
+  (ret (slice buf 0 total total)))
+
+(func @k1a.writeAll {:params [[data (slice u8)]] :effects [State @linux.Syscall]}
+  (let n usize (len data))
+  (loop [[pos usize 0]]
+    (if (>= pos n) (do (break)))
+    (let chunk (slice u8) (slice data pos n n))
+    (let wrote usize (perform @linux.Syscall.write 1 (str_of chunk)))
+    (if (= wrote 0) (do (break)))
+    (next (add.wrap pos wrote)))
+  (ret))
+
+(func @main {:ret u8 :effects [Alloc State @linux.Syscall]}
+  (let src (slice u8) (call @k1a.readAll))
+  (if (= (len src) 0) (do (ret 1)))
+  (let g (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g src)) (do (ret 2)))
+  (let m (ptr @ir.Module) (new))
+  (if (not (call @highmir.Lower g m)) (do (ret 3)))
+  (let ost (ptr @opt.OptState) (new))
+  (let _ u32 (call @opt.OptimizeSteps m ost 32))
+  (let outCap usize (const 2097152))
+  (let out (slice u8) (new_slice outCap outCap))
+  (let elfLen usize (call @x64.CompileTestModule m out))
+  (if (= elfLen 0) (do (ret 4)))
+  (call @k1a.writeAll (slice out 0 elfLen elfLen))
+  (ret 0))
