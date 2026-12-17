@@ -85,10 +85,17 @@
   (call @x64.State.emit4 s 9)
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
-  ; mov r15, rax (49 89 C7)
+  ; mov r15, rax (49 89 C7); reserve 4096 B Effect Table at R12: mov r12, r15 (4D 89 FC); add r15, 4096 (49 81 C7 imm32)
   (call @x64.State.emit1 s 73)
   (call @x64.State.emit1 s 137)
   (call @x64.State.emit1 s 199)
+  (call @x64.State.emit1 s 77)
+  (call @x64.State.emit1 s 137)
+  (call @x64.State.emit1 s 252)
+  (call @x64.State.emit1 s 73)
+  (call @x64.State.emit1 s 129)
+  (call @x64.State.emit1 s 199)
+  (call @x64.State.emit4 s 4096)
   (ret))
 
 (func @x64.cmpToCC {:params [[cmpOp u8]] :ret u8}
@@ -633,6 +640,99 @@
         (let popBytes u32 (mul.wrap (add.wrap stackArgs (if needPad (do (yield 1)) (do (yield 0)))) 8))
         (if (> popBytes 0) (do
           ; add rsp, popBytes (48 81 C4 imm32)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 129)
+          (call @x64.State.emit1 s 196)
+          (call @x64.State.emit4 s popBytes)))
+        (if (!= dst 0) (do
+          (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))))
+
+      ; OpClosureEnv: return R12 (base of 4096-byte Effect Handler Table)
+      (if (= op @ir.OpClosureEnv) (do
+        ; mov rax, r12 (4C 89 E0)
+        (call @x64.State.emit1 s 76)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 224)
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpFuncAddr: lea rax, [rip + rel32(FuncLbl[a])]
+      (if (= op @ir.OpFuncAddr) (do
+        ; 48 8D 05 rel32
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 141)
+        (call @x64.State.emit1 s 5)
+        (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [a])))
+        (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
+
+      ; OpSetJmp: store { rip=abortBlk, rsp, rbp } into jmpBuf(a)
+      (if (= op @ir.OpSetJmp) (do
+        (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
+        ; lea rcx, [rip + rel32(BlkLbl[b])] (48 8D 0D rel32)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 141)
+        (call @x64.State.emit1 s 13)
+        (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [b])))
+        ; mov [rax], rcx (48 89 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 8)
+        ; mov [rax+8], rsp (48 89 60 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 96)
+        (call @x64.State.emit1 s 8)
+        ; mov [rax+16], rbp (48 89 68 10)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 137)
+        (call @x64.State.emit1 s 104)
+        (call @x64.State.emit1 s 16)))
+
+      ; OpLongJmp: restore rbp, rsp and jump to rip from jmpBuf(a)
+      (if (= op @ir.OpLongJmp) (do
+        (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
+        ; mov rbp, [rax+16] (48 8B 68 10)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 139)
+        (call @x64.State.emit1 s 104)
+        (call @x64.State.emit1 s 16)
+        ; mov rsp, [rax+8] (48 8B 60 08)
+        (call @x64.State.emit1 s 72)
+        (call @x64.State.emit1 s 139)
+        (call @x64.State.emit1 s 96)
+        (call @x64.State.emit1 s 8)
+        ; jmp qword ptr [rax] (FF 20)
+        (call @x64.State.emit1 s 255)
+        (call @x64.State.emit1 s 32)))
+
+      ; OpCallIndirect: indirect call through fnPtr(a) with SysV AMD64 args b..b+c
+      (if (= op @ir.OpCallIndirect) (do
+        (let stackArgs u32 (if (> c 6) (do (yield (sub.wrap c 6))) (do (yield 0))))
+        (let needPad bool (= (bit_and stackArgs 1) 1))
+        (if needPad (do
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 131)
+          (call @x64.State.emit1 s 236)
+          (call @x64.State.emit1 s 8)))
+        (loop [[rem u32 stackArgs]]
+          (if (= rem 0) (do (break)))
+          (let ai u32 (add.wrap 6 (sub.wrap rem 1)))
+          (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+          (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+          (call @x64.State.emit1 s 80)
+          (next (sub.wrap rem 1)))
+        (loop [[ai u32 0]]
+          (if (or (>= ai c) (>= ai 6)) (do (break)))
+          (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+          (let reg u8 (call @x64.argReg ai))
+          (call @x64.emitLoadSlot s reg (load (addr ctx .ValOff [av])))
+          (next (add.wrap ai 1)))
+        (call @x64.emitLoadSlot s @x64.R10 (load (addr ctx .ValOff [a])))
+        ; call r10 (41 FF D2)
+        (call @x64.State.emit1 s 65)
+        (call @x64.State.emit1 s 255)
+        (call @x64.State.emit1 s 210)
+        (let popBytes u32 (mul.wrap (add.wrap stackArgs (if needPad (do (yield 1)) (do (yield 0)))) 8))
+        (if (> popBytes 0) (do
           (call @x64.State.emit1 s 72)
           (call @x64.State.emit1 s 129)
           (call @x64.State.emit1 s 196)
