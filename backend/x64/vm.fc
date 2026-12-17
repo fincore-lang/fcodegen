@@ -239,9 +239,10 @@ func (vm *X64VM) step(s const *State) {
 				vm.R[RAX] = n
 				vm.R[RCX] = next // the processor destroys these two
 				vm.R[R11] = 0x202
-			} else if vm.R[RAX] == 257 || vm.R[RAX] == 3 || ((vm.R[RAX] == 0 || vm.R[RAX] == 1) && vm.R[RDI] == 3) {
+			} else if vm.R[RAX] == 257 || vm.R[RAX] == 3 || ((vm.R[RAX] == 0 || vm.R[RAX] == 1 || vm.R[RAX] == 17) && vm.R[RDI] == 3) || vm.R[RAX] == 74 || vm.R[RAX] == 73 || vm.R[RAX] == 316 {
 				// The files of the model are empty, and a write to one keeps nothing, as in the
-				// interpreters, where a primitive gives 0. openat gives descriptor 3.
+				// interpreters, where a primitive gives 0. openat gives descriptor 3; pread, fsync,
+				// flock and renameat2 give 0.
 				if vm.R[RAX] == 257 { vm.R[RAX] = 3 } else { vm.R[RAX] = 0 }
 				vm.R[RCX] = next
 				vm.R[R11] = 0x202
