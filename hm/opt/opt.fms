@@ -1,0 +1,893 @@
+; The passes and their driver OptimizeSteps.
+; reset clears the facts about values 0 .. n-1.
+(func @opt.OptState.reset {:params [[st (ptr @opt.OptState)] [n u32]] :effects [State]}
+  (let zero u32 (const 0))
+  (loop [[i u32 zero]]
+    (let ii usize (convert.wrap i))
+    (if (or (ule n i) (ule @ir.MaxVals ii)) (do (break)))
+    (store (addr st .IsConst [ii]) false)
+    (store (addr st .ConstVal [ii]) 0)
+    (store (addr st .CopyOf [ii]) 0)
+    (store (addr st .UseCnt [ii]) 0)
+    (next (add.wrap i 1)))
+  (ret))
+
+; resolveCopy follows the copies from v to the value they start from, at most CopyChainSteps
+; of them.
+(func @opt.resolveCopy {:params [[st (ptr @opt.OptState)] [v u32]] :ret u32 :effects [State]}
+  (let zero u32 (const 0))
+  (let end u32 (loop [[step u32 zero] [cur u32 v]]
+    (let ci usize (convert.wrap cur))
+    (if (or (or (ule @opt.CopyChainSteps step) (eq cur 0)) (ule @ir.MaxVals ci)) (do (break cur)))
+    (let nxt u32 (load (addr st .CopyOf [ci])))
+    (if (or (eq nxt 0) (eq nxt cur)) (do (break cur)))
+    (next (add.wrap step 1) nxt)))
+  (ret end))
+
+; isPureRemovable says whether an instruction with opcode op can go when its result is unused.
+(func @opt.isPureRemovable {:params [[op u8]] :ret bool}
+  (let consts bool (or (or (eq op @ir.OpConstInt) (eq op @ir.OpConstFloat)) (eq op @ir.OpCopy)))
+  (let values bool (or (or (eq op @ir.OpUnary) (eq op @ir.OpCmp)) (eq op @ir.OpSelect)))
+  (let other bool (or (eq op @ir.OpFieldAddr) (eq op @ir.OpCast)))
+  (ret (or (or consts values) other)))
+
+; hash is the fingerprint of m, or 0 when st is Plain.
+(func @opt.OptState.hash {:params [[st (ptr @opt.OptState)] [m (ptr @ir.Module)]] :ret u64 :effects [Alloc State]}
+  (let v0 bool (load (addr st .Plain)))
+  (if v0 (do (ret 0)))
+  (let h u64 (call @ir.Module.Fingerprint m))
+  (ret h))
+
+; blockCanReachSelf says whether block start_rel of function fn lies on a cycle: a search
+; from its successors that finds it again. The work list is st.BlkQ: a block goes into it only
+; when its mark in st.BlkVis is not stamp yet, and then gets that mark, so each block of fn
+; goes in at most once and the list holds at most fn.BlockCount <= MaxBlocks entries.
+; The caller gives a stamp that no block has yet.
+(func @opt.blockCanReachSelf {:params [[m (ptr @ir.Module)] [fn @ir.Func] [start_rel u32] [st (ptr @opt.OptState)] [stamp u32]] :ret bool :effects [State]}
+  (let bc u32 (field fn .BlockCount))
+  (let bs u32 (field fn .BlockStart))
+  (if (ule bc 1) (do (ret false)))
+  (let bc_wide usize (convert.wrap bc))
+  (if (ult @ir.MaxBlocks bc_wide) (do (ret true)))
+  (let arg_count u32 (load (addr m .ArgCount)))
+  (let zero u32 (const 0))
+  (let found u32 (const @opt.Found))
+  (let outside u32 (const @opt.MaxU32))
+  (let tail u32 (loop [[i u32 zero] [qt u32 zero]]
+    (if (and (ne i 0) (ult qt i)) (do (break qt)))
+    (let cur u32 (if (eq i 0) (do (yield start_rel)) (do
+      (let q u32 (load (addr st .BlkQ [(convert.wrap (sub.wrap i 1))])))
+      (yield q))))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs cur))])))
+    (let count u32 (field blk .InstCount))
+    (if (eq count 0) (do (next (add.wrap i 1) qt)))
+    (let term @ir.Inst (load (addr m .Insts [(convert.wrap (sub.wrap (add.wrap (field blk .InstStart) count) 1))])))
+    (let op u8 (field term .Op))
+    (let is_br bool (eq op @ir.OpBr))
+    (let is_cond bool (eq op @ir.OpCondBr))
+    (let is_switch bool (eq op @ir.OpSwitch))
+    ; The successors of the terminator: br has 1, condbr 2, switch 1 + Aux.
+    (let c0 u32 (const 0))
+    (let c1 u32 (const 1))
+    (let c2 u32 (const 2))
+    (let nsucc u32 (if is_br (do (yield c1)) (do
+      (let ns u32 (if is_cond (do (yield c2)) (do
+        (let nsw u32 (if is_switch (do
+          (let aux32 u32 (convert.wrap (field term .Aux)))
+          (yield (add.wrap aux32 1))) (do (yield c0))))
+        (yield nsw))))
+      (yield ns))))
+    (let qt_next u32 (loop [[k u32 zero] [t u32 qt]]
+      (if (ule nsucc k) (do (break t)))
+      ; Successor k: A of br; B, then C of condbr; B, then the blocks of the cases of switch.
+      ; A case outside the Args table counts as outside the function.
+      (let b u32 (if (eq k 0) (do
+        (let b0 u32 (if is_br (do (yield (field term .A))) (do (yield (field term .B)))))
+        (yield b0)) (do
+        (let bk u32 (if is_cond (do (yield (field term .C))) (do
+          (let ai u32 (add.wrap (add.wrap (field term .C) (mul.wrap (sub.wrap k 1) 2)) 1))
+          (let case u32 (if (ult ai arg_count) (do
+            (let target u32 (load (addr m .Args [(convert.wrap ai)])))
+            (yield target)) (do (yield outside))))
+          (yield case))))
+        (yield bk))))
+      (if (or (ult b bs) (ule (add.wrap bs bc) b)) (do (next (add.wrap k 1) t)))
+      (let rel u32 (sub.wrap b bs))
+      (if (eq rel start_rel) (do (break found)))
+      (let vis (ptr u32) (addr st .BlkVis [(convert.wrap rel)]))
+      (let v0 u32 (load vis))
+      (if (eq v0 stamp) (do (next (add.wrap k 1) t)))
+      (store vis stamp)
+      (store (addr st .BlkQ [(convert.wrap t)]) rel)
+      (next (add.wrap k 1) (add.wrap t 1))))
+    (if (eq qt_next found) (do (break found)))
+    (next (add.wrap i 1) qt_next)))
+  (ret (eq tail found)))
+
+; nextStamp gives blockCanReachSelf a mark that no block has. The mark grows across calls;
+; before it wraps, all marks are cleared.
+(func @opt.OptState.nextStamp {:params [[st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let s u32 (load (addr st .Stamp)))
+  (if (ult s (sub.wrap @opt.MaxU32 1)) (do
+    (let n u32 (add.wrap s 1))
+    (store (addr st .Stamp) n)
+    (ret n)))
+  (let zero usize (const 0))
+  (loop [[i usize zero]]
+    (if (ule @ir.MaxBlocks i) (do (break)))
+    (store (addr st .BlkVis [i]) 0)
+    (next (add.wrap i 1)))
+  (store (addr st .Stamp) 1)
+  (ret 1))
+
+; clearTags clears the allocation tags of the results of function fn.
+(func @opt.clearTags {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func]] :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (loop [[rel u32 zero] [ii u32 zero]]
+    (if (ule bc rel) (do (break)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero)))
+    (let d u32 (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))] .Dst)))
+    (let di usize (convert.wrap d))
+    (if (and (ne d 0) (ult di @ir.MaxVals)) (do
+      (store (addr st .AllocTag [di]) 0)))
+    (next rel (add.wrap ii 1)))
+  (ret))
+
+; collectCands fills st.Cands with the OpAllocLinear of function fn, at most MaxCands, and
+; says whether fn has an instruction that can run a block twice in one call (OpSetJmp,
+; OpLongJmp, OpContYield).
+(func @opt.collectCands {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func]] :ret bool :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (let no bool (const false))
+  (let yes bool (const true))
+  (store (addr st .CandCount) 0)
+  (let hazard bool (loop [[rel u32 zero] [ii u32 zero] [hz bool no]]
+    (if (ule bc rel) (do (break hz)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero hz)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let op u8 (field ins .Op))
+    (let jump bool (or (or (eq op @ir.OpSetJmp) (eq op @ir.OpLongJmp)) (eq op @ir.OpContYield)))
+    (let hz2 bool (or hz jump))
+    (let dst u32 (field ins .Dst))
+    (let cc u32 (load (addr st .CandCount)))
+    (let cci usize (convert.wrap cc))
+    (let di usize (convert.wrap dst))
+    (let take bool (and (and (eq op @ir.OpAllocLinear) (ne dst 0)) (and (ult di @ir.MaxVals) (ult cci @opt.MaxCands))))
+    (if (not take) (do (next rel (add.wrap ii 1) hz2)))
+    (let size_val u32 (field ins .B))
+    (let svi usize (convert.wrap size_val))
+    (let has_size bool (if (and (ne size_val 0) (ult svi @ir.MaxVals)) (do
+      (let known bool (load (addr st .IsConst [svi])))
+      (yield known)) (do (yield no))))
+    (let z64 i64 (const 0))
+    (let sz i64 (if has_size (do
+      (let v i64 (load (addr st .ConstVal [svi])))
+      (yield v)) (do (yield z64))))
+    (store (addr st .Cands [cci]) (make idx rel dst sz has_size no no @opt.ActKeep))
+    (store (addr st .CandCount) (add.wrap cc 1))
+    (next rel (add.wrap ii 1) hz2)))
+  (ret hazard))
+
+; candOf is the candidate index + 1 of the allocation that pointer v comes from, or 0.
+(func @opt.candOf {:params [[st (ptr @opt.OptState)] [v u32]] :ret u32 :effects [State]}
+  (let vi usize (convert.wrap v))
+  (if (or (eq v 0) (ule @ir.MaxVals vi)) (do (ret 0)))
+  (let tag u32 (load (addr st .AllocTag [vi])))
+  (let v0 bool (eq tag 0))
+  (let v1 u32 (load (addr st .CandCount)))
+  (if (or v0 (ult v1 tag)) (do (ret 0)))
+  (ret tag))
+
+; markEsc marks the allocation that v comes from as escaping.
+(func @opt.markEsc {:params [[st (ptr @opt.OptState)] [v u32]] :effects [State]}
+  (let tag u32 (call @opt.candOf st v))
+  (if (ne tag 0) (do
+    (store (addr st .Cands [(convert.wrap (sub.wrap tag 1))] .Esc) true)))
+  (ret))
+
+; markRead marks the allocation that v comes from as read.
+(func @opt.markRead {:params [[st (ptr @opt.OptState)] [v u32]] :effects [State]}
+  (let tag u32 (call @opt.candOf st v))
+  (if (ne tag 0) (do
+    (store (addr st .Cands [(convert.wrap (sub.wrap tag 1))] .Read) true)))
+  (ret))
+
+; markEscArgs marks the values Args[start .. start + count) as escaping, as far as they lie in
+; the Args table.
+(func @opt.markEscArgs {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [start u32] [count u32]] :effects [State]}
+  (let arg_count u32 (load (addr m .ArgCount)))
+  (let zero u32 (const 0))
+  (loop [[k u32 zero]]
+    (let at u32 (add.wrap start k))
+    (if (or (ule count k) (ule arg_count at)) (do (break)))
+    (let v u32 (load (addr m .Args [(convert.wrap at)])))
+    (call @opt.markEsc st v)
+    (next (add.wrap k 1)))
+  (ret))
+
+; tagAliases gives the pointers that OpCopy, OpFieldAddr and OpIndexAddr derive from a
+; candidate the tag of that candidate, in at most AliasRounds rounds over fn.
+(func @opt.tagAliases {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func]] :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (let no bool (const false))
+  (let yes bool (const true))
+  (loop [[round u32 zero]]
+    (if (ule @opt.AliasRounds round) (do (break)))
+    (let changed bool (loop [[rel u32 zero] [ii u32 zero] [ch bool no]]
+      (if (ule bc rel) (do (break ch)))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+      (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero ch)))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+      (let op u8 (field ins .Op))
+      (let d u32 (field ins .Dst))
+      (let a u32 (field ins .A))
+      (let di usize (convert.wrap d))
+      (let ai usize (convert.wrap a))
+      (let derive bool (or (or (eq op @ir.OpCopy) (eq op @ir.OpFieldAddr)) (eq op @ir.OpIndexAddr)))
+      (let valid bool (and (and (ne d 0) (ult di @ir.MaxVals)) (and (ne a 0) (ult ai @ir.MaxVals))))
+      (if (not (and derive valid)) (do (next rel (add.wrap ii 1) ch)))
+      (let ta u32 (load (addr st .AllocTag [ai])))
+      (let dtag (ptr u32) (addr st .AllocTag [di]))
+      (let v0 bool (eq ta 0))
+      (let v1 u32 (load dtag))
+      (if (or v0 (ne v1 0)) (do (next rel (add.wrap ii 1) ch)))
+      (store dtag ta)
+      (next rel (add.wrap ii 1) yes)))
+    (if (not changed) (do (break)))
+    (next (add.wrap round 1)))
+  (ret))
+
+; inspectUses marks each candidate of fn that is read, and each that escapes: its pointer is
+; stored, passed, returned or used by an instruction that is not known to be harmless.
+(func @opt.inspectUses {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func]] :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (loop [[rel u32 zero] [ii u32 zero]]
+    (if (ule bc rel) (do (break)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero)))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+    (let op u8 (field ins .Op))
+    (let aux u8 (field ins .Aux))
+    (let a u32 (field ins .A))
+    (let b u32 (field ins .B))
+    (let c u32 (field ins .C))
+    ; Instructions that use no value, or only derive a pointer, or free the memory.
+    (let plain1 bool (or (or (or (eq op @ir.OpNop) (eq op @ir.OpBr)) (eq op @ir.OpLoc)) (or (eq op @ir.OpConstInt) (eq op @ir.OpConstFloat))))
+    (let plain2 bool (or (or (or (eq op @ir.OpConstBytes) (eq op @ir.OpAddrGlobal)) (eq op @ir.OpFuncAddr)) (or (eq op @ir.OpAlloca) (eq op @ir.OpAllocLinear))))
+    (let plain3 bool (or (or (eq op @ir.OpRegionAlloc) (eq op @ir.OpRegionEnter)) (eq op @ir.OpRegionExit)))
+    (let plain4 bool (or (or (eq op @ir.OpCopy) (eq op @ir.OpFieldAddr)) (or (eq op @ir.OpDealloc) (eq op @ir.OpRelease))))
+    (if (or (or plain1 plain2) (or plain3 plain4)) (do (next rel nx)))
+    (if (eq op @ir.OpIndexAddr) (do
+      (call @opt.markEsc st b)
+      (next rel nx)))
+    (if (eq op @ir.OpLoad) (do
+      (call @opt.markRead st a)
+      (next rel nx)))
+    ; A store into the allocation (A) is harmless; a store of the pointer itself (B) escapes.
+    (if (eq op @ir.OpStore) (do
+      (call @opt.markEsc st b)
+      (next rel nx)))
+    (if (eq op @ir.OpZeroInit) (do
+      (if (ne aux 0) (do
+        (call @opt.markEsc st b)))
+      (next rel nx)))
+    ; The destination (A) is written, the source (B) is read, a length value (C) escapes.
+    (if (eq op @ir.OpMemCopy) (do
+      (call @opt.markRead st b)
+      (if (eq aux 0) (do
+        (call @opt.markEsc st c)))
+      (next rel nx)))
+    (if (or (eq op @ir.OpCall) (eq op @ir.OpCallIndirect)) (do
+      (if (eq op @ir.OpCallIndirect) (do
+        (call @opt.markEsc st a)))
+      (call @opt.markEscArgs m st b c)
+      (next rel nx)))
+    (if (eq op @ir.OpReturn) (do
+      (let two8 u8 (const 2))
+      (if (eq aux 1) (do
+        (call @opt.markEsc st a)))
+      (if (ule two8 aux) (do
+        (call @opt.markEscArgs m st a b)))
+      (next rel nx)))
+    (if (eq op @ir.OpSyscall) (do
+      (call @opt.markEsc st a)
+      (call @opt.markEscArgs m st b c)
+      (next rel nx)))
+    (if (eq op @ir.OpSwitch) (do
+      (call @opt.markEsc st a)
+      (let cases u32 (convert.wrap aux))
+      (let arg_count u32 (load (addr m .ArgCount)))
+      (loop [[k u32 zero]]
+        (let at u32 (add.wrap c (mul.wrap k 2)))
+        (if (or (ule cases k) (ule arg_count at)) (do (break)))
+        (let v u32 (load (addr m .Args [(convert.wrap at)])))
+        (call @opt.markEsc st v)
+        (next (add.wrap k 1)))
+      (next rel nx)))
+    ; Any other instruction that uses a tagged value lets it escape.
+    (call @opt.markEsc st a)
+    (call @opt.markEsc st b)
+    (call @opt.markEsc st c)
+    (next rel nx))
+  (ret))
+
+; decideActions chooses the action of each candidate of fn and says whether any has one.
+(func @opt.decideActions {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func] [hazard bool]] :ret bool :effects [State]}
+  (let cc u32 (load (addr st .CandCount)))
+  (let zero u32 (const 0))
+  (let no bool (const false))
+  (let yes bool (const true))
+  (let type_count u32 (load (addr m .Types .TypeCount)))
+  (let room_needed usize (convert.wrap (add.wrap type_count @opt.TypeRoom)))
+  (let room bool (ult room_needed @ir.MaxTypes))
+  (let any bool (loop [[ci u32 zero] [acted bool no]]
+    (if (ule cc ci) (do (break acted)))
+    (let cand (ptr @opt.Cand) (addr st .Cands [(convert.wrap ci)]))
+    (let v0 bool (load (addr cand .Esc)))
+    (if v0 (do (next (add.wrap ci 1) acted)))
+    (let v1 bool (load (addr cand .Read)))
+    (if (not v1) (do
+      (store (addr cand .Action) @opt.ActDead)
+      (next (add.wrap ci 1) yes)))
+    (let sz i64 (load (addr cand .Sz)))
+    (let z64 i64 (const 0))
+    (let small bool (and (slt z64 sz) (sle sz @opt.MaxPromoteBytes)))
+    (let v2 bool (not hazard))
+    (let v3 bool (load (addr cand .HasConstSz)))
+    (let fits bool (and (and v2 v3) (and small room)))
+    (if (not fits) (do (next (add.wrap ci 1) acted)))
+    (let stamp u32 (call @opt.OptState.nextStamp st))
+    (let rel u32 (load (addr cand .Rel)))
+    (let cycle bool (call @opt.blockCanReachSelf m fn rel st stamp))
+    (if cycle (do (next (add.wrap ci 1) acted)))
+    (store (addr cand .Action) @opt.ActPromote)
+    (next (add.wrap ci 1) yes)))
+  (ret any))
+
+; nopInst makes instruction idx an OpNop and counts it as removed code.
+(func @opt.nopInst {:params [[m (ptr @ir.Module)] [idx u32]] :effects [State]}
+  (store (addr m .Insts [(convert.wrap idx)] .Op) @ir.OpNop)
+  (let v0 (ptr u32) (addr m .OptDCE))
+  (let v1 u32 (load (addr m .OptDCE)))
+  (store v0 (add.wrap v1 1))
+  (ret))
+
+; applyActions rewrites the candidates with an action and returns the number of rewrites.
+; A dead allocation becomes OpNop. A promoted one becomes OpAlloca of u64, or of an array
+; of its bytes when it has more than WordBytes.
+(func @opt.applyActions {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let cc u32 (load (addr st .CandCount)))
+  (let zero u32 (const 0))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let u64 u32 (const @ir.TyU64))
+  (let u8 u32 (const @ir.TyU8))
+  (let total u32 (loop [[ci u32 zero] [n u32 zero]]
+    (if (ule cc ci) (do (break n)))
+    (let cand @opt.Cand (load (addr st .Cands [(convert.wrap ci)])))
+    (let idx u32 (field cand .Idx))
+    (let act u8 (field cand .Action))
+    (if (eq act @opt.ActDead) (do
+      (call @opt.nopInst m idx)
+      (next (add.wrap ci 1) (add.wrap n 1))))
+    (if (ne act @opt.ActPromote) (do (next (add.wrap ci 1) n)))
+    (let sz u32 (convert.wrap (field cand .Sz)))
+    (let slot_ty u32 (if (ult @opt.WordBytes sz) (do
+      (let arr u32 (call @ir.TypeTable.InternArray types u8 sz))
+      (yield arr)) (do (yield u64))))
+    (let old @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpAlloca 0 (field old .File) (field old .Dst) slot_ty 0 0 0 (field old .ProofFlags) (field old .Line)))
+    (let v0 (ptr u32) (addr m .OptFolded))
+    (let v1 u32 (load (addr m .OptFolded)))
+    (store v0 (add.wrap v1 1))
+    (next (add.wrap ci 1) (add.wrap n 1))))
+  (ret total))
+
+; elideUses removes the writes and frees of a dead allocation and the frees of a promoted one,
+; and returns their number.
+(func @opt.elideUses {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [fn @ir.Func]] :ret u32 :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (let total u32 (loop [[rel u32 zero] [ii u32 zero] [n u32 zero]]
+    (if (ule bc rel) (do (break n)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero n)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let ia u32 (field ins .A))
+    (let tag u32 (call @opt.candOf st ia))
+    (if (eq tag 0) (do (next rel nx n)))
+    (let act u8 (load (addr st .Cands [(convert.wrap (sub.wrap tag 1))] .Action)))
+    (let op u8 (field ins .Op))
+    (let frees bool (or (eq op @ir.OpDealloc) (eq op @ir.OpRelease)))
+    (let writes bool (or (or (eq op @ir.OpStore) (eq op @ir.OpZeroInit)) (eq op @ir.OpMemCopy)))
+    (let dead bool (and (eq act @opt.ActDead) (or writes frees)))
+    (let promoted bool (and (eq act @opt.ActPromote) frees))
+    (if (not (or dead promoted)) (do (next rel nx n)))
+    (call @opt.nopInst m idx)
+    (next rel nx (add.wrap n 1))))
+  (ret total))
+
+; runLocalAllocElide removes or promotes the local heap allocations of each function:
+; 1. An OpAllocLinear that is never read and does not escape becomes OpNop, with its writes
+;    and frees.
+; 2. An OpAllocLinear of constant size 1 .. MaxPromoteBytes that does not escape, lies in no
+;    cycle of blocks (it runs at most once per call) in a function without OpSetJmp, OpLongJmp
+;    and OpContYield, becomes OpAlloca, and its frees become OpNop.
+; It returns the number of rewritten instructions.
+(func @opt.runLocalAllocElide {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let func_count u32 (load (addr m .FuncCount)))
+  (let zero u32 (const 0))
+  (let total u32 (loop [[fi u32 zero] [n u32 zero]]
+    (let fii usize (convert.wrap fi))
+    (if (or (ule func_count fi) (ule @ir.MaxFuncs fii)) (do (break n)))
+    (let fn @ir.Func (load (addr m .Funcs [fii])))
+    (if (eq (field fn .BlockCount) 0) (do (next (add.wrap fi 1) n)))
+    (let hazard bool (call @opt.collectCands m st fn))
+    (let cc u32 (load (addr st .CandCount)))
+    (if (eq cc 0) (do (next (add.wrap fi 1) n)))
+    (call @opt.clearTags m st fn)
+    (loop [[ci u32 zero]]
+      (if (ule cc ci) (do (break)))
+      (let dst u32 (load (addr st .Cands [(convert.wrap ci)] .Dst)))
+      (store (addr st .AllocTag [(convert.wrap dst)]) (add.wrap ci 1))
+      (next (add.wrap ci 1)))
+    (call @opt.tagAliases m st fn)
+    (call @opt.inspectUses m st fn)
+    (let any bool (call @opt.decideActions m st fn hazard))
+    (let done u32 (if any (do
+      (let rewritten u32 (call @opt.applyActions m st))
+      (let elided u32 (call @opt.elideUses m st fn))
+      (yield (add.wrap rewritten elided))) (do (yield zero))))
+    (call @opt.clearTags m st fn)
+    (next (add.wrap fi 1) (add.wrap n done))))
+  (ret total))
+
+; collect records the constants and the copies of m in st, and makes each OpAssert whose
+; obligation a proof discharged an OpNop. It returns the number of removed asserts.
+(func @opt.collect {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let const_count u32 (load (addr m .ConstCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (let elided u32 (loop [[bi u32 one] [ii u32 zero] [n u32 zero]]
+    (if (ule block_count bi) (do (break n)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero n)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let op u8 (field ins .Op))
+    (let d u32 (field ins .Dst))
+    (let a u32 (field ins .A))
+    (let di usize (convert.wrap d))
+    (if (and (and (eq op @ir.OpConstInt) (ne d 0)) (ult a const_count)) (do
+      (let v i64 (call @ir.Module.Const m a))
+      (store (addr st .IsConst [di]) true)
+      (store (addr st .ConstVal [di]) v)
+      (next bi nx n)))
+    (if (and (and (eq op @ir.OpCopy) (ne d 0)) (ne a 0)) (do
+      (let td u32 (load (addr m .ValType [di])))
+      (let ta u32 (load (addr m .ValType [(convert.wrap a)])))
+      (let sd u32 (call @ir.TypeTable.SizeOf types td))
+      (let sa u32 (call @ir.TypeTable.SizeOf types ta))
+      (if (eq sd sa) (do
+        (store (addr st .CopyOf [di]) a)))
+      (next bi nx n)))
+    (if (and (eq op @ir.OpAssert) (ne (bit_and (field ins .ProofFlags) @ir.PFDischarged) 0)) (do
+      (call @opt.nopInst m idx)
+      (next bi nx (add.wrap n 1))))
+    (next bi nx n)))
+  (ret elided))
+
+; propField replaces the value at `at` by the start of its copy chain, and returns 1 when it
+; changed, else 0.
+(func @opt.propField {:params [[st (ptr @opt.OptState)] [at (ptr u32)]] :ret u32 :effects [State]}
+  (let v u32 (load at))
+  (let nv u32 (call @opt.resolveCopy st v))
+  (if (eq nv v) (do (ret 0)))
+  (store at nv)
+  (ret 1))
+
+; propArgs does propField for Args[start .. start + count) and returns the number of changes.
+(func @opt.propArgs {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [start u32] [count u32]] :ret u32 :effects [State]}
+  (let zero u32 (const 0))
+  (let n u32 (loop [[k u32 zero] [c u32 zero]]
+    (if (ule count k) (do (break c)))
+    (let at (ptr u32) (addr m .Args [(convert.wrap (add.wrap start k))]))
+    (let d u32 (call @opt.propField st at))
+    (next (add.wrap k 1) (add.wrap c d))))
+  (ret n))
+
+; copyProp replaces each operand that is a copy by the value the copy starts from, and
+; returns the number of replaced operands.
+(func @opt.copyProp {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (let count u32 (loop [[bi u32 one] [ii u32 zero] [n u32 zero]]
+    (if (ule block_count bi) (do (break n)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero n)))
+    (let nx u32 (add.wrap ii 1))
+    (let p (ptr @ir.Inst) (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))]))
+    (let op u8 (load (addr p .Op)))
+    (let aux u8 (load (addr p .Aux)))
+    (let pa (ptr u32) (addr p .A))
+    (let pb (ptr u32) (addr p .B))
+    (let pc (ptr u32) (addr p .C))
+    (if (or (or (eq op @ir.OpBinary) (eq op @ir.OpCmp)) (eq op @ir.OpStore)) (do
+      (let da u32 (call @opt.propField st pa))
+      (let db u32 (call @opt.propField st pb))
+      (next bi nx (add.wrap (add.wrap n da) db))))
+    (let one_a1 bool (or (or (or (eq op @ir.OpUnary) (eq op @ir.OpCopy)) (eq op @ir.OpLoad)) (eq op @ir.OpCast)))
+    (let one_a2 bool (or (or (eq op @ir.OpCondBr) (eq op @ir.OpAssert)) (eq op @ir.OpAssume)))
+    (let v0 bool (and (eq op @ir.OpReturn) (eq aux 1)))
+    (let v1 u32 (load pa))
+    (let ret1 bool (and v0 (ne v1 0)))
+    (if (or (or one_a1 one_a2) ret1) (do
+      (let d1 u32 (call @opt.propField st pa))
+      (next bi nx (add.wrap n d1))))
+    (let two8 u8 (const 2))
+    (if (and (eq op @ir.OpReturn) (ule two8 aux)) (do
+      (let ra u32 (load pa))
+      (let rb u32 (load pb))
+      (let dr u32 (call @opt.propArgs m st ra rb))
+      (next bi nx (add.wrap n dr))))
+    (if (eq op @ir.OpSelect) (do
+      (let sa u32 (call @opt.propField st pa))
+      (let sb u32 (call @opt.propField st pb))
+      (let sc u32 (call @opt.propField st pc))
+      (next bi nx (add.wrap (add.wrap (add.wrap n sa) sb) sc))))
+    (if (eq op @ir.OpCall) (do
+      (let cb u32 (load pb))
+      (let ccount u32 (load pc))
+      (let dc u32 (call @opt.propArgs m st cb ccount))
+      (next bi nx (add.wrap n dc))))
+    (next bi nx n)))
+  (ret count))
+
+; foldBin computes the integer binary operation aux on a and b with 64-bit wrapping, as the
+; machine does. Division and remainder by 0, MinI64 / -1 and MinI64 % -1 and other operations
+; are not folded.
+(func @opt.foldBin {:params [[aux u8] [a i64] [b i64]] :ret @opt.Folded}
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let zero i64 (const 0))
+  (let min_bits u64 (const @opt.MinI64Bits))
+  (let min_i i64 (convert.wrap min_bits))
+  (let ua u64 (convert.wrap a))
+  (let ub u64 (convert.wrap b))
+  (let sh u64 (convert.wrap (bit_and b @opt.ShiftMask)))
+  (let no_div bool (or (eq b 0) (and (eq a min_i) (eq b -1))))
+  (if (eq aux @ir.BinAdd) (do (ret (make (add.wrap a b) yes))))
+  (if (eq aux @ir.BinSub) (do (ret (make (sub.wrap a b) yes))))
+  (if (eq aux @ir.BinMul) (do (ret (make (mul.wrap a b) yes))))
+  (if (and (eq aux @ir.BinSDiv) (not no_div)) (do (ret (make (div a b) yes))))
+  (if (and (eq aux @ir.BinUDiv) (ne b 0)) (do
+    (let q i64 (convert.wrap (div ua ub)))
+    (ret (make q yes))))
+  (if (and (eq aux @ir.BinSRem) (not no_div)) (do (ret (make (rem a b) yes))))
+  (if (eq aux @ir.BinAnd) (do (ret (make (bit_and a b) yes))))
+  (if (eq aux @ir.BinOr) (do (ret (make (bit_or a b) yes))))
+  (if (eq aux @ir.BinXor) (do (ret (make (bit_xor a b) yes))))
+  (if (eq aux @ir.BinShl) (do (ret (make (shl a sh) yes))))
+  (if (eq aux @ir.BinLShr) (do
+    (let l i64 (convert.wrap (shr ua sh)))
+    (ret (make l yes))))
+  (if (eq aux @ir.BinAShr) (do (ret (make (shr a sh) yes))))
+  (ret (make zero no)))
+
+; foldCmp compares a and b as signed numbers by aux and gives 1 or 0. Unsigned and float
+; compares are not folded.
+(func @opt.foldCmp {:params [[aux u8] [a i64] [b i64]] :ret @opt.Folded}
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let one i64 (const 1))
+  (let zero i64 (const 0))
+  (let r bool (if (eq aux @ir.CmpEq) (do (yield (eq a b))) (do
+    (let r1 bool (if (eq aux @ir.CmpNe) (do (yield (ne a b))) (do
+      (let r2 bool (if (eq aux @ir.CmpSLt) (do (yield (slt a b))) (do
+        (let r3 bool (if (eq aux @ir.CmpSLe) (do (yield (sle a b))) (do
+          (let r4 bool (if (eq aux @ir.CmpSGt) (do (yield (slt b a))) (do (yield (sle b a)))))
+          (yield r4))))
+        (yield r3))))
+      (yield r2))))
+    (yield r1))))
+  (let known bool (and (ule @ir.CmpEq aux) (ule aux @ir.CmpSGe)))
+  (if (not known) (do (ret (make zero no))))
+  (if r (do (ret (make one yes))))
+  (ret (make zero yes)))
+
+; fold replaces integer OpBinary and OpCmp on two constants by a constant, and OpSelect on a
+; constant condition by a copy. It counts the folds in m.OptFolded.
+(func @opt.fold {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :effects [State]}
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (let bool_ty u32 (const @ir.TyBool))
+  (let pfPure u32 (const @ir.PFPure))
+  (let pure_flags u32 (bit_or pfPure @ir.PFNoPanic))
+  (loop [[bi u32 one] [ii u32 zero]]
+    (if (ule block_count bi) (do (break)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let op u8 (field ins .Op))
+    (let d u32 (field ins .Dst))
+    (let ty u32 (field ins .TypeID))
+    (let a u32 (field ins .A))
+    (let b u32 (field ins .B))
+    (let flags u32 (field ins .ProofFlags))
+    (if (eq d 0) (do (next bi nx)))
+    (let di usize (convert.wrap d))
+    (if (eq op @ir.OpSelect) (do
+      (let caSel bool (load (addr st .IsConst [(convert.wrap a)])))
+      (if caSel (do
+        (let cond i64 (load (addr st .ConstVal [(convert.wrap a)])))
+        (let chosen u32 (if (ne cond 0) (do (yield b)) (do (yield (field ins .C)))))
+        (let newFlags u32 (bit_or flags @ir.PFPure))
+        (call @opt.setCopy m idx d ty chosen newFlags)
+        (let v0 (ptr u32) (addr m .OptFolded))
+        (let v1 u32 (load (addr m .OptFolded)))
+        (store v0 (add.wrap v1 1))
+        (next bi nx)))
+      (next bi nx)))
+    (if (not (or (eq op @ir.OpBinary) (eq op @ir.OpCmp))) (do (next bi nx)))
+    (let ca bool (load (addr st .IsConst [(convert.wrap a)])))
+    (let is_bin bool (eq op @ir.OpBinary))
+    (if is_bin (do
+      (let float bool (call @ir.TypeTable.IsFloat types ty))
+      (if float (do (next bi nx)))
+      (let size u32 (call @ir.TypeTable.SizeOf types ty))
+      (if (ne size 8) (do (next bi nx)))
+      (yield)))
+    (let cb bool (load (addr st .IsConst [(convert.wrap b)])))
+    (if (not (and ca cb)) (do (next bi nx)))
+    (let va i64 (load (addr st .ConstVal [(convert.wrap a)])))
+    (let vb i64 (load (addr st .ConstVal [(convert.wrap b)])))
+    (let aux u8 (field ins .Aux))
+    (let res @opt.Folded (if is_bin (do
+      (let fb @opt.Folded (call @opt.foldBin aux va vb))
+      (yield fb)) (do
+      (let fc @opt.Folded (call @opt.foldCmp aux va vb))
+      (yield fc))))
+    (if (not (field res .Ok)) (do (next bi nx)))
+    (let val i64 (field res .Val))
+    (let new_ty u32 (if is_bin (do (yield ty)) (do (yield bool_ty))))
+    (let new_flags u32 (if is_bin (do (yield (bit_or flags pure_flags))) (do (yield pure_flags))))
+    (call @opt.setConst m idx d new_ty val new_flags)
+    (store (addr st .IsConst [di]) true)
+    (store (addr st .ConstVal [di]) val)
+    (let v2 (ptr u32) (addr m .OptFolded))
+    (let v3 u32 (load (addr m .OptFolded)))
+    (store v2 (add.wrap v3 1))
+    (next bi nx))
+  (ret))
+
+; use counts one use of value v when v < vals.
+(func @opt.use {:params [[st (ptr @opt.OptState)] [v u32] [vals u32]] :effects [State]}
+  (if (ule vals v) (do (ret)))
+  (let at (ptr u32) (addr st .UseCnt [(convert.wrap v)]))
+  (let v0 u32 (load at))
+  (store at (add.wrap v0 1))
+  (ret))
+
+; useArgs counts one use of each value in Args[start .. start + count).
+(func @opt.useArgs {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [start u32] [count u32] [vals u32]] :effects [State]}
+  (let zero u32 (const 0))
+  (loop [[k u32 zero]]
+    (if (ule count k) (do (break)))
+    (let v u32 (load (addr m .Args [(convert.wrap (add.wrap start k))])))
+    (call @opt.use st v vals)
+    (next (add.wrap k 1)))
+  (ret))
+
+; countUses counts in st.UseCnt the uses of each value by the instructions of m.
+(func @opt.countUses {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :effects [State]}
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let vals u32 (load (addr m .ValCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (loop [[bi u32 one] [ii u32 zero]]
+    (if (ule block_count bi) (do (break)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero)))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+    (let op u8 (field ins .Op))
+    (let aux u8 (field ins .Aux))
+    (let a u32 (field ins .A))
+    (let b u32 (field ins .B))
+    (let c u32 (field ins .C))
+    ; Instructions that use no value.
+    (let none1 bool (or (or (or (eq op @ir.OpNop) (eq op @ir.OpConstInt)) (eq op @ir.OpConstFloat)) (or (eq op @ir.OpConstBytes) (eq op @ir.OpAddrGlobal))))
+    (let none2 bool (or (or (or (eq op @ir.OpFuncAddr) (eq op @ir.OpClosureEnv)) (eq op @ir.OpAlloca)) (or (eq op @ir.OpBr) (eq op @ir.OpLoc))))
+    (if (or none1 none2) (do (next bi nx)))
+    (let syscall0 bool (and (eq op @ir.OpSyscall) (eq aux 0)))
+    (if (or (or (eq op @ir.OpCall) (eq op @ir.OpCallIndirect)) (or syscall0 (eq op @ir.OpDialectOp))) (do
+      (if (or (eq op @ir.OpCallIndirect) (eq op @ir.OpSyscall)) (do
+        (call @opt.use st a vals)))
+      (call @opt.useArgs m st b c vals)
+      (next bi nx)))
+    (if (and (eq op @ir.OpSyscall) (eq aux 1)) (do (next bi nx)))
+    (let two8 u8 (const 2))
+    (if (and (eq op @ir.OpReturn) (ule two8 aux)) (do
+      (call @opt.useArgs m st a b vals)
+      (next bi nx)))
+    (if (eq op @ir.OpSwitch) (do
+      (call @opt.use st a vals)
+      (let cases u32 (convert.wrap aux))
+      (loop [[k u32 zero]]
+        (if (ule cases k) (do (break)))
+        (let cv u32 (load (addr m .Args [(convert.wrap (add.wrap c (mul.wrap k 2)))])))
+        (call @opt.use st cv vals)
+        (next (add.wrap k 1)))
+      (next bi nx)))
+    ; A: a value for every other instruction except these.
+    (let a_not1 bool (or (or (eq op @ir.OpRegionEnter) (eq op @ir.OpRegionExit)) (or (eq op @ir.OpAllocLinear) (eq op @ir.OpRegionAlloc))))
+    (let a_not2 bool (and (eq op @ir.OpContStart) (eq aux 0)))
+    (if (and (ne a 0) (not (or a_not1 a_not2))) (do
+      (call @opt.use st a vals)))
+    ; B: a value for these instructions.
+    (let b1 bool (or (or (or (eq op @ir.OpAtomicStore) (eq op @ir.OpAtomicRMW)) (eq op @ir.OpCmpXchg)) (or (eq op @ir.OpBinary) (eq op @ir.OpCmp))))
+    (let b2 bool (or (or (or (eq op @ir.OpStore) (eq op @ir.OpIndexAddr)) (eq op @ir.OpSelect)) (or (eq op @ir.OpFatMake) (eq op @ir.OpMemCopy))))
+    (let b3 bool (or (or (or (eq op @ir.OpAllocLinear) (eq op @ir.OpRegionAlloc)) (eq op @ir.OpContStart)) (or (eq op @ir.OpContResume) (eq op @ir.OpLongJmp))))
+    (let b4 bool (or (and (eq op @ir.OpContYield) (eq aux 1)) (and (eq op @ir.OpZeroInit) (eq aux 1))))
+    (if (and (ne b 0) (or (or b1 b2) (or b3 b4))) (do
+      (call @opt.use st b vals)))
+    ; C: a value for these instructions.
+    (let c1 bool (or (or (eq op @ir.OpCmpXchg) (eq op @ir.OpSelect)) (eq op @ir.OpFatMake)))
+    (let one8 u8 (const 1))
+    (let c2 bool (or (and (eq op @ir.OpMemCopy) (eq aux 0)) (and (eq op @ir.OpContStart) (ule one8 aux))))
+    (let c3 bool (and (eq op @ir.OpContYield) (eq aux 1)))
+    (if (and (ne c 0) (or (or c1 c2) c3)) (do
+      (call @opt.use st c vals)))
+    (next bi nx))
+  (ret))
+
+; pureDCE makes each instruction whose result has no use and that has no effect an OpNop, and
+; returns their number. An OpBinary counts as free of effects only with PFNoPanic.
+(func @opt.pureDCE {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)]] :ret u32 :effects [State]}
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (let count u32 (loop [[bi u32 one] [ii u32 zero] [n u32 zero]]
+    (if (ule block_count bi) (do (break n)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero n)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let d u32 (field ins .Dst))
+    (if (eq d 0) (do (next bi nx n)))
+    (let v0 u32 (load (addr st .UseCnt [(convert.wrap d)])))
+    (if (ne v0 0) (do (next bi nx n)))
+    (let op u8 (field ins .Op))
+    (let pure bool (call @opt.isPureRemovable op))
+    (let safe_bin bool (and (eq op @ir.OpBinary) (ne (bit_and (field ins .ProofFlags) @ir.PFNoPanic) 0)))
+    (if (not pure) (do
+      (if (not safe_bin) (do (next bi nx n)))
+      (yield)))
+    (call @opt.nopInst m idx)
+    (next bi nx (add.wrap n 1))))
+  (ret count))
+
+; step records the proof step of a pass that changed the module ops times, and says whether
+; the number of steps reached limit.
+(func @opt.OptState.step {:params [[st (ptr @opt.OptState)] [m (ptr @ir.Module)] [pass u8] [rule u8] [ops u32] [limit u32]] :ret bool :effects [Alloc State]}
+  (let h_next u64 (call @opt.OptState.hash st m))
+  (let v0 bool (load (addr st .Plain)))
+  (if (not v0) (do
+    (let h u64 (load (addr st .Hash)))
+    (let rup u32 (const 0))
+    (let kept bool (call @ir.Module.RecordProofStep m pass rule h h_next ops rup))))
+  (store (addr st .Hash) h_next)
+  (store (addr st .Recorded) true)
+  (let v1 u32 (load (addr st .Steps)))
+  (let steps u32 (add.wrap v1 1))
+  (store (addr st .Steps) steps)
+  (ret (eq steps limit)))
+
+; OptimizeSteps runs at most MaxRounds rounds of all passes over m, until a round changes
+; nothing. It stops after limit steps that changed the module (0 = no limit) and returns the
+; number of these steps. Each step records a proof step unless st is Plain. A checker can so
+; compare every pass with its own input: the passes are the same for the same module.
+(func @opt.OptimizeSteps {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [limit u32]] :ret u32 :effects [Alloc State]}
+  (store (addr st .Recorded) false)
+  (store (addr st .Steps) 0)
+  (let h0 u64 (call @opt.OptState.hash st m))
+  (store (addr st .Hash) h0)
+  (let zero u32 (const 0))
+  (let no bool (const false))
+  (let reached bool (loop [[round u32 zero]]
+    (if (ule @opt.MaxRounds round) (do (break no)))
+    (let vals u32 (load (addr m .ValCount)))
+    (call @opt.OptState.reset st vals)
+    ; 1. Constants and copies; asserts that a proof discharged.
+    (let elided u32 (call @opt.collect m st))
+    (if (ne elided 0) (do
+      (let s1 bool (call @opt.OptState.step st m @ir.PassOptAssertElide @ir.ProofDischarge elided limit))
+      (if s1 (do
+        (let v0 u32 (load (addr st .Steps)))
+        (ret v0)))
+      (yield)))
+    ; 2. Copy propagation.
+    (let copies u32 (call @opt.copyProp m st))
+    (if (ne copies 0) (do
+      (let s2 bool (call @opt.OptState.step st m @ir.PassOptCopyProp @ir.ProofRewrite copies limit))
+      (if s2 (do
+        (let v1 u32 (load (addr st .Steps)))
+        (ret v1)))
+      (yield)))
+    ; 3. Constant folding.
+    (let pre_fold u32 (load (addr m .OptFolded)))
+    (call @opt.fold m st)
+    (let v2 u32 (load (addr m .OptFolded)))
+    (let folded u32 (sub.wrap v2 pre_fold))
+    (if (ne folded 0) (do
+      (let s3 bool (call @opt.OptState.step st m @ir.PassOptFold @ir.ProofRewrite folded limit))
+      (if s3 (do
+        (let v3 u32 (load (addr st .Steps)))
+        (ret v3)))
+      (yield)))
+    ; 4. Algebraic rewrites.
+    (let lo usize (const 0))
+    (let v4 u32 (load (addr m .ValCount)))
+    (let hi usize (convert.wrap v4))
+    (let is_buf (ptr (array bool @ir.MaxVals)) (addr st .IsConst))
+    (let val_buf (ptr (array i64 @ir.MaxVals)) (addr st .ConstVal))
+    (let is_const (slice bool) (slice is_buf lo hi hi))
+    (let const_val (slice i64) (slice val_buf lo hi hi))
+    (let rewrites u32 (call @opt.RunEGraphRewrites m is_const const_val))
+    (if (ne rewrites 0) (do
+      (let s4 bool (call @opt.OptState.step st m @ir.PassEGraph @ir.ProofRewrite rewrites limit))
+      (if s4 (do
+        (let v5 u32 (load (addr st .Steps)))
+        (ret v5)))
+      (yield)))
+    ; 4b. Local heap allocations: dead ones go, small ones move to the stack.
+    (let allocs u32 (call @opt.runLocalAllocElide m st))
+    (if (ne allocs 0) (do
+      (let s5 bool (call @opt.OptState.step st m @ir.PassOptDCE @ir.ProofRewrite allocs limit))
+      (if s5 (do
+        (let v6 u32 (load (addr st .Steps)))
+        (ret v6)))
+      (yield)))
+    ; 5. Pure dead code.
+    (call @opt.countUses m st)
+    (let dead u32 (call @opt.pureDCE m st))
+    (if (ne dead 0) (do
+      (let s6 bool (call @opt.OptState.step st m @ir.PassOptDCE @ir.ProofRewrite dead limit))
+      (if s6 (do
+        (let v7 u32 (load (addr st .Steps)))
+        (ret v7)))
+      (yield)))
+    (let changed bool (or (or (or (ne elided 0) (ne copies 0)) (ne folded 0)) (or (or (ne rewrites 0) (ne allocs 0)) (ne dead 0))))
+    (if (not changed) (do (break no)))
+    (next (add.wrap round 1))))
+  (let plain bool (load (addr st .Plain)))
+  (let v8 bool (load (addr st .Recorded)))
+  (if (not (or v8 plain)) (do
+    (let h u64 (load (addr st .Hash)))
+    (let ops u32 (const 0))
+    (let kept bool (call @ir.Module.RecordProofStep m @ir.PassOptFold @ir.ProofRefl h h ops ops))))
+  (let v9 u32 (load (addr st .Steps)))
+  (ret v9))

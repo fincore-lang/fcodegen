@@ -1,0 +1,32 @@
+; Size rounds the size of type ty up to a multiple of the slot width word, a power of two.
+; It returns 0 when the rounded size does not fit in u32.
+(func @frame.Size {:params [[m (ptr @ir.Module)] [ty u32] [word u32]] :ret u32 :effects [State]}
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let n u32 (call @ir.TypeTable.SizeOf types ty))
+  (if (ult n word) (do (ret word)))
+  (let mask u32 (sub.wrap word 1))
+  (if (ult (sub.wrap @frame.MaxU32 mask) n) (do (ret 0)))
+  (ret (bit_and (add.wrap n mask) (bit_not mask))))
+
+; Bytes returns the storage that the OpAlloca instructions of function fn need, with each
+; size rounded up to word. It returns -1 when the total is larger than limit or a size does
+; not fit.
+(func @frame.Bytes {:params [[m (ptr @ir.Module)] [fn @ir.Func] [word u32] [limit u32]] :ret i32 :effects [State]}
+  (let block_start u32 (field fn .BlockStart))
+  (let block_count u32 (field fn .BlockCount))
+  (let zero u32 (const 0))
+  (let fail i32 (const -1))
+  ; One loop over all instructions of all blocks: rel is the block, ii the instruction in it.
+  (let result i32 (loop [[rel u32 zero] [ii u32 zero] [total u32 zero]]
+    (if (ule block_count rel) (do
+      (let out i32 (convert.wrap total))
+      (break out)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap block_start rel))])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap rel 1) zero total)))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+    (if (ne (field ins .Op) @ir.OpAlloca) (do (next rel (add.wrap ii 1) total)))
+    (let ty u32 (field ins .TypeID))
+    (let sz u32 (call @frame.Size m ty word))
+    (if (or (eq sz 0) (ult (sub.wrap limit total) sz)) (do (break fail)))
+    (next rel (add.wrap ii 1) (add.wrap total sz))))
+  (ret result))

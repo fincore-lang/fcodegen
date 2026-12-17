@@ -1,0 +1,160 @@
+; Bounded algebraic rewrites. Each rewrite keeps the meaning of the instruction and records an
+; entry of the proof lineage.
+; isPow2I64 says whether v is 2^k with k >= 1, and gives k.
+(func @opt.isPow2I64 {:params [[v i64]] :ret @opt.Pow2}
+  (let zero u32 (const 0))
+  (let no bool (const false))
+  (let yes bool (const true))
+  (if (sle v 1) (do (ret (make zero no))))
+  (let u u64 (convert.wrap v))
+  (if (ne (bit_and u (sub.wrap u 1)) 0) (do (ret (make zero no))))
+  (let sh u32 (loop [[step u32 zero] [x u64 u] [s u32 zero]]
+    (if (or (ule @opt.Pow2Steps step) (ule x 1)) (do (break s)))
+    (next (add.wrap step 1) (shr x 1) (add.wrap s 1))))
+  (ret (make sh yes)))
+
+; setConst makes instruction idx the constant v with result dst of type ty.
+(func @opt.setConst {:params [[m (ptr @ir.Module)] [idx u32] [dst u32] [ty u32] [v i64] [flags u32]] :effects [State]}
+  (let cid u32 (call @ir.Module.AddConst m v))
+  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpConstInt 0 0 dst ty cid 0 0 flags 0))
+  (ret))
+
+; setCopy makes instruction idx a copy of value src with result dst of type ty.
+(func @opt.setCopy {:params [[m (ptr @ir.Module)] [idx u32] [dst u32] [ty u32] [src u32] [flags u32]] :effects [State]}
+  (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpCopy 0 0 dst ty src 0 0 flags 0))
+  (ret))
+
+; shiftConst finds, in the entry block of function func_id and before instruction idx of block
+; bi, a constant instruction with the value sh. It returns its result, or 0 when there is none.
+; Only such a constant is visible at idx.
+(func @opt.shiftConst {:params [[m (ptr @ir.Module)] [func_id u32] [bi u32] [idx u32] [sh u32]] :ret u32 :effects [State]}
+  (let v0 u32 (load (addr m .FuncCount)))
+  (if (ule v0 func_id) (do (ret 0)))
+  (let entry u32 (load (addr m .Funcs [(convert.wrap func_id)] .EntryBlock)))
+  (let v1 bool (eq entry 0))
+  (let v2 u32 (load (addr m .BlockCount)))
+  (if (or v1 (ule v2 entry)) (do (ret 0)))
+  (let eb @ir.Block (load (addr m .Blocks [(convert.wrap entry)])))
+  (let from u32 (field eb .InstStart))
+  (let end u32 (add.wrap from (field eb .InstCount)))
+  (let lim u32 (if (and (eq entry bi) (ult idx end)) (do (yield idx)) (do (yield end))))
+  (let want i64 (convert.wrap sh))
+  (let zero u32 (const 0))
+  (let consts u32 (load (addr m .ConstCount)))
+  (let found u32 (loop [[ci u32 from]]
+    (if (ule lim ci) (do (break zero)))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap ci)])))
+    (let a u32 (field ins .A))
+    (let dst u32 (field ins .Dst))
+    (if (or (or (ne (field ins .Op) @ir.OpConstInt) (ule consts a)) (eq dst 0)) (do (next (add.wrap ci 1))))
+    (let v i64 (call @ir.Module.Const m a))
+    (if (eq v want) (do (break dst)))
+    (next (add.wrap ci 1))))
+  (ret found))
+
+; RunEGraphRewrites applies algebraic identities and strength reduction to the integer
+; OpBinary instructions of m. is_const and const_val say which values are known constants;
+; OptimizeSteps fills them. It returns the number of rewrites.
+(func @opt.RunEGraphRewrites {:params [[m (ptr @ir.Module)] [is_const (slice bool)] [const_val (slice i64)]] :ret u32 :effects [State]}
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let len usize (field is_const 1))
+  (let block_count u32 (load (addr m .BlockCount)))
+  (let zero u32 (const 0))
+  (let one u32 (const 1))
+  (let pure u32 (const @ir.PFPure))
+  (let pass u8 (const @ir.PassEGraph))
+  (let kind u8 (const 0))
+  (let no bool (const false))
+  (let rewrites u32 (loop [[bi u32 one] [ii u32 zero] [r u32 zero]]
+    (if (ule block_count bi) (do (break r)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (if (ule (field blk .InstCount) ii) (do (next (add.wrap bi 1) zero r)))
+    (let func_id u32 (field blk .FuncID))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let dst u32 (field ins .Dst))
+    (let ty u32 (field ins .TypeID))
+    (if (or (ne (field ins .Op) @ir.OpBinary) (eq dst 0)) (do (next bi nx r)))
+    (let float bool (call @ir.TypeTable.IsFloat types ty))
+    (if float (do (next bi nx r)))
+    (let a u32 (field ins .A))
+    (let b u32 (field ins .B))
+    (let ai usize (convert.wrap a))
+    (let bi_ usize (convert.wrap b))
+    (if (or (ule len ai) (ule len bi_)) (do (next bi nx r)))
+    (let ca bool (load (addr is_const [ai])))
+    (let cb bool (load (addr is_const [bi_])))
+    (let va i64 (load (addr const_val [ai])))
+    (let vb i64 (load (addr const_val [bi_])))
+    (let aux u8 (field ins .Aux))
+    (let flags u32 (field ins .ProofFlags))
+    (let flags_pure u32 (bit_or flags @ir.PFPure))
+    (let flags_const u32 (bit_or flags_pure @ir.PFNoPanic))
+    (let c0 i64 (const 0))
+    (let add bool (eq aux @ir.BinAdd))
+    (let sub bool (eq aux @ir.BinSub))
+    (let mul bool (eq aux @ir.BinMul))
+    (let and_ bool (eq aux @ir.BinAnd))
+    (let or_ bool (eq aux @ir.BinOr))
+    (let xor bool (eq aux @ir.BinXor))
+    (let shift bool (or (or (eq aux @ir.BinShl) (eq aux @ir.BinLShr)) (eq aux @ir.BinAShr)))
+    (let div bool (or (eq aux @ir.BinSDiv) (eq aux @ir.BinUDiv)))
+    ; Self-identities: x - x = 0, x ^ x = 0, x & x = x, x | x = x.
+    (let same bool (eq a b))
+    (if (and same (or sub xor)) (do
+      (call @opt.setConst m idx dst ty c0 flags_const)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r 1))))
+    (if (and same (or and_ or_)) (do
+      (call @opt.setCopy m idx dst ty a flags_pure)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r 1))))
+    ; Right operand: x + 0, x - 0, x | 0, x ^ 0 and shifts by 0 are x; x * 1 and x / 1 are x;
+    ; x * 0 and x & 0 are 0.
+    (let zero_right bool (or (or (or add sub) (or or_ xor)) shift))
+    (if (and (and cb (eq vb 0)) zero_right) (do
+      (call @opt.setCopy m idx dst ty a flags_pure)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r 1))))
+    (if (and (and cb (eq vb 1)) (or mul div)) (do
+      (call @opt.setCopy m idx dst ty a flags_pure)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r 1))))
+    (if (and (and cb (eq vb 0)) (or mul and_)) (do
+      (call @opt.setConst m idx dst ty c0 flags_const)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r 1))))
+    ; Strength reduction: x * 2^k becomes x << k when a constant k is already visible.
+    ; The instruction keeps its place, so the checks of the left operand below still run.
+    (let r2 u32 (if (and cb mul) (do
+      (let p2 @opt.Pow2 (call @opt.isPow2I64 vb))
+      (let sh u32 (field p2 .Shift))
+      (let kdst u32 (if (field p2 .Ok) (do
+        (let got u32 (call @opt.shiftConst m func_id bi idx sh))
+        (yield got)) (do (yield zero))))
+      (let r_sr u32 (if (ne kdst 0) (do
+        (store (addr m .Insts [(convert.wrap idx)] .Aux) @ir.BinShl)
+        (store (addr m .Insts [(convert.wrap idx)] .B) kdst)
+        (let sir u32 (const @ir.PFShiftInRange))
+        (call @ir.Module.AddProofFlags m func_id idx pass sir)
+        (yield (add.wrap r 1))) (do (yield r))))
+      (yield r_sr)) (do (yield r))))
+    ; Left operand: 0 + x, 0 | x, 0 ^ x and 1 * x are x; 0 * x and 0 & x are 0.
+    (if (and (and ca (eq va 0)) (or (or add or_) xor)) (do
+      (call @opt.setCopy m idx dst ty b flags_pure)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r2 1))))
+    (if (and (and ca (eq va 1)) mul) (do
+      (call @opt.setCopy m idx dst ty b flags_pure)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r2 1))))
+    (if (and (and ca (eq va 0)) (or mul and_)) (do
+      (call @opt.setConst m idx dst ty c0 flags_const)
+      (call @ir.Module.RecordLineage m func_id idx pass kind no pure)
+      (next bi nx (add.wrap r2 1))))
+    (next bi nx r2)))
+  (let v0 (ptr u32) (addr m .EGraphRewrites))
+  (let v1 u32 (load (addr m .EGraphRewrites)))
+  (store v0 (add.wrap v1 rewrites))
+  (ret rewrites))

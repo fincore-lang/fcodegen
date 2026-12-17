@@ -1,0 +1,94 @@
+; put1 writes v at off when off is inside buf.
+(func @x64.put1 {:params [[buf (slice u8)] [off usize] [v u8]] :effects [State]}
+  (let n usize (field buf 1))
+  (if (ult off n) (do
+    (store (addr buf [off]) v)))
+  (ret))
+
+; put2 writes v at off, low byte first. Bytes outside buf are dropped.
+(func @x64.put2 {:params [[buf (slice u8)] [off usize] [v u16]] :effects [State]}
+  (let b0 u8 (convert.wrap v))
+  (let b1 u8 (convert.wrap (shr v 8)))
+  (let o1 usize (add.wrap off 1))
+  (call @x64.put1 buf off b0)
+  (call @x64.put1 buf o1 b1)
+  (ret))
+
+; put4 writes v at off, low byte first. Bytes outside buf are dropped.
+(func @x64.put4 {:params [[buf (slice u8)] [off usize] [v u32]] :effects [State]}
+  (let lo u16 (convert.wrap v))
+  (let hi u16 (convert.wrap (shr v 16)))
+  (let o2 usize (add.wrap off 2))
+  (call @x64.put2 buf off lo)
+  (call @x64.put2 buf o2 hi)
+  (ret))
+
+; putBytesZ writes data and a NUL byte at pos and gives the position after them.
+(func @x64.putBytesZ {:params [[buf (slice u8)] [pos usize] [data (slice u8)]] :ret usize :effects [State]}
+  (let n usize (field data 1))
+  (let zero usize (const 0))
+  (let done usize (loop [[i usize zero]]
+    (if (ule n i) (do (break i)))
+    (let c u8 (load (addr data [i])))
+    (let at usize (add.wrap pos i))
+    (call @x64.put1 buf at c)
+    (next (add.wrap i 1))))
+  (let end usize (add.wrap pos n))
+  (let nul u8 (const 0))
+  (call @x64.put1 buf end nul)
+  (ret (add.wrap end 1)))
+
+; putStrZ writes the text s and a NUL byte at pos and gives the position after them.
+; A text cannot be read byte by byte, so the part of s that fits in buf is copied whole.
+(func @x64.putStrZ {:params [[buf (slice u8)] [pos usize] [s str]] :ret usize :effects [State]}
+  (let n usize (field s 1))
+  (let cap usize (field buf 1))
+  (let end usize (add.wrap pos n))
+  (if (ult pos cap) (do
+    (let room usize (sub.wrap cap pos))
+    (let take usize (if (ult room n) (do (yield room)) (do (yield n))))
+    (let zero usize (const 0))
+    (let piece str (slice s zero take))
+    (let stop usize (add.wrap pos take))
+    (let dst (slice u8) (slice buf pos stop stop))
+    (let got usize (copy dst piece))))
+  (let nul u8 (const 0))
+  (call @x64.put1 buf end nul)
+  (ret (add.wrap end 1)))
+
+; putULEB128 writes val as unsigned LEB128 at pos and gives the position after it.
+; At most MaxLEB128 bytes are written.
+(func @x64.putULEB128 {:params [[buf (slice u8)] [pos usize] [val u64]] :ret usize :effects [State]}
+  (let zero u32 (const 0))
+  (let end usize (loop [[step u32 zero] [p usize pos] [v u64 val]]
+    (if (ule @x64.MaxLEB128 step) (do (break p)))
+    (let low u8 (convert.wrap (bit_and v 127)))
+    (let rest u64 (shr v 7))
+    (let more bool (ne rest 0))
+    (let b u8 (if more (do (yield (bit_or low 128))) (do (yield low))))
+    (call @x64.put1 buf p b)
+    (let q usize (add.wrap p 1))
+    (if (not more) (do (break q)))
+    (next (add.wrap step 1) q rest)))
+  (ret end))
+
+; putSLEB128 writes val as signed LEB128 at pos and gives the position after it.
+; At most MaxLEB128 bytes are written. shr is logical, so the arithmetic shift of a
+; negative value shifts its complement.
+(func @x64.putSLEB128 {:params [[buf (slice u8)] [pos usize] [val i64]] :ret usize :effects [State]}
+  (let zero u32 (const 0))
+  (let bits u64 (convert.wrap val))
+  (let ones u64 (const 18446744073709551615))
+  (let end usize (loop [[step u32 zero] [p usize pos] [v u64 bits]]
+    (if (ule @x64.MaxLEB128 step) (do (break p)))
+    (let low u8 (convert.wrap (bit_and v 127)))
+    (let neg bool (ne (shr v 63) 0))
+    (let rest u64 (if neg (do (yield (bit_not (shr (bit_not v) 7)))) (do (yield (shr v 7)))))
+    (let sign bool (ne (bit_and low 64) 0))
+    (let done bool (or (and (eq rest 0) (not sign)) (and (eq rest ones) sign)))
+    (let b u8 (if done (do (yield low)) (do (yield (bit_or low 128)))))
+    (call @x64.put1 buf p b)
+    (let q usize (add.wrap p 1))
+    (if done (do (break q)))
+    (next (add.wrap step 1) q rest)))
+  (ret end))

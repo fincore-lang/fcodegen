@@ -1,0 +1,328 @@
+; Frame slots with reuse.
+; Two values share a slot when they are not needed at the same time. The time of a value is an
+; interval in the order of the instructions: from its definition to its last use. A jump to an
+; earlier place makes it longer: a value from before that place, which is still needed behind
+; it, is needed up to the jump. Any wrong answer here is found by tval, which compares the
+; content of the slots.
+; at records that value v is needed at position pos.
+(func @frame.Slots.at {:params [[w (ptr @frame.Slots)] [m (ptr @ir.Module)] [v u32] [pos u32]] :effects [State]}
+  (let vals u32 (load (addr m .ValCount)))
+  (if (or (eq v 0) (ule vals v)) (do (ret)))
+  (let vi usize (convert.wrap v))
+  (let from (ptr u32) (addr w .from [vi]))
+  (let f u32 (load from))
+  (if (or (eq f 0) (ult pos f)) (do
+    (store from pos)))
+  (let to (ptr u32) (addr w .to [vi]))
+  (let v0 u32 (load to))
+  (if (ult v0 pos) (do
+    (store to pos)))
+  (ret))
+
+; uses records the values that instruction ins at position pos reads.
+(func @frame.Slots.uses {:params [[w (ptr @frame.Slots)] [m (ptr @ir.Module)] [ins @ir.Inst] [pos u32]] :effects [State]}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (let k @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+  (let ka u8 (field k .A))
+  (let kb u8 (field k .B))
+  (let kc u8 (field k .C))
+  (let a u32 (field ins .A))
+  (let b u32 (field ins .B))
+  (let c u32 (field ins .C))
+  (if (or (or (eq ka @ir.OKVal) (eq ka @ir.OKOptVal)) (eq ka @ir.OKRegion)) (do
+    (call @frame.Slots.at w m a pos)))
+  (if (or (eq kb @ir.OKVal) (eq kb @ir.OKOptVal)) (do
+    (call @frame.Slots.at w m b pos)))
+  (if (or (eq kc @ir.OKVal) (eq kc @ir.OKOptVal)) (do
+    (call @frame.Slots.at w m c pos)))
+  (let span @ir.ArgSpan (call @ir.Module.InstArgs m ins))
+  (if (not (field span .InRange)) (do (ret)))
+  (let start u32 (field span .Start))
+  (let n u32 (field span .Count))
+  ; The Args of a switch are pairs of a value and a block: only the values count.
+  (let switch bool (eq (field k .Args) @ir.ArgsSwitch))
+  (let zero u32 (const 0))
+  (loop [[i u32 zero]]
+    (if (ule n i) (do (break)))
+    (if (or (not switch) (eq (bit_and i 1) 0)) (do
+      (let arg u32 (load (addr m .Args [(convert.wrap (add.wrap start i))])))
+      (call @frame.Slots.at w m arg pos)))
+    (next (add.wrap i 1)))
+  (ret))
+
+; back records a jump from block rel to block to. Only a jump to the same or an earlier block
+; counts.
+(func @frame.Slots.back {:params [[w (ptr @frame.Slots)] [rel u32] [to u32]] :effects [State]}
+  (if (ult rel to) (do (ret)))
+  (let e u32 (load (addr w .end [(convert.wrap rel)])))
+  (let slot (ptr u32) (addr w .far [0] [(convert.wrap to)]))
+  (let v0 u32 (load slot))
+  (if (ult v0 e) (do
+    (store slot e)))
+  (ret))
+
+; blockOf finds the block of position pos among the first n blocks: the last block that
+; starts at or before pos.
+(func @frame.Slots.blockOf {:params [[w (ptr @frame.Slots)] [n u32] [pos u32]] :ret u32 :effects [State]}
+  (let zero u32 (const 0))
+  (let top u32 (sub.wrap n 1))
+  (let found u32 (loop [[step u32 zero] [lo u32 zero] [hi u32 top]]
+    (if (or (ule @frame.SearchSteps step) (ule hi lo)) (do (break lo)))
+    (let mid u32 (add.wrap lo (shr (add.wrap (sub.wrap hi lo) 1) 1)))
+    (let v0 u32 (load (addr w .start [(convert.wrap mid)])))
+    (if (ule v0 pos) (do (next (add.wrap step 1) mid hi)))
+    (next (add.wrap step 1) lo (sub.wrap mid 1))))
+  (ret found))
+
+; farthest is the end of the last jump back to one of the blocks a .. b, or 0 when there is
+; none. It reads two entries of far that together cover a .. b.
+(func @frame.Slots.farthest {:params [[w (ptr @frame.Slots)] [a u32] [b u32]] :ret u32 :effects [State]}
+  (if (ult b a) (do (ret 0)))
+  (let width u32 (add.wrap (sub.wrap b a) 1))
+  (let one u32 (const 1))
+  (let first usize (const 1))
+  (let none usize (const 0))
+  ; k is the largest level with 2^k <= width.
+  (let k usize (loop [[j usize first] [best usize none]]
+    (if (ule @frame.Levels j) (do (break best)))
+    (let p u32 (shl one (convert.wrap j)))
+    (if (ule p width) (do (next (add.wrap j 1) j)))
+    (next (add.wrap j 1) best)))
+  (let pk u32 (shl one (convert.wrap k)))
+  (let x u32 (load (addr w .far [k] [(convert.wrap a)])))
+  (let y u32 (load (addr w .far [k] [(convert.wrap (sub.wrap (add.wrap b 1) pk))])))
+  (if (ult x y) (do (ret y)))
+  (ret x))
+
+; place closes the interval of value v and files it in the lists by first and by last
+; position. An Own value is needed in the whole function. A jump back into the interval
+; makes it longer; each step adds at least one block, so blocks + 1 steps are enough.
+(func @frame.Slots.place {:params [[w (ptr @frame.Slots)] [blocks u32] [v u32]] :effects [State]}
+  (let vi usize (convert.wrap v))
+  (let v0 u8 (load (addr w .Kind [vi])))
+  (if (eq v0 @frame.Own) (do
+    (store (addr w .from [vi]) @frame.ParamPos)
+    (let last_end u32 (load (addr w .end [(convert.wrap (sub.wrap blocks 1))])))
+    (store (addr w .to [vi]) last_end)))
+  (let zero u32 (const 0))
+  (loop [[step u32 zero]]
+    (if (ult blocks step) (do (break)))
+    (let from u32 (load (addr w .from [vi])))
+    (let to u32 (load (addr w .to [vi])))
+    (let a0 u32 (call @frame.Slots.blockOf w blocks from))
+    (let b u32 (call @frame.Slots.blockOf w blocks to))
+    (let v1 u32 (load (addr w .start [(convert.wrap a0)])))
+    ; The block of the definition starts before it: a jump back to it does not matter.
+    (let a u32 (if (ule v1 from) (do (yield (add.wrap a0 1))) (do (yield a0))))
+    (let e u32 (call @frame.Slots.farthest w a b))
+    (if (ule e to) (do (break)))
+    (store (addr w .to [vi]) e)
+    (next (add.wrap step 1)))
+  (let v2 u32 (load (addr w .from [vi])))
+  (let fi usize (convert.wrap v2))
+  (let v3 u32 (load (addr w .to [vi])))
+  (let ti usize (convert.wrap v3))
+  (let v4 (ptr u32) (addr w .next [vi]))
+  (let v5 u32 (load (addr w .first [fi])))
+  (store v4 v5)
+  (store (addr w .first [fi]) v)
+  (let v6 (ptr u32) (addr w .after [vi]))
+  (let v7 u32 (load (addr w .last [ti])))
+  (store v6 v7)
+  (store (addr w .last [ti]) v)
+  (ret))
+
+; Assign gives every value of function f a slot. It returns false when the function does not
+; fit. A value with more than one definition gets its own slot, also when its kind is NoSlot.
+; With reuse false each value has its own slot: a long jump can come back to any place.
+(func @frame.Slots.Assign {:params [[w (ptr @frame.Slots)] [m (ptr @ir.Module)] [f u32] [reuse bool]] :ret bool :effects [State]}
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+  (store (addr w .Bytes) 0)
+  (store (addr w .Count) 0)
+  (let block_start u32 (field fn .BlockStart))
+  (let block_count u32 (field fn .BlockCount))
+  (let param_start u32 (field fn .ParamStart))
+  (let param_count u32 (field fn .ParamCount))
+  (let vals u32 (load (addr m .ValCount)))
+  (if (eq block_count 0) (do (ret true)))
+  (let block_count_wide usize (convert.wrap block_count))
+  (if (ult @ir.MaxBlocks block_count_wide) (do (ret false)))
+  (let zero u32 (const 0))
+  (let param_pos u32 (const @frame.ParamPos))
+  ; Pass 1: the positions of the blocks; clear the intervals of the results and the lists.
+  (let total u32 (loop [[rel u32 zero] [pos u32 param_pos]]
+    (if (ule block_count rel) (do (break pos)))
+    (let rel_i usize (convert.wrap rel))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap block_start rel))])))
+    (let inst_start u32 (field blk .InstStart))
+    (let inst_count u32 (field blk .InstCount))
+    (store (addr w .start [rel_i]) (add.wrap pos 1))
+    (store (addr w .far [0] [rel_i]) 0)
+    (let block_end u32 (loop [[i u32 zero] [p u32 pos]]
+      (if (ule inst_count i) (do (break p)))
+      (let q u32 (add.wrap p 1))
+      (let d u32 (load (addr m .Insts [(convert.wrap (add.wrap inst_start i))] .Dst)))
+      (if (and (ne d 0) (ult d vals)) (do
+        (let di usize (convert.wrap d))
+        (store (addr w .from [di]) 0)
+        (store (addr w .to [di]) 0)
+        (store (addr w .many [di]) false)))
+      (let qi usize (convert.wrap q))
+      (if (ult qi @ir.MaxInsts) (do
+        (store (addr w .first [qi]) 0)
+        (store (addr w .last [qi]) 0)))
+      (next (add.wrap i 1) q)))
+    (store (addr w .end [rel_i]) block_end)
+    (next (add.wrap rel 1) block_end)))
+  (let total_wide usize (convert.wrap total))
+  (if (ule @ir.MaxInsts total_wide) (do (ret false)))
+  (store (addr w .first [1]) 0)
+  (store (addr w .last [1]) 0)
+  ; The parameters are defined at position 1.
+  (loop [[k u32 zero]]
+    (if (ule param_count k) (do (break)))
+    (let pv u32 (load (addr m .ParamVals [(convert.wrap (add.wrap param_start k))])))
+    (if (ule vals pv) (do (ret false)))
+    (let pvi usize (convert.wrap pv))
+    (store (addr w .from [pvi]) @frame.ParamPos)
+    (store (addr w .to [pvi]) @frame.ParamPos)
+    (store (addr w .many [pvi]) true)
+    (next (add.wrap k 1)))
+  ; Pass 2: definitions, uses and jumps back.
+  (loop [[rel2 u32 zero] [pos2 u32 param_pos]]
+    (if (ule block_count rel2) (do (break)))
+    (let blk2 @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap block_start rel2))])))
+    (let inst_start2 u32 (field blk2 .InstStart))
+    (let inst_count2 u32 (field blk2 .InstCount))
+    (let pos_out u32 (loop [[i2 u32 zero] [p2 u32 pos2]]
+      (if (ule inst_count2 i2) (do (break p2)))
+      (let here u32 (add.wrap p2 1))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap inst_start2 i2))])))
+      (let d2 u32 (field ins .Dst))
+      (if (and (ne d2 0) (ult d2 vals)) (do
+        (let d2i usize (convert.wrap d2))
+        (let seen (ptr bool) (addr w .many [d2i]))
+        (let v0 bool (load seen))
+        (if v0 (do
+          (store (addr w .Kind [d2i]) @frame.Own)))
+        (store seen true)
+        (call @frame.Slots.at w m d2 here)))
+      (call @frame.Slots.uses w m ins here)
+      (let op u8 (field ins .Op))
+      (if (eq op @ir.OpBr) (do
+        (let to_br u32 (sub.wrap (field ins .A) block_start))
+        (call @frame.Slots.back w rel2 to_br)))
+      (if (eq op @ir.OpCondBr) (do
+        (let to_then u32 (sub.wrap (field ins .B) block_start))
+        (let to_else u32 (sub.wrap (field ins .C) block_start))
+        (call @frame.Slots.back w rel2 to_then)
+        (call @frame.Slots.back w rel2 to_else)))
+      (if (eq op @ir.OpSwitch) (do
+        (let to_default u32 (sub.wrap (field ins .B) block_start))
+        (call @frame.Slots.back w rel2 to_default)
+        (let cases u32 (convert.wrap (field ins .Aux)))
+        (let case_start u32 (field ins .C))
+        (loop [[c u32 zero]]
+          (if (ule cases c) (do (break)))
+          (let target u32 (load (addr m .Args [(convert.wrap (add.wrap (add.wrap case_start (mul.wrap c 2)) 1))])))
+          (let to_case u32 (sub.wrap target block_start))
+          (call @frame.Slots.back w rel2 to_case)
+          (next (add.wrap c 1)))
+        (yield)))
+      (next (add.wrap i2 1) here)))
+    (next (add.wrap rel2 1) pos_out))
+  ; Pass 3: far[k][b] covers the 2^k blocks from b on.
+  (let level1 usize (const 1))
+  (let one u32 (const 1))
+  (loop [[lv usize level1]]
+    (if (ule @frame.Levels lv) (do (break)))
+    (let below usize (sub.wrap lv 1))
+    (let half u32 (shl one (convert.wrap below)))
+    (loop [[b u32 zero]]
+      (if (ule block_count b) (do (break)))
+      (let bi usize (convert.wrap b))
+      (let x u32 (load (addr w .far [below] [bi])))
+      (let right u32 (add.wrap b half))
+      (let best u32 (if (ult right block_count) (do
+        (let y u32 (load (addr w .far [below] [(convert.wrap right)])))
+        (let larger u32 (if (ult x y) (do (yield y)) (do (yield x))))
+        (yield larger)) (do (yield x))))
+      (store (addr w .far [lv] [bi]) best)
+      (next (add.wrap b 1)))
+    (next (add.wrap lv 1)))
+  ; Pass 4: close the intervals, the parameters first, then the results in order.
+  (loop [[k2 u32 zero]]
+    (if (ule param_count k2) (do (break)))
+    (let pv2 u32 (load (addr m .ParamVals [(convert.wrap (add.wrap param_start k2))])))
+    (let pv2i usize (convert.wrap pv2))
+    (store (addr w .many [pv2i]) false)
+    (let _v1 u8 (load (addr w .Kind [pv2i])))
+    (if (ne _v1 @frame.NoSlot) (do
+      (call @frame.Slots.place w block_count pv2)))
+    (next (add.wrap k2 1)))
+  (loop [[rel3 u32 zero]]
+    (if (ule block_count rel3) (do (break)))
+    (let blk3 @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap block_start rel3))])))
+    (let inst_start3 u32 (field blk3 .InstStart))
+    (let inst_count3 u32 (field blk3 .InstCount))
+    (loop [[i3 u32 zero]]
+      (if (ule inst_count3 i3) (do (break)))
+      (let d3 u32 (load (addr m .Insts [(convert.wrap (add.wrap inst_start3 i3))] .Dst)))
+      (if (and (ne d3 0) (ult d3 vals)) (do
+        (let d3i usize (convert.wrap d3))
+        (let open (ptr bool) (addr w .many [d3i]))
+        (let _v2 bool (load open))
+        (if _v2 (do
+          (store open false)
+          (let v3 u8 (load (addr w .Kind [d3i])))
+          (if (ne v3 @frame.NoSlot) (do
+            (call @frame.Slots.place w block_count d3)))
+          (yield)))
+        (yield)))
+      (next (add.wrap i3 1)))
+    (next (add.wrap rel3 1)))
+  ; Pass 5: walk the positions. A slot is free again after the instruction that needs it last.
+  (let first_pos u32 (const 1))
+  (let done bool (const true))
+  (let placed bool (loop [[p5 u32 first_pos] [free_n u32 zero]]
+    (if (ult total p5) (do (break done)))
+    (let p5i usize (convert.wrap p5))
+    (let head u32 (load (addr w .first [p5i])))
+    (let after_open u32 (loop [[s1 u32 zero] [v1 u32 head] [n1 u32 free_n]]
+      (if (or (ule vals s1) (eq v1 0)) (do (break n1)))
+      (let v1i usize (convert.wrap v1))
+      (let size u32 (load (addr w .Size [v1i])))
+      (let v4 (ptr u32) (addr w .Count))
+      (let v5 u32 (load (addr w .Count)))
+      (store v4 (add.wrap v5 1))
+      (let again bool (and (and reuse (eq size @frame.ReuseSize)) (ne n1 0)))
+      (let n1_next u32 (if again (do
+        (let top u32 (sub.wrap n1 1))
+        (let v6 (ptr u32) (addr w .Off [v1i]))
+        (let v7 u32 (load (addr w .free [(convert.wrap top)])))
+        (store v6 v7)
+        (yield top)) (do
+        (let bytes u32 (load (addr w .Bytes)))
+        (store (addr w .Off [v1i]) bytes)
+        (if (ult @frame.MaxAreaBytes bytes) (do (ret false)))
+        (store (addr w .Bytes) (add.wrap bytes size))
+        (yield n1))))
+      (let v8 u32 (add.wrap s1 1))
+      (let v9 u32 (load (addr w .next [v1i])))
+      (next v8 v9 n1_next)))
+    (let tail u32 (load (addr w .last [p5i])))
+    (let after_close u32 (loop [[s2 u32 zero] [v2 u32 tail] [n2 u32 after_open]]
+      (if (or (ule vals s2) (eq v2 0)) (do (break n2)))
+      (let v2i usize (convert.wrap v2))
+      (let v10 u32 (load (addr w .Size [v2i])))
+      (let n2_next u32 (if (eq v10 @frame.ReuseSize) (do
+        (let v11 (ptr u32) (addr w .free [(convert.wrap n2)]))
+        (let v12 u32 (load (addr w .Off [v2i])))
+        (store v11 v12)
+        (yield (add.wrap n2 1))) (do (yield n2))))
+      (let v13 u32 (add.wrap s2 1))
+      (let v14 u32 (load (addr w .after [v2i])))
+      (next v13 v14 n2_next)))
+    (next (add.wrap p5 1) after_close)))
+  (ret placed))

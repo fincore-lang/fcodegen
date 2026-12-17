@@ -1,0 +1,14 @@
+; The types can be made and their fields reached.
+(func @test.x64.TypesState {:ret u8 :effects [Alloc State]}
+  (let s (ptr @x64.State) (new))
+  (let one u32 (const 1))
+  (let e (ptr @x64.LineEntry) (addr s .Lines [3]))
+  (store (addr e .Line) (add.wrap one 6))
+  (let l u32 (load (addr e .Line)))
+  (store (addr s .MInsts [5] .Imm) 42)
+  (let imm i64 (load (addr s .MInsts [5] .Imm)))
+  (let vm (ptr @x64.X64VM) (new))
+  (store (addr vm .Stack [1048575]) 9)
+  (let b u8 (load (addr vm .Stack [1048575])))
+  (if (and (and (eq l 7) (eq imm 42)) (eq b 9)) (do (ret 0)))
+  (ret 1))

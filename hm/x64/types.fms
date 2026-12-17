@@ -1,0 +1,387 @@
+; Package x64: the x86-64 backend. It selects machine instructions (MInst) from Low-MIR,
+; encodes them to bytes, writes a static ELF64 file for Linux and holds the machine model
+; (X64VM) that runs such a file for validation. Only Linux on x86-64 is in this package.
+; This file has every type and named constant of the package. The functions follow in
+; the other files of this directory.
+;
+; The general registers. The number is the register field of ModRM, REX.R or REX.B
+; gives bit 3.
+(const @x64.RAX u8 0)
+(const @x64.RCX u8 1)
+(const @x64.RDX u8 2)
+(const @x64.RBX u8 3)
+(const @x64.RSP u8 4)
+(const @x64.RBP u8 5)
+(const @x64.RSI u8 6)
+(const @x64.RDI u8 7)
+(const @x64.R8 u8 8)
+(const @x64.R9 u8 9)
+(const @x64.R10 u8 10)
+(const @x64.R11 u8 11)
+(const @x64.R12 u8 12)
+(const @x64.R13 u8 13)
+(const @x64.R14 u8 14)
+(const @x64.R15 u8 15)
+; The number of general registers, and of xmm registers.
+(const @x64.NumRegs usize 16)
+; Condition codes: the low four bits of Jcc (0F 80+cc) and Setcc (0F 90+cc).
+; Unsigned less.
+(const @x64.CCB u8 2)
+; Unsigned greater or equal.
+(const @x64.CCAE u8 3)
+(const @x64.CCE u8 4)
+(const @x64.CCNE u8 5)
+; Unsigned less or equal.
+(const @x64.CCBE u8 6)
+; Unsigned greater.
+(const @x64.CCA u8 7)
+; Parity: unordered (a NaN) after ucomisd.
+(const @x64.CCP u8 10)
+; No parity: ordered after ucomisd.
+(const @x64.CCNP u8 11)
+; Signed less, greater or equal, less or equal, greater.
+(const @x64.CCL u8 12)
+(const @x64.CCGE u8 13)
+(const @x64.CCLE u8 14)
+(const @x64.CCG u8 15)
+; Operand kinds of an MInst (DstK, SrcK).
+(const @x64.MKNone u8 0)
+; The register Reg.
+(const @x64.MKReg u8 1)
+; Disp(%rbp).
+(const @x64.MKFrame u8 2)
+; The number $Imm.
+(const @x64.MKImm u8 3)
+; A local label ID.
+(const @x64.MKLbl u8 4)
+; A Low-MIR FuncID.
+(const @x64.MKFunc u8 5)
+; Disp(Reg).
+(const @x64.MKMem u8 6)
+; Opcodes of an MInst (MInst.Op).
+(const @x64.MOpNop u8 0)
+(const @x64.MOpLabel u8 1)
+; dst = src.
+(const @x64.MOpMov u8 2)
+; dst (a register) = the address of src (frame or memory).
+(const @x64.MOpLea u8 3)
+; dst += src, dst -= src.
+(const @x64.MOpAdd u8 4)
+(const @x64.MOpSub u8 5)
+; dst (a register) *= src (a register or a number).
+(const @x64.MOpImul u8 6)
+; RDX:RAX = RAX extended by its sign.
+(const @x64.MOpCqo u8 7)
+; RDX:RAX / src (a register): RAX = quotient, RDX = remainder.
+(const @x64.MOpIdiv u8 8)
+(const @x64.MOpAnd u8 9)
+(const @x64.MOpOr u8 10)
+(const @x64.MOpXor u8 11)
+; dst <<= src (a number or CL).
+(const @x64.MOpShl u8 12)
+; The logical right shift.
+(const @x64.MOpShr u8 13)
+; The arithmetic right shift.
+(const @x64.MOpSar u8 14)
+(const @x64.MOpNeg u8 15)
+(const @x64.MOpNot u8 16)
+; flags = dst - src.
+(const @x64.MOpCmp u8 17)
+; flags = dst & src.
+(const @x64.MOpTest u8 18)
+; Aux = condition code, dst (8 bits) = the condition.
+(const @x64.MOpSetcc u8 19)
+; dst (64 bits) = src (8 bits) extended by zeros.
+(const @x64.MOpMovzx8 u8 20)
+(const @x64.MOpPush u8 21)
+(const @x64.MOpPop u8 22)
+; jmp to label Imm.
+(const @x64.MOpJmp u8 23)
+; Aux = condition code, jcc to label Imm.
+(const @x64.MOpJcc u8 24)
+; call function Imm.
+(const @x64.MOpCall u8 25)
+(const @x64.MOpRet u8 26)
+(const @x64.MOpSyscall u8 27)
+(const @x64.MOpUd2 u8 28)
+; call *%reg: an indirect call or a closure.
+(const @x64.MOpCallReg u8 29)
+; rep stosb: zero bytes.
+(const @x64.MOpRepStosb u8 30)
+; movabs $(address of rodata offset Imm), %DstR.
+(const @x64.MOpMovRo u8 31)
+; movabs $(address of bss offset Imm), %DstR.
+(const @x64.MOpMovBss u8 32)
+; Aux = width (1, 2, 4 or 8), Pad = 1 when signed: dst (a register) = *[SrcR + Disp].
+(const @x64.MOpLoadW u8 33)
+; Aux = width (1, 2, 4 or 8): *[DstR + Disp] = src (a register).
+(const @x64.MOpStoreW u8 34)
+; Unsigned RDX:RAX / SrcR: RAX = quotient, RDX = remainder.
+(const @x64.MOpDiv u8 35)
+; movq xmm(DstR), r64(SrcR).
+(const @x64.MOpMovToXmm u8 36)
+; movq r64(DstR), xmm(SrcR). Aux = 4: movd, which clears the upper half.
+(const @x64.MOpMovFromXmm u8 37)
+; Operations of binary64 on xmm(DstR), xmm(SrcR).
+(const @x64.MOpAddSD u8 38)
+(const @x64.MOpSubSD u8 39)
+(const @x64.MOpMulSD u8 40)
+(const @x64.MOpDivSD u8 41)
+(const @x64.MOpUcomiSD u8 42)
+; cvtsi2sd xmm(DstR), r64(SrcR).
+(const @x64.MOpCvtSI2SD u8 43)
+; cvttsd2si r64(DstR), xmm(SrcR). Aux = 4: r32.
+(const @x64.MOpCvtTSD2SI u8 44)
+; A source location for DWARF 4: Disp = FileID, Imm = line.
+(const @x64.MOpLoc u8 45)
+; call rel32 to label Imm: a call of a runtime helper.
+(const @x64.MOpCallLbl u8 46)
+; movabs $(address of function Imm), %DstR.
+(const @x64.MOpMovFunc u8 47)
+; movabs $(address of label Imm), %DstR.
+(const @x64.MOpMovLbl u8 48)
+; cld; rep movsb: copy RCX bytes from RSI to RDI.
+(const @x64.MOpRepMovsb u8 49)
+; Operations of binary32 on xmm(DstR), xmm(SrcR).
+(const @x64.MOpAddSS u8 50)
+(const @x64.MOpSubSS u8 51)
+(const @x64.MOpMulSS u8 52)
+(const @x64.MOpDivSS u8 53)
+(const @x64.MOpUcomiSS u8 54)
+; cvtsi2ss xmm(DstR), r64(SrcR).
+(const @x64.MOpCvtSI2SS u8 55)
+; cvttss2si r64(DstR), xmm(SrcR). Aux = 4: r32.
+(const @x64.MOpCvtTSS2SI u8 56)
+; cvtsd2ss and cvtss2sd xmm(DstR), xmm(SrcR).
+(const @x64.MOpCvtSD2SS u8 57)
+(const @x64.MOpCvtSS2SD u8 58)
+; jmp *%reg.
+(const @x64.MOpJmpReg u8 59)
+; An atomic operation on [RCX]: operand RDX, expected value and result RAX, scratch R8.
+(const @x64.MOpAtomic u8 60)
+; A call through the import table of a Windows file. Not used on Linux; the number stays
+; reserved.
+(const @x64.MOpCallImp u8 61)
+; A call of a dynamic C function: Aux = 0 is a rel32 call to its PLT stub (Imm = DynSym).
+(const @x64.MOpCallDyn u8 62)
+; jmp *(%SrcR): an indirect jump through a .bss slot.
+(const @x64.MOpJmpMemInd u8 63)
+; movabs $(text address + Imm), %DstR.
+(const @x64.MOpMovCodeOff u8 64)
+; movabs $(address of external blob Imm in .rodata), %DstR.
+(const @x64.MOpMovExtBlob u8 65)
+; Aux of MOpLoadW, MOpStoreW and MOpMovFromXmm: the widths in bytes.
+(const @x64.Width1 u8 1)
+(const @x64.Width2 u8 2)
+(const @x64.Width4 u8 4)
+(const @x64.Width8 u8 8)
+; Limits of State.
+(const @x64.MaxMInsts usize 4194304)
+(const @x64.MaxCodeBuf usize 16777216)
+(const @x64.MaxRoBuf usize 2097152)
+(const @x64.MaxOutBuf usize 20971520)
+(const @x64.MaxLabels usize 1048576)
+(const @x64.MaxFixups usize 2097152)
+(const @x64.MaxFuncs usize 4096)
+(const @x64.MaxLines usize 65536)
+; The strings of Low-MIR that have an offset in .rodata (State.StrRoOff).
+(const @x64.MaxStrRo usize 16384)
+; External read-only blobs.
+(const @x64.MaxExtBlobs usize 256)
+; Globals of Low-MIR with an offset (State.GlobOff).
+(const @x64.MaxGlobOff usize 2048)
+; Source files of the debug information, and the bytes of their names.
+(const @x64.MaxDebugFiles usize 512)
+(const @x64.MaxDebugStr usize 65536)
+; Libraries and symbols of the dynamic C interface, and the bytes of their names.
+(const @x64.MaxDynNeeded usize 32)
+(const @x64.MaxDynSyms usize 256)
+(const @x64.MaxDynStr usize 16384)
+; The longest name that a table of names keeps (its length is a u16).
+(const @x64.MaxNameLen usize 65535)
+; The alignment of .rodata data and of an external blob, and its mask.
+(const @x64.RoAlign u32 8)
+(const @x64.RoAlignMask u32 7)
+; Kinds of a fixup in the code (Fixup.Kind).
+; rel32 to a local label.
+(const @x64.FixRel32Lbl u8 1)
+; rel32 to a function.
+(const @x64.FixRel32Func u8 2)
+; A Windows import slot. Not used on Linux; the number stays reserved.
+(const @x64.FixPEImp u8 3)
+; The 64-bit address of a .rodata offset, of a .bss offset, of a function, of a label.
+(const @x64.FixAbsRo64 u8 4)
+(const @x64.FixAbsBss64 u8 5)
+(const @x64.FixAbsFunc64 u8 6)
+(const @x64.FixAbsLbl64 u8 7)
+; rel32 call to the PLT stub of DynSyms[Target].
+(const @x64.FixRel32Dyn u8 8)
+; A Windows import slot of a dynamic library. Not used on Linux; the number stays reserved.
+(const @x64.FixDynIat u8 9)
+; The 64-bit address of .text + Target.
+(const @x64.FixAbsCode64 u8 10)
+; The 64-bit address of external blob Target in .rodata.
+(const @x64.FixAbsExtBlob64 u8 11)
+; Fixups inside .rodata.
+(const @x64.MaxRoFixups usize 32768)
+; Kinds of a .rodata fixup (RoFixup.Kind): the 64-bit address of a .rodata offset, of a
+; .bss offset, of a function, each plus Addend.
+(const @x64.RoFixRo64 u8 1)
+(const @x64.RoFixBss64 u8 2)
+(const @x64.RoFixFunc64 u8 3)
+; Translation validation of ALU instructions.
+(const @x64.TVSchemaWidth u32 4)
+(const @x64.MaxTVSites usize 65536)
+; MInst.Aux of a covered instruction is TVMark | binOp. No other MInst sets the bit.
+(const @x64.TVMark u8 128)
+; The peephole removed `op $0`: the result is the first operand.
+(const @x64.TVIdentity u8 8)
+; The kinds of a covered ALU instruction.
+(const @x64.TVKinds usize 9)
+; The static ELF64 file: the base address and the file offset of .text (one page).
+(const @x64.ELFBaseVaddr u64 4194304)
+(const @x64.ELFCodeOff u64 4096)
+; The size of the default first chunk of the Tier 1 region in .bss (256 KiB).
+(const @x64.RegionInitBytes i64 262144)
+; The machine model: sizes of its .bss window, stack and output, and the top of the stack.
+(const @x64.VMBssMax usize 1048576)
+(const @x64.VMStackMax usize 1048576)
+(const @x64.VMStackTop u64 2147418112)
+(const @x64.VMOutMax usize 1048576)
+; Why the model stopped (X64VM.Stop).
+(const @x64.StopNone u8 0)
+(const @x64.StopExit u8 1)
+; ud2.
+(const @x64.StopTrap u8 2)
+; An instruction or an address that the model does not have.
+(const @x64.StopUnknown u8 3)
+(const @x64.StopSteps u8 4)
+; Why the dual decoder failed (DualDecodeReport.FailReason).
+(const @x64.DecOk u8 0)
+(const @x64.DecInvalid u8 1)
+(const @x64.DecLength u8 2)
+(const @x64.DecOpcode u8 3)
+(const @x64.DecReg u8 4)
+(const @x64.DecDisp u8 5)
+; LowerCtx.ValFlags bits.
+; Defined once.
+(const @x64.VFDef1 u8 1)
+; Defined more than once, or a parameter.
+(const @x64.VFDefMany u8 2)
+; Used once.
+(const @x64.VFUse1 u8 4)
+; Used more than once.
+(const @x64.VFUseMany u8 8)
+; Pinned: the value cannot be folded into its use.
+(const @x64.VFPinned u8 16)
+; Used in another block.
+(const @x64.VFCrossBlk u8 32)
+; The address of a stack object at rbp + ValConst, without a slot.
+(const @x64.VFStackAddr u8 64)
+; The bits below VFStackAddr.
+(const @x64.VFUseMask u8 63)
+; Why translation validation gives no certificate.
+(const @x64.TVOk u8 0)
+; Only the schema was checked: no machine code was given.
+(const @x64.TVNotEmitted u8 1)
+; The machine operation differs from Low-MIR, or the proof did not finish.
+(const @x64.TVSchema u8 2)
+; The bytes do not decode to the expected instruction.
+(const @x64.TVEncoding u8 3)
+; A 64-bit run gives another result.
+(const @x64.TVBehavior u8 4)
+; An instruction was lowered but has no code site to check.
+(const @x64.TVMissingSite u8 5)
+; The module has no covered instruction.
+(const @x64.TVNothing u8 6)
+; Linux system calls on x86-64 (RAX).
+(const @x64.SysWrite i64 1)
+(const @x64.SysMmap i64 9)
+(const @x64.SysMunmap i64 11)
+(const @x64.SysClone i64 56)
+(const @x64.SysExit i64 60)
+(const @x64.SysExitGroup i64 231)
+; mmap: PROT_READ | PROT_WRITE, and MAP_PRIVATE | MAP_ANONYMOUS.
+(const @x64.ProtReadWrite i64 3)
+(const @x64.MapPrivateAnon i64 34)
+; clone: CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+; CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID.
+(const @x64.CloneThreadFlags i64 3215104)
+; The page of the file and of the segments.
+(const @x64.PageSize u64 4096)
+; The ELF64 file. Sizes of the file header, a program header, a section header and a
+; symbol.
+(const @x64.ElfEhdrSize u64 64)
+(const @x64.ElfPhdrSize u64 56)
+(const @x64.ElfShdrSize u64 64)
+(const @x64.ElfSymSize u64 24)
+; e_ident: ELFCLASS64, ELFDATA2LSB, EV_CURRENT.
+(const @x64.ElfClass64 u8 2)
+(const @x64.ElfData2LSB u8 1)
+(const @x64.ElfVersion u8 1)
+; e_type ET_EXEC and e_machine EM_X86_64.
+(const @x64.ElfTypeExec u16 2)
+(const @x64.ElfMachineX64 u16 62)
+; Program header types and flags.
+(const @x64.PTLoad u32 1)
+(const @x64.PTGnuStack u32 1685382481)
+(const @x64.PFX u32 1)
+(const @x64.PFW u32 2)
+(const @x64.PFR u32 4)
+; Section header types and flags.
+(const @x64.SHTProgBits u32 1)
+(const @x64.SHTSymTab u32 2)
+(const @x64.SHTStrTab u32 3)
+(const @x64.SHFAlloc u64 2)
+(const @x64.SHFExecInstr u64 4)
+; The most bytes that putULEB128 and putSLEB128 write.
+(const @x64.MaxLEB128 u32 12)
+; st_info of a global function: STB_GLOBAL << 4 | STT_FUNC.
+(const @x64.STGlobalFunc u8 18)
+
+; The abstract state of the x86-64 machine for the check of peephole rules.
+(type @x64.AbsCPU (struct [Regs (array u64 @x64.NumRegs)] [ZF bool] [SF bool] [CF bool] [OF bool]))
+; One instruction that the independent decoder read. Prefix is 0x66, 0xF2, 0xF3, 0xF0
+; or 0. TwoByte: after the 0x0F escape. Reg and RM include REX.R and REX.B (or the base
+; of SIB).
+(type @x64.DecodedX64 (struct [Valid bool] [Length u32] [Prefix u8] [HasRex bool] [Rex u8] [TwoByte bool] [Op u8] [HasModRM bool] [Mod u8] [Reg u8] [RM u8] [HasSIB bool] [HasDisp bool] [Disp i32] [HasImm bool] [Imm i64]))
+; The result of the dual decoder. FailReason is Dec*.
+(type @x64.DualDecodeReport (struct [OK bool] [CheckedMInsts u32] [DecodedX64Ops u32] [FailedIdx u32] [FailedOp u8] [FailReason u8]))
+; A name in DynStrBuf: its offset and length. Len 0 when it did not fit.
+(type @x64.DynStr (struct [Off u32] [Len u16]))
+; A fixup in the code: the 4 or 8 bytes at CodeOff get the address of Target. Kind is Fix*.
+(type @x64.Fixup (struct [CodeOff u32] [Kind u8] [Target u32]))
+; The code of one function: [StartOff, EndOff) of State.Code, and its name in DebugStrBuf.
+(type @x64.FuncSpan (struct [StartOff u32] [EndOff u32] [NameOff u32] [NameLen u16]))
+; One row of the line table: code offset, file and line.
+(type @x64.LineEntry (struct [CodeOff u32] [FileID u32] [Line u32]))
+; The per-function state of the lowering. ValFlags are VF*. BlkLbl is the label of each
+; block. Slots places the values in the frame.
+(type @x64.LowerCtx (struct [ValOff (array i32 @ir.MaxVals)] [ValExtraSz (array i32 @ir.MaxVals)] [ValIsConst (array bool @ir.MaxVals)] [ValConst (array i64 @ir.MaxVals)] [ValFlags (array u8 @ir.MaxVals)] [ValDefIdx (array u32 @ir.MaxVals)] [ValDefBlk (array u32 @ir.MaxVals)] [BlkLbl (array u32 @ir.MaxBlocks)] [Slots @frame.Slots] [FrameSz i32] [EnvOff i32] [SretOff i32] [Win64 bool]))
+; A machine instruction. Op is MOp*. Aux is the condition code of Jcc and Setcc, or a
+; width. DstK and SrcK are MK*, DstR and SrcR registers.
+(type @x64.MInst (struct [Op u8] [Aux u8] [DstK u8] [SrcK u8] [DstR u8] [SrcR u8] [Pad u16] [Disp i32] [Imm i64]))
+; A fixup inside .rodata: the 8 bytes at RoOff get the address of Target + Addend.
+; Kind is RoFix*.
+(type @x64.RoFixup (struct [RoOff u32] [Kind u8] [Target u32] [Addend i64]))
+; What the runtime of a module needs, and the labels and .bss offsets of its helpers.
+; RegionInitBytes 0 means the default RegionInitBytes.
+(type @x64.RuntimeLabels (struct [BssBase u32] [RegionBss u32] [RegionInitBytes u32] [NeedAlloc bool] [NeedRegion bool] [NeedCont bool] [NeedContExt bool] [NeedThreadSpawn bool] [NeedMap bool] [NeedFmt bool] [NeedWinSyscall bool] [NeedWinArgs bool] [WinArgsBss u32] [LblWinArgs u32] [LblRegionEnter u32] [LblRegionAlloc u32] [LblRegionExit u32] [LblAllocLinear u32] [LblDealloc u32] [LblRetain u32] [LblRelease u32] [LblIsUnique u32] [LblContStart u32] [LblContYield u32] [LblContResume u32] [LblContTrampoline u32] [LblContExtStart u32] [LblContExtYield u32] [LblContExtResume u32] [LblThreadSpawn u32] [LblMapNew u32] [LblMapGet u32] [LblMapSet u32] [LblMapDel u32] [LblPrintInt u32] [LblPrintStr u32] [LblPrintNL u32] [LblWinSyscall u32]))
+; The code range of one lowered ALU instruction. Len 0: the peephole removed it.
+; BinOp is ir.BinAdd, BinSub, BinXor or BinAnd.
+(type @x64.TVSite (struct [CodeOff u32] [Len u8] [BinOp u8] [IsImm bool] [Imm i32]))
+; The whole state of the backend for one module: machine instructions, code, .rodata,
+; .bss, labels, fixups, functions, lines, debug names, the dynamic C interface, the
+; output file and the sites of translation validation.
+; MSrc is the Low-MIR instruction of each MInst plus 1 (0 = prologue or runtime), MOff its
+; code offset. BlockM is the MInst of the label of each block plus 1. StrRoOff is the
+; .rodata offset of each string plus 1 (0 = not there yet). RegionInitBytes 0 means the
+; default.
+(type @x64.State (struct [MInsts (array @x64.MInst @x64.MaxMInsts)] [MInstCount u32] [MSrc (array u32 @x64.MaxMInsts)] [MOff (array u32 @x64.MaxMInsts)] [CurSrc u32] [BlockM (array u32 @ir.MaxVals)] [FuncM (array u32 @x64.MaxFuncs)] [FuncMEnd (array u32 @x64.MaxFuncs)] [FrameSize (array i32 @x64.MaxFuncs)] [AllocaTop (array i32 @x64.MaxFuncs)] [EnvOff (array i32 @x64.MaxFuncs)] [SretOff (array i32 @x64.MaxFuncs)] [Code (array u8 @x64.MaxCodeBuf)] [CodeLen u32] [CodeOver bool] [RoBuf (array u8 @ir.MaxStrBytes)] [RoLen u32] [RoOver bool] [StrRoOff (array u32 @ir.MaxStrs)] [ExtBlobSrcOff (array u32 @ir.MaxBlobs)] [ExtBlobLen (array u32 @ir.MaxBlobs)] [ExtBlobRoOff (array u32 @ir.MaxBlobs)] [ExtBlobHas (array bool @x64.MaxExtBlobs)] [ExtBlobCount u32] [ExtRoLen u32] [BssLen u32] [BssRetBuf u32] [BssProcArgs u32] [RegionInitBytes u32] [GlobOff (array u32 @x64.MaxGlobOff)] [GlobInRodata (array bool @x64.MaxGlobOff)] [RoFixups (array @x64.RoFixup @x64.MaxRoFixups)] [RoFixupCount u32] [Labels (array u32 @ir.MaxVals)] [LabelBound (array bool @ir.MaxVals)] [LabelCount u32] [Fixups (array @x64.Fixup @x64.MaxFixups)] [FixupCount u32] [Funcs (array @x64.FuncSpan @x64.MaxFuncs)] [FuncCount u32] [EntryOff u32] [Lines (array (struct u32 u32 u32) @x64.MaxLines)] [LineCount u32] [DebugFiles (array u32 @x64.MaxDebugFiles)] [DebugFileLens (array u16 @x64.MaxDebugFiles)] [DebugFileCount u32] [DebugCompOff u32] [DebugCompLen u16] [DebugStrBuf (array u8 @x64.MaxDebugStr)] [DebugStrLen u32] [DynNeeded (array u32 @x64.MaxDynNeeded)] [DynNeededLens (array u16 @x64.MaxDynNeeded)] [DynNeededCount u32] [DynSyms (array u32 @ir.MaxBlobs)] [DynSymLens (array u16 @x64.MaxDynSyms)] [DynSymCount u32] [DynStrBuf (array u8 @x64.MaxDynStr)] [DynStrLen u32] [DynMainLbl u32] [DynMainOff u32] [HotReload bool] [HotHasSlot (array bool @x64.MaxFuncs)] [HotSlotBss (array u32 @x64.MaxFuncs)] [HotBodyOff (array u32 @x64.MaxFuncs)] [LastTextVaddr u64] [LastBssVaddr u64] [LastPltStubBase u64] [OutBuf (array u8 @x64.MaxOutBuf)] [OutLen usize] [ISLERewrites u32] [TVSites (array @x64.TVSite @x64.MaxTVSites)] [TVSiteCount u32] [TVLowered u32]))
+; The machine model. R are the general registers, X the lower halves of the xmm
+; registers. Deep: the stack left the window. At: the address of the instruction that
+; stopped the program. Out: the bytes that the program wrote. Far: an access to the
+; .bss of the file behind the part that the model has. bssV, bssN, textV, textN and
+; textO place .bss and .text of the loaded file. zf, sf, cf, of and pf are the flags.
+(type @x64.X64VM (struct [R (array u64 @x64.NumRegs)] [PC u64] [LowSP u64] [Stop u8] [Deep bool] [At u64] [Steps u32] [Out (array u8 @ir.MaxVals)] [OutLen u32] [Far bool] [Bss (array u8 @ir.MaxVals)] [Stack (array u8 @ir.MaxVals)] [bssV u64] [bssN u64] [textV u64] [textN u64] [textO usize] [zf bool] [sf bool] [cf bool] [of bool] [pf bool] [X (array u64 @x64.NumRegs)]))
+

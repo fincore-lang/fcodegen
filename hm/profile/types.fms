@@ -1,0 +1,101 @@
+; Package profile: the primitives of a target. A program reaches the outside only through
+; extern functions of High-MIR. A profile says which of them a target has and gives their
+; code as Low-MIR. A program that needs a missing primitive is refused; Path names the
+; calls that lead to it. There is no empty implementation. This port has linux-amd64 only.
+; Primitives:
+;   console.write(stream: u8, data: bytes, size: usize) effects [FileWrite]
+;       stream 1 is the output, 2 the errors
+;   process.exit(status: u8) effects [Exit]
+;   process.args(data: bytes, size: usize) -> isize effects [FileRead]
+;       the arguments, each with a 0 after it, as /proc/self/cmdline has them; the number
+;       of bytes, or a negative error of Linux
+;   file.read(path: bytes, plen: usize, data: bytes, size: usize) -> isize effects [FileRead]
+;   file.write(path: bytes, plen: usize, data: bytes, size: usize) -> isize effects [FileWrite]
+;   file.append(path: bytes, plen: usize, data: bytes, size: usize) -> isize effects [FileWrite]
+;   file.read_at(path: bytes, plen: usize, offset: u64, data: bytes, size: usize) -> isize effects [FileRead]
+;   file.sync(path: bytes, plen: usize) -> isize effects [FileWrite]
+;   file.lock(path: bytes, plen: usize, wait: bool) -> isize effects [FileWrite]
+;       an exclusive lock (flock), the file made when missing. Without wait a lock of
+;       another holder gives -11 (EAGAIN) at once. The result is a handle >= 0 or an error.
+;   file.unlock(handle: isize) -> isize effects [FileWrite]
+;   file.rename(from: bytes, flen: usize, to: bytes, tlen: usize) -> isize effects [FileWrite]
+;       renameat2; replaces a file `to`; 0, or a negative error
+; The bodies are not checked against their contracts: a profile is trusted.
+; The most arguments of a system call of Linux.
+(const @profile.MaxSysArgs usize 6)
+; The targets.
+(const @profile.LinuxX64 u8 1)
+; The kinds of primitives (Kind).
+(const @profile.PrimNone u8 0)
+(const @profile.PrimConsoleWrite u8 1)
+(const @profile.PrimExit u8 2)
+(const @profile.PrimArgs u8 3)
+(const @profile.PrimFileRead u8 4)
+(const @profile.PrimFileWrite u8 5)
+(const @profile.PrimFileAppend u8 6)
+(const @profile.PrimFileReadAt u8 7)
+(const @profile.PrimFileSync u8 8)
+(const @profile.PrimFileLock u8 9)
+(const @profile.PrimFileUnlock u8 10)
+(const @profile.PrimFileRename u8 11)
+(const @profile.CmdlineLen i64 18)
+; A path of MaxPath bytes or more is refused with ENAMETOOLONG.
+(const @profile.MaxPath u32 4096)
+; The numbers of the system calls of Linux on x86-64.
+(const @profile.SysRead i64 0)
+(const @profile.SysWrite i64 1)
+(const @profile.SysClose i64 3)
+(const @profile.SysPread i64 17)
+(const @profile.SysFlock i64 73)
+(const @profile.SysFsync i64 74)
+; exit_group: the whole process ends.
+(const @profile.SysExit i64 231)
+(const @profile.SysOpenat i64 257)
+(const @profile.SysRenameat2 i64 316)
+; Flags of openat: O_RDONLY, O_WRONLY|O_CREAT|O_TRUNC, O_WRONLY|O_CREAT|O_APPEND,
+; O_RDWR|O_CREAT.
+(const @profile.OpenRead i64 0)
+(const @profile.OpenWrite i64 577)
+(const @profile.OpenAppend i64 1089)
+(const @profile.OpenLock i64 66)
+; The mode of a new file: 0644.
+(const @profile.FileMode i64 420)
+; AT_FDCWD is -AtCwd: a relative path starts at the working directory. A named constant
+; cannot be negative (finding 01), so the code negates it.
+(const @profile.AtCwd i64 100)
+; ENAMETOOLONG; the result is its negative.
+(const @profile.ErrNameTooLong i64 36)
+; flock: LOCK_EX|LOCK_NB without wait; LOCK_NB is the difference to LOCK_EX.
+(const @profile.LockNoWait i64 6)
+(const @profile.LockNB i64 4)
+; The length of " -> " between two names of Path, and the longest chain it writes.
+(const @profile.ArrowLen usize 4)
+(const @profile.MaxChain usize 32)
+; A record of a trace: the function and the count of words, then the words.
+(const @profile.TraceHead u32 2)
+; The data of console.write start after the head, the stream and the size.
+(const @profile.TraceData u32 4)
+
+; A block and a value: where the code goes on, and what it made.
+(type @profile.BlockVal (struct [Block u32] [Val u32]))
+; The result of Expect: N bytes, and OK when the trace was whole.
+(type @profile.Expected (struct [N usize] [OK bool]))
+; The arguments of a system call: Count values in V.
+(type @profile.SysArgs (struct [Count u32] [V (array u32 @profile.MaxSysArgs)]))
+; The numbers of the system calls that the code of the primitives uses.
+(type @profile.calls (struct [write i64] [exit i64] [openat i64] [read i64] [close i64] [pread i64] [fsync i64] [flock i64] [rename i64]))
+
+; The names of the primitives.
+(const @profile.ConsoleWrite str ["console.write"])
+(const @profile.ProcessExit str ["process.exit"])
+(const @profile.ProcessArgs str ["process.args"])
+(const @profile.FileRead str ["file.read"])
+(const @profile.FileWrite str ["file.write"])
+(const @profile.FileAppend str ["file.append"])
+(const @profile.FileReadAt str ["file.read_at"])
+(const @profile.FileSync str ["file.sync"])
+(const @profile.FileLock str ["file.lock"])
+(const @profile.FileUnlock str ["file.unlock"])
+(const @profile.FileRename str ["file.rename"])
+; The name of the file with the arguments of the process, and its length.
+(const @profile.CmdlinePath str ["/proc/self/cmdline"])
