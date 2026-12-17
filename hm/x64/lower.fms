@@ -61,9 +61,9 @@
   ; xor edi, edi (31 FF)
   (call @x64.State.emit1 s 49)
   (call @x64.State.emit1 s 255)
-  ; mov esi, 536870912 (512 MiB virtual demand-paged bump heap)
+  ; mov esi, 1073741824 (1 GiB virtual demand-paged bump heap)
   (call @x64.State.emit1 s 190)
-  (call @x64.State.emit4 s 536870912)
+  (call @x64.State.emit4 s 1073741824)
   ; mov edx, 3 (BA 03 00 00 00)
   (call @x64.State.emit1 s 186)
   (call @x64.State.emit4 s 3)
@@ -344,19 +344,34 @@
           (do
             (call @x64.State.emit1 s 72)
             (call @x64.State.emit1 s 15)
-            (call @x64.State.emit1 s 182)
+            (call @x64.State.emit1 s (if (= ty @ir.TyI8) (do (yield 190)) (do (yield 182))))
             (call @x64.State.emit1 s 128)
             (call @x64.State.emit4 s b))
-          (do (if (= sz 4)
-            (do
-              (call @x64.State.emit1 s 139)
-              (call @x64.State.emit1 s 128)
-              (call @x64.State.emit4 s b))
+          (do (if (= sz 2)
             (do
               (call @x64.State.emit1 s 72)
-              (call @x64.State.emit1 s 139)
+              (call @x64.State.emit1 s 15)
+              (call @x64.State.emit1 s (if (= ty @ir.TyI16) (do (yield 191)) (do (yield 183))))
               (call @x64.State.emit1 s 128)
-              (call @x64.State.emit4 s b)))))
+              (call @x64.State.emit4 s b))
+            (do (if (= sz 4)
+              (do
+                (if (= ty @ir.TyI32)
+                  (do
+                    ; movsxd rax, dword [rax + disp32] (48 63 80 disp32)
+                    (call @x64.State.emit1 s 72)
+                    (call @x64.State.emit1 s 99)
+                    (call @x64.State.emit1 s 128)
+                    (call @x64.State.emit4 s b))
+                  (do
+                    (call @x64.State.emit1 s 139)
+                    (call @x64.State.emit1 s 128)
+                    (call @x64.State.emit4 s b))))
+              (do
+                (call @x64.State.emit1 s 72)
+                (call @x64.State.emit1 s 139)
+                (call @x64.State.emit1 s 128)
+                (call @x64.State.emit4 s b)))))))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
       ; OpStore: *(ptr(a) + c) = val(b)
@@ -369,16 +384,22 @@
             (call @x64.State.emit1 s 136)
             (call @x64.State.emit1 s 136)
             (call @x64.State.emit4 s c))
-          (do (if (= sz 4)
+          (do (if (= sz 2)
             (do
+              (call @x64.State.emit1 s 102)
               (call @x64.State.emit1 s 137)
               (call @x64.State.emit1 s 136)
               (call @x64.State.emit4 s c))
-            (do
-              (call @x64.State.emit1 s 72)
-              (call @x64.State.emit1 s 137)
-              (call @x64.State.emit1 s 136)
-              (call @x64.State.emit4 s c)))))))
+            (do (if (= sz 4)
+              (do
+                (call @x64.State.emit1 s 137)
+                (call @x64.State.emit1 s 136)
+                (call @x64.State.emit4 s c))
+              (do
+                (call @x64.State.emit1 s 72)
+                (call @x64.State.emit1 s 137)
+                (call @x64.State.emit1 s 136)
+                (call @x64.State.emit4 s c)))))))))
 
       ; OpFieldAddr: rax = ptr(a) + b
       (if (= op @ir.OpFieldAddr) (do
@@ -469,6 +490,12 @@
           (call @x64.State.emit1 s 15)
           (call @x64.State.emit1 s 182)
           (call @x64.State.emit1 s 192)))
+        (if (= sz 2) (do
+          ; movzx rax, ax (48 0F B7 C0)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 15)
+          (call @x64.State.emit1 s 183)
+          (call @x64.State.emit1 s 192)))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
       ; OpUnary
@@ -517,6 +544,11 @@
             (call @x64.State.emit1 s 15)
             (call @x64.State.emit1 s 182)
             (call @x64.State.emit1 s 192)))
+          (if (= dSz 2) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 183)
+            (call @x64.State.emit1 s 192)))
           (if (= dSz 4) (do
             (call @x64.State.emit1 s 137)
             (call @x64.State.emit1 s 192)))))
@@ -527,8 +559,29 @@
             (call @x64.State.emit1 s 15)
             (call @x64.State.emit1 s 182)
             (call @x64.State.emit1 s 192)))
+          (if (= sSz 2) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 183)
+            (call @x64.State.emit1 s 192)))
           (if (= sSz 4) (do
             (call @x64.State.emit1 s 137)
+            (call @x64.State.emit1 s 192)))))
+        (if (= aux @ir.CastSExt) (do
+          (let sSz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr m .ValType [a]))))
+          (if (= sSz 1) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 190)
+            (call @x64.State.emit1 s 192)))
+          (if (= sSz 2) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 15)
+            (call @x64.State.emit1 s 191)
+            (call @x64.State.emit1 s 192)))
+          (if (= sSz 4) (do
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 99)
             (call @x64.State.emit1 s 192)))))
         (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))
 
@@ -712,6 +765,18 @@
     (next (add.wrap i 1)))
 
   (ret totalSize))
+
+(func @x64.HasMainFunc {:params [[m (ptr @ir.Module)]] :ret bool :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (let sMain str (text "main"))
+  (let found bool
+    (loop [[f u32 0]]
+      (if (>= f fcnt) (do (break false)))
+      (let sid u32 (load (addr m .Funcs [f] .NameStr)))
+      (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
+      (if (call @ir.BytesEq nm (bytes_of sMain)) (do (break true)))
+      (next (add.wrap f 1))))
+  (ret found))
 
 (func @x64.findEntryFunc {:params [[m (ptr @ir.Module)]] :ret u32 :effects [State]}
   (let fcnt u32 (load (addr m .FuncCount)))
