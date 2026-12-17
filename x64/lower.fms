@@ -2,6 +2,8 @@
 ; Compiles a Low-MIR ir.Module directly to a runnable Linux x86-64 ELF64 binary.
 ; Uses a 64 MiB SYS_mmap bump heap in R15 for aggregates, slices, and fat-pointer headers.
 
+(const @x64.FixGot32 u8 3)
+
 (type @x64.SimpleCtx (struct
   [ValOff (array i32 @ir.MaxVals)]
   [BlkLbl (array u32 @ir.MaxBlocks)]
@@ -9,6 +11,9 @@
   [GlobRoOff (array u32 @ir.MaxGlobals)]
   [GlobIsRw (array u8 @ir.MaxGlobals)]
   [RwTotal u32]
+  [ExtIdx (array u32 @x64.MaxFuncs)]
+  [ExtFuncId (array u32 256)]
+  [ExtCount u32]
   [FrameSz i32]))
 
 (func @x64.put8 {:params [[buf (slice u8)] [off usize] [v u64]] :effects [State]}
@@ -160,7 +165,7 @@
   (store (addr ctx .FrameSz) (convert.wrap alignedSz))
   (ret))
 
-(func @x64.lowerFunc {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fid u32]] :effects [State]}
+(func @x64.lowerFunc {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fid u32]] :effects [Alloc State]}
   (call @x64.assignFuncSlots ctx m fid)
   (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
   (let bStart u32 (load (addr fn .BlockStart)))
@@ -872,8 +877,103 @@
         (call @x64.State.emit1 s 233)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .BlkLbl [c])))))
 
-      ; OpCall: SysV AMD64 regs 0..5 + stack args 6+ (16-byte aligned)
+      ; OpCall: SysV AMD64 ABI (extern C ABI with GP+XMM+GOT, or internal direct call)
       (if (= op @ir.OpCall) (do
+        (if (load (addr m .Funcs [a] .IsExtern))
+          (do
+            ; Classify args into GP (0..5), FP (0..7), and stack overflow
+            (let gpArgs (slice u32) (new_slice 6 6))
+            (let fpArgs (slice u32) (new_slice 8 8))
+            (let stArgs (slice u32) (new_slice 16 16))
+            (let counts (slice u32) (new_slice 3 3))
+            (store (addr counts [0]) 0)
+            (store (addr counts [1]) 0)
+            (store (addr counts [2]) 0)
+            (loop [[ai u32 0]]
+              (if (>= ai c) (do (break)))
+              (let av u32 (load (addr m .Args [(add.wrap b ai)])))
+              (let aty u32 (load (addr m .ValType [av])))
+              (if (or (= aty @ir.TyF32) (= aty @ir.TyF64))
+                (do
+                  (let fi u32 (load (addr counts [1])))
+                  (if (< fi 8)
+                    (do
+                      (store (addr fpArgs [(convert.wrap fi)]) av)
+                      (store (addr counts [1]) (add.wrap fi 1)))
+                    (do
+                      (let si u32 (load (addr counts [2])))
+                      (if (< si 16) (do
+                        (store (addr stArgs [(convert.wrap si)]) av)
+                        (store (addr counts [2]) (add.wrap si 1)))))))
+                (do
+                  (let gi u32 (load (addr counts [0])))
+                  (if (< gi 6)
+                    (do
+                      (store (addr gpArgs [(convert.wrap gi)]) av)
+                      (store (addr counts [0]) (add.wrap gi 1)))
+                    (do
+                      (let si u32 (load (addr counts [2])))
+                      (if (< si 16) (do
+                        (store (addr stArgs [(convert.wrap si)]) av)
+                        (store (addr counts [2]) (add.wrap si 1))))))))
+              (next (add.wrap ai 1)))
+            (let gpCnt u32 (load (addr counts [0])))
+            (let fpCnt u32 (load (addr counts [1])))
+            (let stCnt u32 (load (addr counts [2])))
+            (let needPad bool (= (bit_and stCnt 1) 1))
+            (if needPad (do
+              (call @x64.State.emit1 s 72)
+              (call @x64.State.emit1 s 131)
+              (call @x64.State.emit1 s 236)
+              (call @x64.State.emit1 s 8)))
+            (loop [[rem u32 stCnt]]
+              (if (= rem 0) (do (break)))
+              (let av u32 (load (addr stArgs [(convert.wrap (sub.wrap rem 1))])))
+              (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+              (call @x64.State.emit1 s 80)
+              (next (sub.wrap rem 1)))
+            ; Load XMM0..XMM7: movq xmmN, rax (66 48 0F 6E (C0 + N*8))
+            (loop [[fi u32 0]]
+              (if (>= fi fpCnt) (do (break)))
+              (let av u32 (load (addr fpArgs [(convert.wrap fi)])))
+              (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [av])))
+              (call @x64.State.emit1 s 102)
+              (call @x64.State.emit1 s 72)
+              (call @x64.State.emit1 s 15)
+              (call @x64.State.emit1 s 110)
+              (call @x64.State.emit1 s (add.wrap 192 (convert.wrap (mul.wrap fi 8))))
+              (next (add.wrap fi 1)))
+            ; Load GP regs RDI..R9
+            (loop [[gi u32 0]]
+              (if (>= gi gpCnt) (do (break)))
+              (let av u32 (load (addr gpArgs [(convert.wrap gi)])))
+              (let reg u8 (call @x64.argReg gi))
+              (call @x64.emitLoadSlot s reg (load (addr ctx .ValOff [av])))
+              (next (add.wrap gi 1)))
+            ; mov eax, fpCnt (SysV variadic ABI: AL = number of XMM regs)
+            (call @x64.State.emit1 s 184)
+            (call @x64.State.emit4 s fpCnt)
+            ; call qword ptr [rip + rel32(GOT[extIdx])] (FF 15 rel32)
+            (let extSlot u32 (sub.wrap (load (addr ctx .ExtIdx [a])) 1))
+            (call @x64.State.emit1 s 255)
+            (call @x64.State.emit1 s 21)
+            (call @x64.State.addFixup s @x64.FixGot32 extSlot)
+            (let popBytes u32 (mul.wrap (add.wrap stCnt (if needPad (do (yield 1)) (do (yield 0)))) 8))
+            (if (> popBytes 0) (do
+              (call @x64.State.emit1 s 72)
+              (call @x64.State.emit1 s 129)
+              (call @x64.State.emit1 s 196)
+              (call @x64.State.emit4 s popBytes)))
+            (if (!= dst 0) (do
+              (if (or (= ty @ir.TyF32) (= ty @ir.TyF64)) (do
+                ; movq rax, xmm0 (66 48 0F 7E C0)
+                (call @x64.State.emit1 s 102)
+                (call @x64.State.emit1 s 72)
+                (call @x64.State.emit1 s 15)
+                (call @x64.State.emit1 s 126)
+                (call @x64.State.emit1 s 192)))
+              (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX))))
+          (do
         (let stackArgs u32 (if (> c 6) (do (yield (sub.wrap c 6))) (do (yield 0))))
         (let needPad bool (= (bit_and stackArgs 1) 1))
         (if needPad (do
@@ -908,7 +1008,7 @@
           (call @x64.State.emit1 s 196)
           (call @x64.State.emit4 s popBytes)))
         (if (!= dst 0) (do
-          (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))))
+          (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))))))
 
       ; OpClosureEnv: return R12 (base of 4096-byte Effect Handler Table)
       (if (= op @ir.OpClosureEnv) (do
@@ -1228,11 +1328,14 @@
         (if (!= dst 0) (do
           (call @x64.emitStoreSlot s (load (addr ctx .ValOff [dst])) @x64.RAX)))))
 
-      ; OpSyscall
+      ; OpSyscall: Linux x86-64 ABI (RAX=nr, RDI, RSI, RDX, R10, R8, R9)
       (if (= op @ir.OpSyscall) (do
         (if (> c 0) (do (call @x64.emitLoadSlot s @x64.RDI (load (addr ctx .ValOff [(load (addr m .Args [b]))])))))
         (if (> c 1) (do (call @x64.emitLoadSlot s @x64.RSI (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 1)]))])))))
         (if (> c 2) (do (call @x64.emitLoadSlot s @x64.RDX (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 2)]))])))))
+        (if (> c 3) (do (call @x64.emitLoadSlot s @x64.R10 (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 3)]))])))))
+        (if (> c 4) (do (call @x64.emitLoadSlot s @x64.R8 (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 4)]))])))))
+        (if (> c 5) (do (call @x64.emitLoadSlot s @x64.R9 (load (addr ctx .ValOff [(load (addr m .Args [(add.wrap b 5)]))])))))
         (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .ValOff [a])))
         (call @x64.State.emit1 s 15)
         (call @x64.State.emit1 s 5)
@@ -1271,7 +1374,7 @@
     (next (add.wrap gid 1)))
   (ret))
 
-(func @x64.patchAllFixups {:params [[s (ptr @x64.State)] [roVaddr u64]] :effects [State]}
+(func @x64.patchAllFixups {:params [[s (ptr @x64.State)] [roVaddr u64] [gotVaddr u64]] :effects [State]}
   (let fcnt u32 (load (addr s .FixupCount)))
   (loop [[i u32 0]]
     (if (>= i fcnt) (do (break)))
@@ -1294,6 +1397,14 @@
         (let shift u32 (mul.wrap b 8))
         (store (addr s .Code [(add.wrap off b)]) (convert.wrap (shr addr64 shift)))
         (next (add.wrap b 1)))))
+    (if (= kind @x64.FixGot32) (do
+      (let tgtVaddr u64 (add.wrap gotVaddr (mul.wrap (convert.wrap tgt) 8)))
+      (let nextRip u64 (add.wrap (add.wrap @x64.ELFBaseVaddr @x64.ELFCodeOff) (convert.wrap (add.wrap off 4))))
+      (let rel u32 (convert.wrap (sub.wrap tgtVaddr nextRip)))
+      (store (addr s .Code [off]) (convert.wrap rel))
+      (store (addr s .Code [(add.wrap off 1)]) (convert.wrap (shr rel 8)))
+      (store (addr s .Code [(add.wrap off 2)]) (convert.wrap (shr rel 16)))
+      (store (addr s .Code [(add.wrap off 3)]) (convert.wrap (shr rel 24)))))
     (next (add.wrap i 1)))
   (ret))
 
@@ -1302,7 +1413,7 @@
   (let roLen u32 (load (addr s .RoLen)))
   (let roOffInSeg u32 (call @ir.alignUp codeLen 16))
   (let roVaddr u64 (add.wrap (add.wrap @x64.ELFBaseVaddr @x64.ELFCodeOff) (convert.wrap roOffInSeg)))
-  (call @x64.patchAllFixups s roVaddr)
+  (call @x64.patchAllFixups s roVaddr 0)
 
   (let totalSize usize (add.wrap (convert.wrap @x64.ELFCodeOff) (convert.wrap (add.wrap roOffInSeg roLen))))
   (if (> totalSize (len out)) (do (ret 0)))
@@ -1364,6 +1475,272 @@
 
   (ret totalSize))
 
+; WriteDynamicELF64 emits a dynamic Linux x64 ELF64 executable with PT_INTERP, PT_DYNAMIC,
+; .dynstr, .dynsym, .hash, .rela.dyn (R_X86_64_GLOB_DAT + BIND_NOW), and .got.
+(func @x64.WriteDynamicELF64 {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let extCnt u32 (load (addr ctx .ExtCount)))
+  ; Collect unique shared libraries and build .dynstr
+  (let dynstr (slice u8) (new_slice 16384 16384))
+  (store (addr dynstr [0]) 0)
+  (let libStrIds (slice u32) (new_slice 64 64))
+  (let libDynOffs (slice u32) (new_slice 64 64))
+  (let symDynOffs (slice u32) (new_slice 256 256))
+  (let libCntBox (slice u32) (new_slice 2 2))
+  (store (addr libCntBox [0]) 0)
+  (store (addr libCntBox [1]) 1)
+  (loop [[ei u32 0]]
+    (if (>= ei extCnt) (do (break)))
+    (let fid u32 (load (addr ctx .ExtFuncId [ei])))
+    (let libId u32 (load (addr m .Funcs [fid] .ExtLibStr)))
+    (let symId u32 (load (addr m .Funcs [fid] .ExtSymStr)))
+    ; Deduplicate library by StrPool ID
+    (let lcnt u32 (load (addr libCntBox [0])))
+    (let dup bool
+      (loop [[li u32 0]]
+        (if (>= li lcnt) (do (break false)))
+        (if (= (load (addr libStrIds [(convert.wrap li)])) libId) (do (break true)))
+        (next (add.wrap li 1))))
+    (if (and (not dup) (< lcnt 64)) (do
+      (let lsl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) libId))
+      (let ln usize (len lsl))
+      (let dsPos u32 (load (addr libCntBox [1])))
+      (let dsPosU usize (convert.wrap dsPos))
+      (let ln32 u32 (convert.wrap ln))
+      (store (addr libStrIds [(convert.wrap lcnt)]) libId)
+      (store (addr libDynOffs [(convert.wrap lcnt)]) dsPos)
+      (store (addr libCntBox [0]) (add.wrap lcnt 1))
+      (loop [[k usize 0]]
+        (if (>= k ln) (do (break)))
+        (store (addr dynstr [(add.wrap dsPosU k)]) (load (addr lsl [k])))
+        (next (add.wrap k 1)))
+      (store (addr dynstr [(add.wrap dsPosU ln)]) 0)
+      (store (addr libCntBox [1]) (add.wrap dsPos (add.wrap ln32 1)))))
+    ; Append symbol name to .dynstr
+    (let ssl (slice u8) (call @ir.StrPool.Slice (addr m .Strings) symId))
+    (let sn usize (len ssl))
+    (let sPos u32 (load (addr libCntBox [1])))
+    (let sPosU usize (convert.wrap sPos))
+    (let sn32 u32 (convert.wrap sn))
+    (store (addr symDynOffs [(convert.wrap ei)]) sPos)
+    (loop [[k usize 0]]
+      (if (>= k sn) (do (break)))
+      (store (addr dynstr [(add.wrap sPosU k)]) (load (addr ssl [k])))
+      (next (add.wrap k 1)))
+    (store (addr dynstr [(add.wrap sPosU sn)]) 0)
+    (store (addr libCntBox [1]) (add.wrap sPos (add.wrap sn32 1)))
+    (next (add.wrap ei 1)))
+
+  (let libCnt u32 (load (addr libCntBox [0])))
+  (let dynstrLen u32 (load (addr libCntBox [1])))
+  (let codeLen u32 (load (addr s .CodeLen)))
+  (let roLen u32 (load (addr s .RoLen)))
+
+  ; Layout inside RX segment (starts at file offset 0, vaddr 0x400000)
+  (let codeStart u32 (convert.wrap @x64.ELFCodeOff))
+  (let roOff u32 (add.wrap codeStart (call @ir.alignUp codeLen 16)))
+  (let dynsymOff u32 (call @ir.alignUp (add.wrap roOff roLen) 8))
+  (let dynsymSz u32 (mul.wrap (add.wrap 1 extCnt) 24))
+  (let dynstrOff u32 (add.wrap dynsymOff dynsymSz))
+  (let hashOff u32 (call @ir.alignUp (add.wrap dynstrOff dynstrLen) 8))
+  (let hashSz u32 (mul.wrap (add.wrap 3 (add.wrap 1 extCnt)) 4))
+  (let relaOff u32 (call @ir.alignUp (add.wrap hashOff hashSz) 8))
+  (let relaSz u32 (mul.wrap extCnt 24))
+  (let rxEnd u32 (add.wrap relaOff relaSz))
+
+  ; Layout inside RW segment (page-aligned after RX)
+  (let rwOff u32 (call @ir.alignUp rxEnd 4096))
+  (let dynEntCnt u32 (add.wrap libCnt 12))
+  (let dynSz u32 (mul.wrap dynEntCnt 16))
+  (let gotOff u32 (call @ir.alignUp (add.wrap rwOff dynSz) 8))
+  (let gotSz u32 (mul.wrap extCnt 8))
+  (let rwEnd u32 (add.wrap gotOff gotSz))
+  (let rwSz u32 (sub.wrap rwEnd rwOff))
+  (let totalSize usize (convert.wrap rwEnd))
+  (if (> totalSize (len out)) (do (ret 0)))
+
+  (let roVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap roOff)))
+  (let dynsymVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap dynsymOff)))
+  (let dynstrVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap dynstrOff)))
+  (let hashVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap hashOff)))
+  (let relaVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap relaOff)))
+  (let rwVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap rwOff)))
+  (let gotVaddr u64 (add.wrap @x64.ELFBaseVaddr (convert.wrap gotOff)))
+
+  (call @x64.patchAllFixups s roVaddr gotVaddr)
+
+  ; Zero output buffer
+  (loop [[i usize 0]]
+    (if (>= i totalSize) (do (break)))
+    (store (addr out [i]) 0)
+    (next (add.wrap i 1)))
+
+  ; ELF64 Header (6 program headers)
+  (call @x64.put1 out 0 127)
+  (call @x64.put1 out 1 69)
+  (call @x64.put1 out 2 76)
+  (call @x64.put1 out 3 70)
+  (call @x64.put1 out 4 @x64.ElfClass64)
+  (call @x64.put1 out 5 @x64.ElfData2LSB)
+  (call @x64.put1 out 6 @x64.ElfVersion)
+  (call @x64.put2 out 16 @x64.ElfTypeExec)
+  (call @x64.put2 out 18 @x64.ElfMachineX64)
+  (call @x64.put4 out 20 1)
+  (call @x64.put8 out 24 (add.wrap @x64.ELFBaseVaddr @x64.ELFCodeOff))
+  (call @x64.put8 out 32 @x64.ElfEhdrSize)
+  (call @x64.put8 out 40 0)
+  (call @x64.put2 out 52 64)
+  (call @x64.put2 out 54 56)
+  (call @x64.put2 out 56 6)
+
+  ; Interp string at offset 400 (64 + 6*56 = 400): "/lib64/ld-linux-x86-64.so.2\0" (28 bytes)
+  (let interp str (text "/lib64/ld-linux-x86-64.so.2"))
+  (let interpSl (slice u8) (bytes_of interp))
+  (let interpLen usize (len interpSl))
+  (loop [[k usize 0]]
+    (if (>= k interpLen) (do (break)))
+    (store (addr out [(add.wrap 400 k)]) (load (addr interpSl [k])))
+    (next (add.wrap k 1)))
+  (store (addr out [(add.wrap 400 interpLen)]) 0)
+  (let interpFull u64 (add.wrap (convert.wrap interpLen) 1))
+
+  ; PHDR #0: PT_PHDR (type=6, PF_R, off=64, vaddr=0x400040, sz=336)
+  (call @x64.put4 out 64 6)
+  (call @x64.put4 out 68 @x64.PFR)
+  (call @x64.put8 out 72 64)
+  (call @x64.put8 out 80 (add.wrap @x64.ELFBaseVaddr 64))
+  (call @x64.put8 out 88 (add.wrap @x64.ELFBaseVaddr 64))
+  (call @x64.put8 out 96 336)
+  (call @x64.put8 out 104 336)
+  (call @x64.put8 out 112 8)
+
+  ; PHDR #1: PT_INTERP (type=3, PF_R, off=400, vaddr=0x400190)
+  (call @x64.put4 out 120 3)
+  (call @x64.put4 out 124 @x64.PFR)
+  (call @x64.put8 out 128 400)
+  (call @x64.put8 out 136 (add.wrap @x64.ELFBaseVaddr 400))
+  (call @x64.put8 out 144 (add.wrap @x64.ELFBaseVaddr 400))
+  (call @x64.put8 out 152 interpFull)
+  (call @x64.put8 out 160 interpFull)
+  (call @x64.put8 out 168 1)
+
+  ; PHDR #2: PT_LOAD RX (off=0, vaddr=0x400000, sz=rxEnd)
+  (call @x64.put4 out 176 @x64.PTLoad)
+  (call @x64.put4 out 180 (bit_or @x64.PFR @x64.PFX))
+  (call @x64.put8 out 184 0)
+  (call @x64.put8 out 192 @x64.ELFBaseVaddr)
+  (call @x64.put8 out 200 @x64.ELFBaseVaddr)
+  (call @x64.put8 out 208 (convert.wrap rxEnd))
+  (call @x64.put8 out 216 (convert.wrap rxEnd))
+  (call @x64.put8 out 224 @x64.PageSize)
+
+  ; PHDR #3: PT_LOAD RW (off=rwOff, vaddr=rwVaddr, sz=rwSz)
+  (call @x64.put4 out 232 @x64.PTLoad)
+  (call @x64.put4 out 236 (bit_or @x64.PFR @x64.PFW))
+  (call @x64.put8 out 240 (convert.wrap rwOff))
+  (call @x64.put8 out 248 rwVaddr)
+  (call @x64.put8 out 256 rwVaddr)
+  (call @x64.put8 out 264 (convert.wrap rwSz))
+  (call @x64.put8 out 272 (convert.wrap rwSz))
+  (call @x64.put8 out 280 @x64.PageSize)
+
+  ; PHDR #4: PT_DYNAMIC (type=2, PF_R|PF_W, off=rwOff, vaddr=rwVaddr, sz=dynSz)
+  (call @x64.put4 out 288 2)
+  (call @x64.put4 out 292 (bit_or @x64.PFR @x64.PFW))
+  (call @x64.put8 out 296 (convert.wrap rwOff))
+  (call @x64.put8 out 304 rwVaddr)
+  (call @x64.put8 out 312 rwVaddr)
+  (call @x64.put8 out 320 (convert.wrap dynSz))
+  (call @x64.put8 out 328 (convert.wrap dynSz))
+  (call @x64.put8 out 336 8)
+
+  ; PHDR #5: PT_GNU_STACK (PF_R | PF_W)
+  (call @x64.put4 out 344 @x64.PTGnuStack)
+  (call @x64.put4 out 348 (bit_or @x64.PFR @x64.PFW))
+  (call @x64.put8 out 392 16)
+
+  ; Copy .text
+  (let cs usize (convert.wrap codeStart))
+  (loop [[i u32 0]]
+    (if (>= i codeLen) (do (break)))
+    (store (addr out [(add.wrap cs (convert.wrap i))]) (load (addr s .Code [i])))
+    (next (add.wrap i 1)))
+
+  ; Copy .rodata
+  (let rs usize (convert.wrap roOff))
+  (loop [[i u32 0]]
+    (if (>= i roLen) (do (break)))
+    (store (addr out [(add.wrap rs (convert.wrap i))]) (load (addr s .RoBuf [i])))
+    (next (add.wrap i 1)))
+
+  ; Emit .dynsym (entry 0 is NULL; entries 1..extCnt are STB_GLOBAL | STT_FUNC = 0x12)
+  (let symBase usize (convert.wrap dynsymOff))
+  (loop [[ei u32 0]]
+    (if (>= ei extCnt) (do (break)))
+    (let e1 usize (convert.wrap (add.wrap ei 1)))
+    (let eo usize (add.wrap symBase (mul.wrap e1 24)))
+    (call @x64.put4 out eo (load (addr symDynOffs [(convert.wrap ei)])))
+    (call @x64.put1 out (add.wrap eo 4) 18)
+    (next (add.wrap ei 1)))
+
+  ; Copy .dynstr
+  (let strBase usize (convert.wrap dynstrOff))
+  (loop [[i u32 0]]
+    (if (>= i dynstrLen) (do (break)))
+    (store (addr out [(add.wrap strBase (convert.wrap i))]) (load (addr dynstr [(convert.wrap i)])))
+    (next (add.wrap i 1)))
+
+  ; Emit .hash (nbucket=1, nchain=1+extCnt)
+  (let hBase usize (convert.wrap hashOff))
+  (call @x64.put4 out hBase 1)
+  (call @x64.put4 out (add.wrap hBase 4) (add.wrap 1 extCnt))
+
+  ; Emit .rela.dyn (R_X86_64_GLOB_DAT = 6, r_offset = gotVaddr + ei*8, r_info = ((1+ei)<<32)|6)
+  (let rBase usize (convert.wrap relaOff))
+  (loop [[ei u32 0]]
+    (if (>= ei extCnt) (do (break)))
+    (let eU usize (convert.wrap ei))
+    (let eo usize (add.wrap rBase (mul.wrap eU 24)))
+    (let e64 u64 (convert.wrap ei))
+    (call @x64.put8 out eo (add.wrap gotVaddr (mul.wrap e64 8)))
+    (let e164 u64 (convert.wrap (add.wrap ei 1)))
+    (let rinfo u64 (bit_or (shl e164 32) 6))
+    (call @x64.put8 out (add.wrap eo 8) rinfo)
+    (call @x64.put8 out (add.wrap eo 16) 0)
+    (next (add.wrap ei 1)))
+
+  ; Emit .dynamic at rwOff
+  (let dPos usize
+    (loop [[li u32 0] [p usize (convert.wrap rwOff)]]
+      (if (>= li libCnt) (do (break p)))
+      (call @x64.put8 out p 1)
+      (call @x64.put8 out (add.wrap p 8) (convert.wrap (load (addr libDynOffs [(convert.wrap li)]))))
+      (next (add.wrap li 1) (add.wrap p 16))))
+  ; DT_HASH=4, DT_STRTAB=5, DT_SYMTAB=6, DT_RELA=7, DT_RELASZ=8, DT_RELAENT=9, DT_STRSZ=10, DT_SYMENT=11, DT_BIND_NOW=24, DT_FLAGS=30(8), DT_NULL=0
+  (call @x64.put8 out dPos 4)
+  (call @x64.put8 out (add.wrap dPos 8) hashVaddr)
+  (call @x64.put8 out (add.wrap dPos 16) 5)
+  (call @x64.put8 out (add.wrap dPos 24) dynstrVaddr)
+  (call @x64.put8 out (add.wrap dPos 32) 6)
+  (call @x64.put8 out (add.wrap dPos 40) dynsymVaddr)
+  (call @x64.put8 out (add.wrap dPos 48) 7)
+  (call @x64.put8 out (add.wrap dPos 56) relaVaddr)
+  (call @x64.put8 out (add.wrap dPos 64) 8)
+  (call @x64.put8 out (add.wrap dPos 72) (convert.wrap relaSz))
+  (call @x64.put8 out (add.wrap dPos 80) 9)
+  (call @x64.put8 out (add.wrap dPos 88) 24)
+  (call @x64.put8 out (add.wrap dPos 96) 10)
+  (call @x64.put8 out (add.wrap dPos 104) (convert.wrap dynstrLen))
+  (call @x64.put8 out (add.wrap dPos 112) 11)
+  (call @x64.put8 out (add.wrap dPos 120) 24)
+  (call @x64.put8 out (add.wrap dPos 128) 24)
+  (call @x64.put8 out (add.wrap dPos 136) 0)
+  (call @x64.put8 out (add.wrap dPos 144) 30)
+  (call @x64.put8 out (add.wrap dPos 152) 8)
+  (call @x64.put8 out (add.wrap dPos 160) 0)
+  (call @x64.put8 out (add.wrap dPos 168) 0)
+
+  (ret totalSize))
+
 (func @x64.HasMainFunc {:params [[m (ptr @ir.Module)]] :ret bool :effects [State]}
   (let fcnt u32 (load (addr m .FuncCount)))
   (let sMain str (text "main"))
@@ -1402,9 +1779,16 @@
   (if (= fcnt 0) (do (ret 0)))
   (call @x64.emitGlobalsToRodata s ctx m)
 
+  (store (addr ctx .ExtCount) 0)
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (store (addr ctx .FuncLbl [f]) (call @x64.State.NewLabel s))
+    (if (load (addr m .Funcs [f] .IsExtern)) (do
+      (let ec u32 (load (addr ctx .ExtCount)))
+      (if (< ec 256) (do
+        (store (addr ctx .ExtIdx [f]) (add.wrap ec 1))
+        (store (addr ctx .ExtFuncId [ec]) f)
+        (store (addr ctx .ExtCount) (add.wrap ec 1))))))
     (next (add.wrap f 1)))
 
   ; _start: init 64 MiB mmap heap in R15, call entryFunc, SYS_exit(rax)
@@ -1435,9 +1819,12 @@
 
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
-    (call @x64.lowerFunc s ctx m f)
+    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
+      (call @x64.lowerFunc s ctx m f)))
     (next (add.wrap f 1)))
 
+  (if (> (load (addr ctx .ExtCount)) 0) (do
+    (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
   (ret (call @x64.WriteELF64 s outELF)))
 
 ; CompileTestModule compiles all test.* functions in m into a runnable Linux x64 ELF64
@@ -1450,9 +1837,16 @@
   (if (= fcnt 0) (do (ret 0)))
   (call @x64.emitGlobalsToRodata s ctx m)
 
+  (store (addr ctx .ExtCount) 0)
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (store (addr ctx .FuncLbl [f]) (call @x64.State.NewLabel s))
+    (if (load (addr m .Funcs [f] .IsExtern)) (do
+      (let ec u32 (load (addr ctx .ExtCount)))
+      (if (< ec 256) (do
+        (store (addr ctx .ExtIdx [f]) (add.wrap ec 1))
+        (store (addr ctx .ExtFuncId [ec]) f)
+        (store (addr ctx .ExtCount) (add.wrap ec 1))))))
     (next (add.wrap f 1)))
 
   (let dotStr str (text "."))
@@ -1541,7 +1935,10 @@
 
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
-    (call @x64.lowerFunc s ctx m f)
+    (if (not (load (addr m .Funcs [f] .IsExtern))) (do
+      (call @x64.lowerFunc s ctx m f)))
     (next (add.wrap f 1)))
 
+  (if (> (load (addr ctx .ExtCount)) 0) (do
+    (ret (call @x64.WriteDynamicELF64 s ctx m outELF))))
   (ret (call @x64.WriteELF64 s outELF)))

@@ -1,0 +1,69 @@
+; End-to-end tests for Stage T1:
+; 1) General Linux (syscall ...) via fmir/std/linux/syscall.fms
+; 2) Dynamic Linux x64 ELF64 + SysV C ABI extern calls to libc.so.6 (strlen, memcmp, qsort + callback)
+; 3) Float SysV C ABI (XMM0 in/out) via libm.so.6 (sqrt)
+
+(extern @libc.strlen {:lib "libc.so.6" :sym "strlen" :params [[s (ptr u8)]] :ret usize :effects [Unsafe]})
+(extern @libc.memcmp {:lib "libc.so.6" :sym "memcmp" :params [[a (ptr u8)] [b (ptr u8)] [n usize]] :ret i32 :effects [Unsafe]})
+(extern @libc.qsort  {:lib "libc.so.6" :sym "qsort"  :params [[base (ptr u8)] [nmemb usize] [size usize] [cmp u64]] :effects [State Unsafe]})
+(extern @libm.sqrt   {:lib "libm.so.6" :sym "sqrt"   :params [[x f64]] :ret f64 :effects [Unsafe]})
+
+; 1) General (syscall ...) via fmir/std/linux/syscall.fms: clock_gettime(CLOCK_MONOTONIC) + write
+(func @test.dyn.LinuxSyscall {:ret u8 :effects [Alloc State Unsafe]}
+  (let ts (ptr @linux.Timespec) (new))
+  (let rc i64 (call @linux.clock_gettime @linux.CLOCK_MONOTONIC ts))
+  (if (!= rc 0) (do (ret 1)))
+  (let sec i64 (load (addr ts .Sec)))
+  (let nsec i64 (load (addr ts .Nsec)))
+  (if (and (= sec 0) (= nsec 0)) (do (ret 2)))
+  (let empty (ptr u8) (cstr ""))
+  (let wr i64 (call @linux.write 1 empty 0))
+  (if (!= wr 0) (do (ret 3)))
+  (ret 0))
+
+; C ABI comparator callback for qsort: int cmp(const void *a, const void *b)
+(func @dyn.cmpU64 {:params [[pa (ptr u64)] [pb (ptr u64)]] :ret i32 :effects [State]}
+  (let a u64 (load pa))
+  (let b u64 (load pb))
+  (if (< a b) (do (ret (sub.wrap 0 1))))
+  (if (> a b) (do (ret 1)))
+  (ret 0))
+
+; 2) Dynamic ELF64 + libc.so.6: strlen, memcmp, and qsort with .fms C callback!
+(func @test.dyn.LibcAndQsortCallback {:ret u8 :effects [Alloc State Unsafe]}
+  (let s (ptr u8) (cstr "hello"))
+  (let n usize (call @libc.strlen s))
+  (if (!= n 5) (do (ret 1)))
+  (let a (ptr u8) (cstr "abc"))
+  (let b (ptr u8) (cstr "abc"))
+  (let c (ptr u8) (cstr "abd"))
+  (if (!= (call @libc.memcmp a b 3) 0) (do (ret 2)))
+  (if (= (call @libc.memcmp a c 3) 0) (do (ret 3)))
+  ; Sort [30, 10, 20] -> [10, 20, 30] via libc qsort + (func_addr @dyn.cmpU64)
+  (let arr (ptr (array u64 3)) (new))
+  (store (addr arr [0]) 30)
+  (store (addr arr [1]) 10)
+  (store (addr arr [2]) 20)
+  (let base (ptr u8) (unsafe_ptr (unsafe_addr arr)))
+  (let cmpFn u64 (func_addr @dyn.cmpU64))
+  (call @libc.qsort base 3 8 cmpFn)
+  (if (!= (load (addr arr [0])) 10) (do (ret 4)))
+  (if (!= (load (addr arr [1])) 20) (do (ret 5)))
+  (if (!= (load (addr arr [2])) 30) (do (ret 6)))
+  (ret 0))
+
+; 3) SysV AMD64 Float C ABI (XMM0 in/out) via libm.so.6 sqrt
+(func @test.dyn.LibmSqrtFloatABI {:ret u8 :effects [Unsafe]}
+  ; 9.0 = 0x4022000000000000 = 4621256167635550208
+  ; 3.0 = 0x4008000000000000 = 4613937818241073152
+  (let f9 f64 (reinterpret (const 4621256167635550208)))
+  (let r3 f64 (call @libm.sqrt f9))
+  (let b3 u64 (reinterpret r3))
+  (if (!= b3 4613937818241073152) (do (ret 1)))
+  ; 25.0 = 0x4039000000000000 = 4627730092099895296
+  ; 5.0  = 0x4014000000000000 = 4617315517961601024
+  (let f25 f64 (reinterpret (const 4627730092099895296)))
+  (let r5 f64 (call @libm.sqrt f25))
+  (let b5 u64 (reinterpret r5))
+  (if (!= b5 4617315517961601024) (do (ret 2)))
+  (ret 0))
