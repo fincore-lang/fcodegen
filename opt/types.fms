@@ -106,3 +106,16 @@
   [InstClass (array u32 @opt.EGMaxInsts)]
   [InstCount u32]))
 
+; Interprocedural Andersen Points-To & Escape Analysis state.
+(const @opt.AndMaxParams u32 16)
+(const @opt.AndCapEntries usize 65536) ; MaxFuncs (4096) * 16
+(const @opt.AndMaxFuncStack u32 16384) ; Max promoted stack bytes per function (safe for 64 KiB fibers)
+(const @opt.AndMaxAllocBytes u32 4096) ; Max bytes for a single promoted allocation
+(const @opt.AndMaxFixIters u32 8)
+
+(type @opt.AndersenState (struct
+  [ParamCaptures (array bool @opt.AndCapEntries)]
+  [Taint (array u32 @ir.MaxVals)]
+  [Stamp u32]
+  [PromotedCount u32]))
+

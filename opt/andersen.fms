@@ -1,0 +1,291 @@
+; Interprocedural Andersen Points-To & Escape Analysis -> Stack Promotion.
+; Computes NoCapture(fn, paramIdx) via interprocedural fixpoint, then classifies
+; every OpAlloca / OpAllocLinear with AllocSite.Flags (AFEscapesRet / AFEscapesGlob /
+; AFEscapesParam / AFEscapesFiber / AFStackPromo) and promotes non-escaping,
+; bounded-size, non-loop allocations directly onto the function's [rbp - off] stack frame.
+
+(func @opt.andIsTainted {:params [[as (ptr @opt.AndersenState)] [v u32] [stamp u32]] :ret bool :effects [State]}
+  (if (= v 0) (do (ret false)))
+  (let vi usize (convert.wrap v))
+  (if (>= vi @ir.MaxVals) (do (ret false)))
+  (ret (= (load (addr as .Taint [vi])) stamp)))
+
+(func @opt.andMarkTaint {:params [[as (ptr @opt.AndersenState)] [v u32] [stamp u32]] :ret bool :effects [State]}
+  (if (= v 0) (do (ret false)))
+  (let vi usize (convert.wrap v))
+  (if (>= vi @ir.MaxVals) (do (ret false)))
+  (if (= (load (addr as .Taint [vi])) stamp) (do (ret false)))
+  (store (addr as .Taint [vi]) stamp)
+  (ret true))
+
+(func @opt.andParamCaptures {:params [[as (ptr @opt.AndersenState)] [fid u32] [pi u32]] :ret bool :effects [State]}
+  (if (or (>= (convert.wrap fid) @ir.MaxFuncs) (>= pi @opt.AndMaxParams)) (do (ret true)))
+  (let idx usize (convert.wrap (add.wrap (mul.wrap fid @opt.AndMaxParams) pi)))
+  (ret (load (addr as .ParamCaptures [idx]))))
+
+(func @opt.andSetParamCaptures {:params [[as (ptr @opt.AndersenState)] [fid u32] [pi u32] [val bool]] :effects [State]}
+  (if (or (>= (convert.wrap fid) @ir.MaxFuncs) (>= pi @opt.AndMaxParams)) (do (ret)))
+  (let idx usize (convert.wrap (add.wrap (mul.wrap fid @opt.AndMaxParams) pi)))
+  (store (addr as .ParamCaptures [idx]) val)
+  (ret))
+
+; Analyze points-to flow and escape flags for a single root value `rootVal` inside function `fn`.
+; Returns bitmask of AFEscapesRet | AFEscapesGlob | AFEscapesParam | AFEscapesFiber.
+(func @opt.andAnalyzeRoot {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)] [fn @ir.Func] [rootVal u32]] :ret u16 :effects [State]}
+  (if (= rootVal 0) (do (ret 0)))
+  (let stamp u32 (add.wrap (load (addr as .Stamp)) 1))
+  (store (addr as .Stamp) stamp)
+  (let _ bool (call @opt.andMarkTaint as rootVal stamp))
+
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let argCnt u32 (load (addr m .ArgCount)))
+
+  ; 1. Propagate points-to / alias set through pure pointer-deriving ops (bounded 4 rounds)
+  (loop [[round u32 0]]
+    (if (>= round 4) (do (break)))
+    (let changed bool
+      (loop [[rel u32 0] [ii u32 0] [ch bool false]]
+        (if (>= rel bc) (do (break ch)))
+        (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+        (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 ch)))
+        (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+        (let op u8 (field ins .Op))
+        (let dst u32 (field ins .Dst))
+        (let a u32 (field ins .A))
+        (let b u32 (field ins .B))
+        (let c u32 (field ins .C))
+        (let nx u32 (add.wrap ii 1))
+        (if (= dst 0) (do (next rel nx ch)))
+        (let deriveA bool (or (= op @ir.OpCopy) (or (= op @ir.OpFieldAddr) (or (= op @ir.OpIndexAddr) (or (= op @ir.OpFatMake) (or (= op @ir.OpFatData) (= op @ir.OpCast)))))))
+        (if (and deriveA (call @opt.andIsTainted as a stamp)) (do
+          (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))
+        (if (and (= op @ir.OpSelect) (or (call @opt.andIsTainted as b stamp) (call @opt.andIsTainted as c stamp))) (do
+          (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))
+        ; Conservative pointer arithmetic: BinAdd/BinSub on a tainted pointer (e.g. ptr + offset)
+        (if (and (= op @ir.OpBinary) (or (= (field ins .Aux) @ir.BinAdd) (= (field ins .Aux) @ir.BinSub))) (do
+          (if (or (call @opt.andIsTainted as a stamp) (call @opt.andIsTainted as b stamp)) (do
+            (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))))
+        (next rel nx ch)))
+    (if (not changed) (do (break)))
+    (next (add.wrap round 1)))
+
+  ; 2. Inspect all uses of tainted values in fn to determine escape flags
+  (let flags u16
+    (loop [[rel u32 0] [ii u32 0] [fl u16 0]]
+      (if (>= rel bc) (do (break fl)))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+      (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 fl)))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+      (let op u8 (field ins .Op))
+      (let aux u8 (field ins .Aux))
+      (let a u32 (field ins .A))
+      (let b u32 (field ins .B))
+      (let c u32 (field ins .C))
+      (let nx u32 (add.wrap ii 1))
+
+      ; Return escapes
+      (if (= op @ir.OpReturn) (do
+        (if (and (= aux 1) (call @opt.andIsTainted as a stamp)) (do
+          (next rel nx (bit_or fl @ir.AFEscapesRet))))
+        (if (>= aux 2) (do
+          (let retEsc bool
+            (loop [[k u32 0]]
+              (if (or (>= k b) (>= (add.wrap a k) argCnt)) (do (break false)))
+              (let av u32 (load (addr m .Args [(convert.wrap (add.wrap a k))])))
+              (if (call @opt.andIsTainted as av stamp) (do (break true)))
+              (next (add.wrap k 1))))
+          (if retEsc (do (next rel nx (bit_or fl @ir.AFEscapesRet))))))
+        (next rel nx fl)))
+
+      ; Store of a tainted value (b) into memory (a) escapes (writing INTO a tainted alloc via a does NOT escape)
+      (if (= op @ir.OpStore) (do
+        (if (call @opt.andIsTainted as b stamp) (do
+          (next rel nx (bit_or fl @ir.AFEscapesGlob))))
+        (next rel nx fl)))
+
+      ; Direct call: check interprocedural NoCapture(callee, argIdx)
+      (if (= op @ir.OpCall) (do
+        (let callee u32 a)
+        (let callEsc bool
+          (loop [[k u32 0]]
+            (if (or (>= k c) (>= (add.wrap b k) argCnt)) (do (break false)))
+            (let av u32 (load (addr m .Args [(convert.wrap (add.wrap b k))])))
+            (if (call @opt.andIsTainted as av stamp) (do
+              (if (call @opt.andParamCaptures as callee k) (do (break true)))))
+            (next (add.wrap k 1))))
+        (if callEsc (do (next rel nx (bit_or fl @ir.AFEscapesParam))))
+        (next rel nx fl)))
+
+      ; Indirect calls, continuations, setjmp/longjmp -> conservative fiber/indirect escape
+      (if (or (= op @ir.OpCallIndirect) (or (= op @ir.OpContStart) (or (= op @ir.OpContYield) (or (= op @ir.OpContResume) (or (= op @ir.OpSetJmp) (= op @ir.OpLongJmp)))))) (do
+        (let hitA bool (call @opt.andIsTainted as a stamp))
+        (let hitB bool (and (!= op @ir.OpCallIndirect) (call @opt.andIsTainted as b stamp)))
+        (let hitArgs bool
+          (if (= op @ir.OpCallIndirect)
+            (do
+              (let ha bool
+                (loop [[k u32 0]]
+                  (if (or (>= k c) (>= (add.wrap b k) argCnt)) (do (break false)))
+                  (let av u32 (load (addr m .Args [(convert.wrap (add.wrap b k))])))
+                  (if (call @opt.andIsTainted as av stamp) (do (break true)))
+                  (next (add.wrap k 1))))
+              (yield ha))
+            (do (yield false))))
+        (if (or hitA (or hitB hitArgs)) (do
+          (next rel nx (bit_or fl @ir.AFEscapesFiber))))
+        (next rel nx fl)))
+
+      ; Synchronous kernel syscall (OpSyscall): kernel reads/writes synchronously and never retains stack ptrs
+      (if (= op @ir.OpSyscall) (do (next rel nx fl)))
+
+      ; Safe non-escaping pointer uses: Load, ZeroInit, MemCopy, Copy, FieldAddr, IndexAddr, FatMake, FatData, FatMeta, Cast, Select, Cmp, Binary, Unary, Assert, Assume, CondBr, Switch, Dealloc, Release
+      (next rel nx fl)))
+  (ret flags))
+
+; Compute interprocedural NoCapture(fn, paramIdx) fixpoint across all functions in m.
+; Records iteration count in m.AndersenIters.
+(func @opt.RunAndersen {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)]] :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  ; Initialize: extern functions conservatively capture all params; internal functions start optimistic (false)
+  (loop [[f u32 0]]
+    (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break)))
+    (let isExt bool (load (addr m .Funcs [(convert.wrap f)] .IsExtern)))
+    (loop [[pi u32 0]]
+      (if (>= pi @opt.AndMaxParams) (do (break)))
+      (call @opt.andSetParamCaptures as f pi isExt)
+      (next (add.wrap pi 1)))
+    (next (add.wrap f 1)))
+
+  ; Interprocedural fixpoint iteration
+  (let iters u32
+    (loop [[it u32 0]]
+      (if (>= it @opt.AndMaxFixIters) (do (break it)))
+      (let changed bool
+        (loop [[f u32 0] [ch bool false]]
+          (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break ch)))
+          (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+          (if (or (field fn .IsExtern) (= (field fn .BlockCount) 0)) (do (next (add.wrap f 1) ch)))
+          (let pCnt u32 (field fn .ParamCount))
+          (let pLim u32 (if (> pCnt @opt.AndMaxParams) (do (yield @opt.AndMaxParams)) (do (yield pCnt))))
+          (let fCh bool
+            (loop [[pi u32 0] [c2 bool ch]]
+              (if (>= pi pLim) (do (break c2)))
+              (if (call @opt.andParamCaptures as f pi) (do (next (add.wrap pi 1) c2)))
+              (let pv u32 (call @ir.Module.FuncParamVal m f pi))
+              (let esc u16 (call @opt.andAnalyzeRoot m as fn pv))
+              (if (!= esc 0) (do
+                (call @opt.andSetParamCaptures as f pi true)
+                (next (add.wrap pi 1) true)))
+              (next (add.wrap pi 1) c2)))
+          (next (add.wrap f 1) fCh)))
+      (let nextIt u32 (add.wrap it 1))
+      (if (not changed) (do (break nextIt)))
+      (next nextIt)))
+  (store (addr m .AndersenIters) iters)
+  (ret))
+
+; Promote non-escaping, bounded-size, non-loop OpAlloca / OpAllocLinear allocations onto the stack.
+; Populates m.Allocs[] with escape/promotion flags and marks promoted OpAlloca instructions with
+; Aux = 1 and C = totalBytes (for direct [rbp - off] allocation in x64/lower.fms).
+(func @opt.PromoteStackAllocs {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [as (ptr @opt.AndersenState)]] :ret u32 :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let maxAllocs u32 (convert.wrap @ir.MaxAllocs))
+  (store (addr m .AllocCount) 0)
+
+  (let promoted u32
+    (loop [[f u32 0] [tot u32 0]]
+      (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break tot)))
+      (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+      (if (or (field fn .IsExtern) (= (field fn .BlockCount) 0)) (do (next (add.wrap f 1) tot)))
+      (let bs u32 (field fn .BlockStart))
+      (let bc u32 (field fn .BlockCount))
+
+      ; Check if function has setjmp/longjmp/cont_yield (conservatively disable stack promo in such funcs)
+      (let hasHazard bool
+        (loop [[rel u32 0] [ii u32 0]]
+          (if (>= rel bc) (do (break false)))
+          (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+          (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0)))
+          (let op u8 (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))] .Op)))
+          (if (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (= op @ir.OpContYield))) (do (break true)))
+          (next rel (add.wrap ii 1))))
+
+      (let fProm u32
+        (loop [[rel u32 0] [ii u32 0] [fp u32 0] [stackUsed u32 0]]
+          (if (>= rel bc) (do (break fp)))
+          (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+          (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 fp stackUsed)))
+          (let idx u32 (add.wrap (field blk .InstStart) ii))
+          (let nx u32 (add.wrap ii 1))
+          (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+          (let op u8 (field ins .Op))
+          (let dst u32 (field ins .Dst))
+          (let isAlloca bool (and (= op @ir.OpAlloca) (= (field ins .Aux) 0)))
+          (let isLinear bool (= op @ir.OpAllocLinear))
+          (if (or (= dst 0) (not (or isAlloca isLinear))) (do (next rel nx fp stackUsed)))
+
+          ; Compute constant byte size if statically known
+          (let ty u32 (field ins .TypeID))
+          (let b u32 (field ins .B))
+          (let bytes u32
+            (if isAlloca
+              (do
+                (let elemSz0 u32 (call @ir.TypeTable.SizeOf types ty))
+                (let elemSz u32 (if (= elemSz0 0) (do (yield 8)) (do (yield elemSz0))))
+                (if (= b 0)
+                  (do (yield elemSz))
+                  (do
+                    (let bi usize (convert.wrap b))
+                    (if (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi])))
+                      (do
+                        (let cnt64 i64 (load (addr st .ConstVal [bi])))
+                        (if (and (> cnt64 0) (<= cnt64 4096))
+                          (do
+                            (let c32 u32 (convert.wrap cnt64))
+                            (yield (mul.wrap elemSz c32)))
+                          (do (yield 0))))
+                      (do (yield 0))))))
+              (do
+                (let bi usize (convert.wrap b))
+                (if (and (!= b 0) (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi]))))
+                  (do
+                    (let sz64 i64 (load (addr st .ConstVal [bi])))
+                    (if (and (> sz64 0) (<= sz64 4096)) (do (yield (convert.wrap sz64))) (do (yield 0))))
+                  (do (yield 0))))))
+
+          ; Run Andersen escape analysis on dst
+          (let escFlags u16 (call @opt.andAnalyzeRoot m as fn dst))
+          (let alignedSz u32 (call @ir.alignUp (if (< bytes 8) (do (yield 8)) (do (yield bytes))) 8))
+          (let canPromo0 bool (and (= escFlags 0) (and (not hasHazard) (and (> bytes 0) (and (<= bytes @opt.AndMaxAllocBytes) (<= (add.wrap stackUsed alignedSz) @opt.AndMaxFuncStack))))))
+          (let canPromo bool
+            (if canPromo0
+              (do
+                (let stamp u32 (call @opt.OptState.nextStamp st))
+                (yield (not (call @opt.blockCanReachSelf m fn rel st stamp))))
+              (do (yield false))))
+
+          (let finalFlags u16 (if canPromo (do (yield (bit_or escFlags @ir.AFStackPromo))) (do (yield escFlags))))
+          (let tier u8 (if canPromo (do (yield @ir.Tier0Stack)) (do (yield @ir.Tier1Region))))
+
+          ; Record AllocSite in m.Allocs[]
+          (let ac u32 (load (addr m .AllocCount)))
+          (if (< ac maxAllocs) (do
+            (store (addr m .Allocs [(convert.wrap ac)]) (make f idx ty bytes finalFlags tier 0))
+            (store (addr m .AllocCount) (add.wrap ac 1))))
+
+          (if canPromo (do
+            (let oldFile u16 (field ins .File))
+            (let oldLine u32 (field ins .Line))
+            (let oldPf u32 (field ins .ProofFlags))
+            (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpAlloca 1 oldFile dst ty 0 0 bytes oldPf oldLine))
+            (call @ir.Module.RecordLineage m f idx @ir.PassAndersen 0 false @ir.PFPure)
+            (next rel nx (add.wrap fp 1) (add.wrap stackUsed alignedSz))))
+
+          (next rel nx fp stackUsed)))
+
+      (next (add.wrap f 1) (add.wrap tot fProm))))
+
+  (store (addr as .PromotedCount) promoted)
+  (ret promoted))

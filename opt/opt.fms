@@ -883,6 +883,14 @@
     (let changed bool (or (or (or (ne elided 0) (ne copies 0)) (ne folded 0)) (or (or (ne rewrites 0) (ne allocs 0)) (ne dead 0))))
     (if (not changed) (do (break no)))
     (next (add.wrap round 1))))
+  ; 6. Interprocedural Andersen Points-To / Escape Analysis -> Stack Promotion.
+  (let curSteps u32 (load (addr st .Steps)))
+  (if (or (eq limit 0) (ult curSteps limit)) (do
+    (let as (ptr @opt.AndersenState) (new))
+    (call @opt.RunAndersen m as)
+    (let promo u32 (call @opt.PromoteStackAllocs m st as))
+    (if (ne promo 0) (do
+      (let _ bool (call @opt.OptState.step st m @ir.PassAndersen @ir.ProofRewrite promo limit))))))
   (let plain bool (load (addr st .Plain)))
   (let v8 bool (load (addr st .Recorded)))
   (if (not (or v8 plain)) (do
