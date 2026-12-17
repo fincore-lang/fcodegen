@@ -6,31 +6,24 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  selfhost:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Checkout FinCore compiler
+      - name: Checkout fcodegen
         uses: actions/checkout@v4
         with:
-          repository: fincore-lang/fincore
-          path: .fincore
-      - name: Build FinCore compiler
+          path: fcodegen
+      - name: Checkout sibling repos
         run: |
-          make -C .fincore finc
-          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
-      - name: Fetch deps, test all 8 backends, and execute live native ELF64 binaries
+          git clone --depth 1 https://github.com/fincore-lang/fmir.git fmir
+          git clone --depth 1 https://github.com/fincore-lang/fsolve.git fsolve
+          git clone --depth 1 https://github.com/fincore-lang/ecosystem.git ecosystem
+      - name: Setup Zig 0.17.1 (bootstrap seed)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build fms2zig seed and run self-host + K1 fixed-point suite
         run: |
           set -euo pipefail
-          finc version
-          finc get
-          FINC=finc make all
-          ./bin/fcodegen emit-x64-parity /tmp/fc_parity
-          chmod +x /tmp/fc_parity
-          set +e; /tmp/fc_parity; rc=$?; set -e; test "$rc" -eq 50
-          ./bin/fcodegen emit-x64-rt /tmp/fc_rt
-          chmod +x /tmp/fc_rt
-          set +e; /tmp/fc_rt; rc=$?; set -e; test "$rc" -eq 58
-          ./bin/fcodegen emit-x64-map-fmt /tmp/fc_map
-          chmod +x /tmp/fc_map
-          test "$(/tmp/fc_map)" = "map[7]=42 del[9]=0"
+          ZIG=zig make -C fmir build
+          FINCORE_WORKSPACE="$PWD" python3 ecosystem/selfhost/check.py
