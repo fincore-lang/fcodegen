@@ -52,6 +52,15 @@
         (do (if (call @x64.HasMainFunc m)
           (do (yield (call @x64.CompileModuleCtx m out ctx)))
           (do (yield (call @x64.CompileTestModuleCtx m out ctx)))))))))
+  (let rc u8 (if (= elfLen 0) (do (yield 4)) (do (yield 0))))
+  (call @k1a.planMemory g m ctx rc)
+  (if (call @mem.refused (load (addr ctx .Memory .Reason))) (do
+    (call @k1a.memHeader g m ctx)
+    (call @k1a.diag (text "\n"))
+    (ret 7)))
   (if (= elfLen 0) (do (ret 4)))
+  (if (not (call @mem.applyArena ctx out elfLen)) (do
+    (call @k1a.diag (text "K1: invalid arena fixup at Linux bootstrap\n"))
+    (ret 7)))
   (call @k1a.writeAll 1 (slice out 0 elfLen elfLen))
   (ret 0))

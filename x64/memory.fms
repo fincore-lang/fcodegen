@@ -7,8 +7,10 @@
 (const @mem.Unsafe u8 12)
 (const @mem.Input u8 13)
 (const @mem.Link u8 14)
-(const @mem.Overflow u8 15)
+(const @mem.Range u8 15)
 (const @mem.Layout u8 16)
+(const @mem.Capacity u8 17)
+(const @mem.Immediate u8 18)
 (const @mem.Runtime u32 4096)
 
 (func @mem.reason {:params [[r u8]] :ret str}
@@ -26,12 +28,14 @@
   (if (= r @mem.Unsafe) (do (ret (text "unsafe-no-contract"))))
   (if (= r @mem.Input) (do (ret (text "entry-input-no-contract"))))
   (if (= r @mem.Link) (do (ret (text "loader-no-contract"))))
-  (if (= r @mem.Overflow) (do (ret (text "memory-range-overflow"))))
+  (if (= r @mem.Range) (do (ret (text "analysis-range-limit"))))
+  (if (= r @mem.Capacity) (do (ret (text "arena-capacity-exceeded"))))
+  (if (= r @mem.Immediate) (do (ret (text "signed-bump-immediate-overflow"))))
   (if (= r @mem.Layout) (do (ret (text "layout-overflow"))))
   (ret (text "unknown-target")))
 
 (func @mem.refused {:params [[r u8]] :ret bool}
-  (ret (or (= r @x64.StackOverflow) (>= r @mem.Overflow))))
+  (ret (or (= r @x64.StackOverflow) (>= r @mem.Layout))))
 
 (func @mem.fail {:params [[p (ptr @x64.MemBound)] [r u8] [owner u32] [site u32]] :effects [State]}
   (let old u8 (load (addr p .Reason)))
@@ -40,9 +44,17 @@
     (store (addr p .Owner) owner)
     (store (addr p .Site) site))))
 
+; A block executes straight through. Its known requests alone may exceed
+; the entire fallback arena. Never reject based on a sum of alternative arms.
+(func @mem.blockCharge {:params [[p (ptr @x64.MemBound)] [n u64] [owner u32] [site u32]] :effects [State]}
+  (let used u64 (load (addr p .BlockBytes)))
+  (if (ult (sub.wrap (load (addr p .Available)) used) n)
+    (do (call @mem.fail p @mem.Capacity owner site) (ret)))
+  (store (addr p .BlockBytes) (add.wrap used n)))
+
 (func @mem.charge {:params [[p (ptr @x64.MemBound)] [n u32] [headers u32] [owner u32] [site u32]] :effects [State]}
   (let sum u32 (call @x64.stackAdd (load (addr p .Bump)) n))
-  (if (> sum @x64.StackLimit) (do (call @mem.fail p @mem.Overflow owner site) (ret)))
+  (if (> sum @x64.StackLimit) (do (call @mem.fail p @mem.Range owner site) (ret)))
   (store (addr p .Bump) sum)
   (store (addr p .Headers) (add.wrap (load (addr p .Headers)) headers)))
 
@@ -59,15 +71,19 @@
   (if (= count 0) (do
     (let reserve u32 (call @x64.fiberReserve ctx f (load (addr ins .Dst))))
     (let raw u32 (if (= reserve 0) (do (yield elem)) (do (yield reserve))))
-    (if (> raw 2147483640) (do (call @mem.fail p @mem.Overflow owner site) (ret)))
+    (if (> raw 2147483640) (do (call @mem.fail p @mem.Immediate owner site) (ret)))
+    (call @mem.blockCharge p (convert.wrap (call @ir.alignUp raw 8)) owner site)
     (call @mem.charge p (call @ir.alignUp raw 8) 0 owner site)
     (ret)))
   (let d u32 (call @x64.stackDef m count @ir.OpConstInt 0 (load (addr m .InstCount))))
   (if (= d 0) (do (call @mem.fail p @mem.Dynamic owner site) (ret)))
   (let n u64 (convert.wrap (call @ir.Module.Const m (load (addr m .Insts [(sub.wrap d 1)] .A)))))
-  (let limit u64 (convert.wrap (div 2147483640 elem)))
-  (if (ult limit n) (do (call @mem.fail p @mem.Overflow owner site) (ret)))
-  (call @mem.charge p (call @ir.alignUp (mul.wrap (convert.wrap n) elem) 8) 0 owner site))
+  ; Compare before multiplying or rounding. Available is already 8-aligned.
+  (let limit u64 (div (load (addr p .Available)) (convert.wrap elem)))
+  (if (ult limit n) (do (call @mem.fail p @mem.Capacity owner site) (ret)))
+  (let bytes u32 (call @ir.alignUp (mul.wrap (convert.wrap n) elem) 8))
+  (call @mem.blockCharge p (convert.wrap bytes) owner site)
+  (call @mem.charge p bytes 0 owner site))
 
 ; Every block is emitted in increasing order. In a forward CFG each can
 ; execute at most once. Sum both arms conservatively. Any back edge in a
@@ -77,9 +93,11 @@
   (let owner u32 (add.wrap f 1))
   (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
   (let end u32 (add.wrap lo (load (addr m .Funcs [f] .BlockCount))))
+  (store (addr p .Available) (sub.wrap (load (addr ctx .ArenaReserve)) (convert.wrap (add.wrap @mem.Runtime (load (addr ctx .RwTotal))))))
   (let back u32
     (loop [[bid u32 lo] [edge u32 0]]
       (if (>= bid end) (do (break edge)))
+      (store (addr p .BlockBytes) 0)
       (let start u32 (load (addr m .Blocks [bid] .InstStart)))
       (let stop u32 (add.wrap start (load (addr m .Blocks [bid] .InstCount))))
       (let found u32
@@ -94,13 +112,17 @@
             (let y u32 (if (= op @ir.OpBr) (do (yield a)) (do (yield (load (addr ins .C))))))
             (if (or (or (< x lo) (>= x end)) (or (< y lo) (>= y end))) (do (call @mem.fail p @mem.Unsupported owner site)))
             (if (or (<= x bid) (<= y bid)) (do (next site site)))))
-          (if (or (= op @ir.OpConstBytes) (= op @ir.OpFatMake)) (do (call @mem.charge p 16 16 owner site)))
+          (if (or (= op @ir.OpConstBytes) (= op @ir.OpFatMake)) (do
+            (call @mem.blockCharge p 16 owner site)
+            (call @mem.charge p 16 16 owner site)))
           (if (= op @ir.OpAlloca) (do (call @mem.buffer ctx m p f idx)))
           (if (= op @ir.OpCall) (do
             (if (>= a (load (addr m .FuncCount))) (do (call @mem.fail p @x64.StackTarget owner site) (next site last)))
             (if (load (addr m .Funcs [a] .IsExtern)) (do (call @mem.fail p @x64.StackExtern owner site) (next site last)))
             (let child (ptr @x64.MemBound) (addr all [a]))
             (if (not (load (addr child .Ready))) (do (call @mem.fail p @x64.StackCycle owner site) (next site last)))
+            (if (= (load (addr m .Funcs [a] .BlockCount)) 1) (do
+              (call @mem.blockCharge p (load (addr child .BlockBytes)) owner site)))
             (if (!= (load (addr child .Reason)) 0)
               (do (call @mem.fail p (load (addr child .Reason)) (load (addr child .Owner)) (load (addr child .Site))))
               (do (call @mem.charge p (load (addr child .Bump)) (load (addr child .Headers)) owner site)))))
@@ -126,20 +148,22 @@
   (if (or (= k @highmir.TKArray) (= k @highmir.TKVec)) (do
     (let elem u32 (load (addr ty .Elem)))
     (let size u32 (call @highmir.TypeSize g elem 0))
-    (if (> size @x64.StackLimit) (do (ret false)))
     (let stride u32 (call @highmir.alignUp32 size (call @highmir.TypeAlign g elem 0)))
-    (if (= stride 0) (do (ret (= n 0))))
-    (ret (<= n (div @x64.StackLimit stride)))))
+    (if (ult stride size) (do (ret false)))
+    (if (= stride 0) (do (ret true)))
+    (ret (not (ult (div @opt.MaxU32 stride) n)))))
   (if (= k @highmir.TKStruct) (do
     (let start u32 (load (addr ty .Pred)))
     (loop [[j u32 0] [off u32 0]]
       (if (>= j n) (do (break)))
       (let fieldTy u32 (load (addr g .Args [(add.wrap start j)])))
       (let pos u32 (call @highmir.alignUp32 off (call @highmir.TypeAlign g fieldTy 0)))
-      (let end u32 (call @x64.stackAdd pos (call @highmir.TypeSize g fieldTy 0)))
-      (if (> end @x64.StackLimit) (do (ret false)))
+      (let end u32 (add.wrap pos (call @highmir.TypeSize g fieldTy 0)))
+      (if (or (ult pos off) (ult end pos)) (do (ret false)))
+      (if (= (add.wrap j 1) n) (do
+        (if (ult (call @highmir.alignUp32 end (call @highmir.TypeAlign g i 0)) end) (do (ret false)))))
       (next (add.wrap j 1) end))
-    (ret (<= (call @highmir.TypeSize g i 0) @x64.StackLimit))))
+    (ret true)))
   (ret true))
 
 ; The test bootstrap restores R15 between roots. A single main or the
@@ -156,6 +180,9 @@
       (call @mem.fail p @mem.Layout 0 0)
       (ret)))
     (next (add.wrap i 1)))
+  (if (ult (load (addr ctx .ArenaReserve)) (convert.wrap (add.wrap @mem.Runtime (load (addr ctx .RwTotal))))) (do
+    (call @mem.fail p @mem.Capacity 0 0)
+    (ret)))
   (let all (ptr (array @x64.MemBound @x64.MaxFuncs)) (new))
   (loop [[i u32 0]]
     (if (>= i (load (addr ctx .PostCount))) (do (break)))
@@ -163,6 +190,10 @@
     (call @mem.function m ctx all f)
     (let part (ptr @x64.MemBound) (addr all [f]))
     (let owner u32 (add.wrap f 1))
+    ; Address-taken functions may run even when the direct graph is incomplete.
+    (if (call @mem.refused (load (addr part .Reason))) (do
+      (call @mem.fail p (load (addr part .Reason)) (load (addr part .Owner)) (load (addr part .Site)))
+      (ret)))
     (if (< f (load (addr g .FuncCount))) (do
       (if (!= (bit_and (load (addr g .Funcs [f] .Effects)) @highmir.EffUnsafe) 0) (do (call @mem.fail part @mem.Unsafe owner 0)))))
     (if (load (addr ctx .Stack [f] .Root)) (do
@@ -183,10 +214,41 @@
   (let fixed u32 (call @x64.stackAdd (load (addr ctx .RoBytes)) (load (addr ctx .RwTotal))))
   (let arena u32 (call @x64.stackAdd @mem.Runtime (load (addr p .Bump))))
   (let total u32 (call @x64.stackAdd (call @x64.stackAdd fixed arena) (load (addr entry .Peak))))
-  (if (> total @x64.StackLimit) (do (call @mem.fail p @mem.Overflow (load (addr entry .Via)) 0) (ret)))
+  (if (> total @x64.StackLimit) (do (call @mem.fail p @mem.Range (load (addr entry .Via)) 0) (ret)))
   (store (addr p .Total) total))
 
 (func @mem.status {:params [[r u8]] :ret str}
   (if (= r 0) (do (ret (text "Bounded"))))
   (if (call @mem.refused r) (do (ret (text "Refused"))))
   (ret (text "Unknown")))
+
+; Only runtime, aligned zero globals and bump requests occupy R15 space.
+; The proof caps their sum below 2^31. Page rounding is safe in u32.
+(func @mem.applyArena {:params [[ctx (ptr @x64.SimpleCtx)] [out (slice u8)] [size usize]] :ret bool :effects [State]}
+  (if (or (load (addr ctx .IsWin64)) (!= (load (addr ctx .Memory .Reason)) 0)) (do (ret true)))
+  (let fix u32 (load (addr ctx .ArenaFixup)))
+  (let off usize (add.wrap (convert.wrap @x64.ELFCodeOff) (convert.wrap fix)))
+  (if (or (= fix 0) (> (add.wrap off 8) size)) (do (ret false)))
+  (let need u32 (add.wrap @mem.Runtime (add.wrap (load (addr ctx .RwTotal)) (load (addr ctx .Memory .Bump)))))
+  (let reserve u64 (convert.wrap (call @ir.alignUp need 4096)))
+  (store (addr ctx .ArenaReserve) reserve)
+  (call @x64.put8 out off reserve)
+  (ret true))
+
+; Site rows describe the request before padding. Andersen limits the
+; constant counts it records to promotion candidates. Recover larger
+; constant requests from the same SSA definition used by the arena proof.
+(func @mem.requestBytes {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [site (ptr @ir.AllocSite)]] :ret u32 :effects [State]}
+  (let ins (ptr @ir.Inst) (addr m .Insts [(load (addr site .InstIdx))]))
+  (let reserve u32 (call @x64.fiberReserve ctx (load (addr site .FuncID)) (load (addr ins .Dst))))
+  (if (!= reserve 0) (do (ret reserve)))
+  (let known u32 (load (addr site .ElemCount)))
+  (if (or (!= known 0) (!= (load (addr ins .Op)) @ir.OpAlloca)) (do (ret known)))
+  (let d u32 (call @x64.stackDef m (load (addr ins .B)) @ir.OpConstInt 0 (load (addr m .InstCount))))
+  (if (= d 0) (do (ret 0)))
+  (let n u64 (convert.wrap (call @ir.Module.Const m (load (addr m .Insts [(sub.wrap d 1)] .A)))))
+  (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr ins .TypeID))))
+  (let elem u32 (if (= sz 0) (do (yield 8)) (do (yield sz))))
+  (let limit u64 (convert.wrap (div @opt.MaxU32 elem)))
+  (if (ult limit n) (do (ret 0)))
+  (ret (mul.wrap (convert.wrap n) elem)))

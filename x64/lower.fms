@@ -1,6 +1,6 @@
 ; Self-hosted x86-64 lowering & static Linux ELF64 executable emitter.
 ; Compiles a Low-MIR ir.Module directly to a runnable Linux x86-64 ELF64 binary.
-; Uses a 4 GiB virtual SYS_mmap bump heap in R15 for aggregates, slices, and fat-pointer headers.
+; Uses a planned SYS_mmap bump arena in R15 for aggregates, slices, and fat-pointer headers.
 
 (const @x64.FixGot32 u8 3)
 
@@ -16,7 +16,7 @@
   [GlobIsRw (array u8 @ir.MaxGlobals)]
   [RwTotal u32] [RoBytes u32] [LinkBytes u32] [LayoutOverflow bool]
   [Postorder (array u32 @x64.MaxFuncs)] [PostCount u32]
-  [Memory @x64.MemBound]
+  [Memory @x64.MemBound] [ArenaFixup u32] [ArenaReserve u64]
   [ExtIdx (array u32 @x64.MaxFuncs)]
   [ExtFuncId (array u32 256)]
   [ExtCount u32]
@@ -133,13 +133,18 @@
   (call @x64.State.emit4 s aligned)
   (ret))
 
-; Emit SYS_mmap(0, 4 GiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) -> R15
-(func @x64.emitInitHeap {:params [[s (ptr @x64.State)]] :effects [State]}
+; Emit SYS_mmap(0, arena size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) -> R15
+(func @x64.emitInitHeap {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)]] :effects [State]}
   ; xor edi, edi (31 FF)
   (call @x64.State.emit1 s 49)
   (call @x64.State.emit1 s 255)
-  ; movabs rsi, 4294967296 (4 GiB virtual demand-paged bump heap)
-  (call @x64.emitMovImm64 s @x64.RSI 4294967296)
+  ; Fixed-width movabs rsi, imm64. Record the immediate, not an opcode
+  ; pattern. K1 resolves it after the final frame and data sizes are known.
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 190)
+  (store (addr ctx .ArenaFixup) (load (addr s .CodeLen)))
+  (store (addr ctx .ArenaReserve) 4294967296)
+  (call @x64.State.emit8 s (load (addr ctx .ArenaReserve)))
   ; mov edx, 3 (BA 03 00 00 00)
   (call @x64.State.emit1 s 186)
   (call @x64.State.emit4 s 3)
@@ -161,6 +166,21 @@
   (call @x64.State.emit4 s 9)
   (call @x64.State.emit1 s 15)
   (call @x64.State.emit1 s 5)
+  ; mmap failure: test rax,rax / jns success / exit(125) / ud2.
+  ; No user address is negative on Linux x86-64.
+  (call @x64.State.emit1 s 72)
+  (call @x64.State.emit1 s 133)
+  (call @x64.State.emit1 s 192)
+  (call @x64.State.emit1 s 121)
+  (call @x64.State.emit1 s 14)
+  (call @x64.State.emit1 s 191)
+  (call @x64.State.emit4 s 125)
+  (call @x64.State.emit1 s 184)
+  (call @x64.State.emit4 s 60)
+  (call @x64.State.emit1 s 15)
+  (call @x64.State.emit1 s 5)
+  (call @x64.State.emit1 s 15)
+  (call @x64.State.emit1 s 11)
   ; mov r15, rax (49 89 C7); reserve 4096 B Effect Table at R12: mov r12, r15 (4D 89 FC); add r15, 4096 (49 81 C7 imm32)
   (call @x64.State.emit1 s 73)
   (call @x64.State.emit1 s 137)
@@ -2579,12 +2599,12 @@
         (store (addr ctx .ExtCount) (add.wrap ec 1))))))
     (next (add.wrap f 1)))
 
-  ; _start: init 4 GiB virtual mmap heap in R15, call entryFunc, SYS_exit(rax)
+  ; _start: init mmap arena in R15, call entryFunc, SYS_exit(rax)
   (let entryIdx u32 (call @x64.findEntryFunc m))
   (call @x64.State.emit1 s 72)
   (call @x64.State.emit1 s 49)
   (call @x64.State.emit1 s 237)
-  (call @x64.emitInitHeap s)
+  (call @x64.emitInitHeap s ctx)
   (let rwTot u32 (load (addr ctx .RwTotal)))
   (if (> rwTot 0) (do
     ; mov r13, r15 (4D 89 FD); add r15, rwTot (49 81 C7 imm32)
@@ -2657,7 +2677,7 @@
   (call @x64.State.emit1 s 72)
   (call @x64.State.emit1 s 49)
   (call @x64.State.emit1 s 237)
-  (call @x64.emitInitHeap s)
+  (call @x64.emitInitHeap s ctx)
   (let rwTot u32 (load (addr ctx .RwTotal)))
   (if (> rwTot 0) (do
     ; mov r13, r15 (4D 89 FD); add r15, rwTot (49 81 C7 imm32)
@@ -2795,6 +2815,7 @@
   (let vaSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "VirtualAlloc")))
   (let exitSlot u32 (call @x64.ensureWinImport ctx m (text "kernel32.dll") (text "ExitProcess")))
 
+  (store (addr ctx .ArenaReserve) 67108864)
   ; _start (Win64): xor rbp, rbp; sub rsp, 40; VirtualAlloc(0, 64 MiB, 0x3000, 4) -> R15/R12; call main; ExitProcess(rax)
   (call @x64.State.emit1 s 72)
   (call @x64.State.emit1 s 49)

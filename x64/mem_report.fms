@@ -37,7 +37,23 @@
   (if (= reason @x64.StackJump) (do (call @k1a.diag (text "nonlocal-jump")) (ret)))
   (call @k1a.diag (text "unknown-target")))
 
-(func @k1a.memReport {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :effects [Alloc State @linux.Syscall]}
+; High-MIR types do not carry a source span. Prefer the first positioned
+; use of that type, including the result pointer of a new instruction.
+(func @k1a.layoutLocation {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ty u32]] :effects [Alloc State @linux.Syscall]}
+  (if (!= ty 0) (do
+    (loop [[i u32 0]]
+      (if (>= i (load (addr g .NodeCount))) (do (break)))
+      (let node (ptr @highmir.Node) (addr g .Nodes [i]))
+      (let line u32 (load (addr node .Line)))
+      (if (!= line 0) (do
+        (let id u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g (load (addr node .Dst)))))
+        (if (or (= id ty) (and (= (load (addr node .Op)) @highmir.NNew) (= (load (addr g .Types [id] .Elem)) ty))) (do
+          (call @k1a.location m (load (addr node .File)) line)
+          (ret)))))
+      (next (add.wrap i 1)))))
+  (call @k1a.diag (text " at=bootstrap/layout")))
+
+(func @k1a.memHeader {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :effects [Alloc State @linux.Syscall]}
   (let p (ptr @x64.MemBound) (addr ctx .Memory))
   (let r u8 (load (addr p .Reason)))
   (call @k1a.diag (text "mem-report v2 scope=application-data total_ram="))
@@ -52,7 +68,7 @@
         (call @k1a.field (text " high_type=") (load (addr p .LayoutType)))))
       (let owner u32 (load (addr p .Owner)))
       (let site u32 (load (addr p .Site)))
-      (if (= owner 0) (do (call @k1a.diag (text " at=bootstrap/layout")))
+      (if (= owner 0) (do (call @k1a.layoutLocation g m (load (addr p .LayoutType))))
         (do
           (let fid u32 (sub.wrap owner 1))
           (call @k1a.field (text " fn=") fid)
@@ -62,6 +78,12 @@
               (let witness (ptr @ir.Inst) (addr m .Insts [(sub.wrap site 1)]))
               (call @k1a.field (text " inst=") (sub.wrap site 1))
               (call @k1a.location m (load (addr witness .File)) (load (addr witness .Line)))))))))
+  (ret))
+
+(func @k1a.memReport {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :effects [Alloc State @linux.Syscall]}
+  (let p (ptr @x64.MemBound) (addr ctx .Memory))
+  (let r u8 (load (addr p .Reason)))
+  (call @k1a.memHeader g m ctx)
   (call @k1a.field (text "\napplication rodata=") (load (addr ctx .RoBytes)))
   (call @k1a.field (text " link_data=") (load (addr ctx .LinkBytes)))
   (call @k1a.field (text " zero_globals=") (load (addr ctx .RwTotal)))
@@ -71,9 +93,13 @@
       (call @k1a.field (text " bump=") (load (addr p .Bump)))
       (call @k1a.field (text " headers_in_bump=") (load (addr p .Headers))))
     (do (call @k1a.diag (text " bump=Unknown"))))
-  (if (load (addr ctx .IsWin64))
-    (do (call @k1a.diag (text " arena_reserve=67108864\n")))
-    (do (call @k1a.diag (text " arena_reserve=4294967296\n"))))
+  (let reserveBytes u64 (load (addr ctx .ArenaReserve)))
+  (if (= reserveBytes 4294967296)
+    (do (call @k1a.diag (text " arena_reserve=4294967296")))
+    (do (call @k1a.field (text " arena_reserve=") (convert.wrap reserveBytes))))
+  (if (= r 0)
+    (do (call @k1a.diag (text " arena_policy=proven\n")))
+    (do (call @k1a.diag (text " arena_policy=fallback-unproven\n"))))
   (if (load (addr ctx .FrameOverflow)) (do
     (call @k1a.diag (text "status=Refused reason=frame-overflow\n")) (ret)))
   (if (load (addr ctx .IsWin64))
@@ -133,8 +159,7 @@
     (let f u32 (load (addr site .FuncID)))
     (if (not (load (addr ctx .Stack [f] .Live))) (do (next (add.wrap i 1))))
     (let ins (ptr @ir.Inst) (addr m .Insts [(load (addr site .InstIdx))]))
-    (let reserve u32 (call @x64.fiberReserve ctx f (load (addr ins .Dst))))
-    (let size u32 (if (!= reserve 0) (do (yield reserve)) (do (yield (load (addr site .ElemCount))))))
+    (let size u32 (call @mem.requestBytes m ctx site))
     (call @k1a.field (text "alloc=") i)
     (call @k1a.field (text " fn=") f)
     (call @k1a.field (text " tier=") (convert.wrap (load (addr site .Tier))))
