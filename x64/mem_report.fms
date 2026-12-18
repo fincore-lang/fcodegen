@@ -151,9 +151,14 @@
     (call @k1a.location m (load (addr ins .File)) (load (addr ins .Line)))
     (call @k1a.diag (text "\n"))
     (next (add.wrap i 1)))
-  (loop [[bid u32 1]]
-    (if (>= bid (load (addr m .BlockCount))) (do (break)))
-    (let block (ptr @x64.LoopCost) (addr ctx .Costs [bid]))
+  (let costs (slice (ptr @x64.LoopCost)) (load (addr ctx .Costs)))
+  (loop [[bid u32 1] [records u32 0]]
+    (if (>= bid (load (addr m .BlockCount))) (do
+      (call @k1a.field (text "cost_table slots=") bid)
+      (call @k1a.field (text " records=") records)
+      (call @k1a.diag (text "\n"))
+      (break)))
+    (let block (ptr @x64.LoopCost) (load (addr costs [bid])))
     (let owner u32 (load (addr block .Owner)))
     (if (!= owner 0) (do
       (let site (ptr @ir.Inst) (addr m .Insts [(load (addr block .Inst))]))
@@ -163,11 +168,15 @@
       (call @k1a.field (text " headers_per_visit=") (load (addr block .Headers)))
       (let visits u32 (load (addr block .Visits)))
       (if (= visits @opt.MaxU32)
-        (do (call @k1a.diag (text " visits=Unknown")))
-        (do (call @k1a.field (text " visits=") visits)))
+        (do (call @k1a.diag (text " visits=Unknown visit_kind=unknown")))
+        (do (call @k1a.field (text " visits=") visits)
+          (if (load (addr block .Upper))
+            (do (call @k1a.diag (text " visit_kind=upper")))
+            (do (call @k1a.diag (text " visit_kind=exact"))))))
       (call @k1a.location m (load (addr site .File)) (load (addr site .Line)))
       (call @k1a.diag (text "\n"))))
-    (next (add.wrap bid 1)))
+    (if (= (load (addr block .Each)) 0) (do (next (add.wrap bid 1) records)))
+    (next (add.wrap bid 1) (add.wrap records 1)))
   ; AllocSite.ElemCount in this pipeline is Andersen's byte count. Preserve
   ; the original ID, flags and tier, but report the actual fiber reservation.
   (loop [[i u32 0]]

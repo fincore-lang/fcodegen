@@ -88,7 +88,8 @@
 ; Every block is emitted in increasing order. In a forward CFG each can
 ; execute at most once. Sum both arms conservatively. Any back edge in a
 ; function triggers a reachability query for each cost-bearing block.
-(func @mem.function {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [all (ptr (array @x64.MemBound @x64.MaxFuncs))] [st (ptr @opt.OptState)] [f u32]] :effects [State]}
+(func @mem.function {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [all (ptr (array @x64.MemBound @x64.MaxFuncs))] [st (ptr @opt.OptState)] [f u32]] :effects [Alloc State]}
+  (let costs (slice (ptr @x64.LoopCost)) (load (addr ctx .Costs)))
   (let p (ptr @x64.MemBound) (addr all [f]))
   (let owner u32 (add.wrap f 1))
   (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
@@ -114,6 +115,7 @@
             (let y u32 (if (= op @ir.OpBr) (do (yield a)) (do (yield (load (addr ins .C))))))
             (if (or (or (< x lo) (>= x end)) (or (< y lo) (>= y end))) (do (call @mem.fail p @mem.Unsupported owner site)))
             (if (or (<= x bid) (<= y bid)) (do (next site site)))))
+          (let uncharged bool (= (load (addr p .Bump)) before))
           (if (or (= op @ir.OpConstBytes) (= op @ir.OpFatMake)) (do
             (call @mem.blockCharge p 16 owner site)
             (call @mem.charge p 16 16 owner site)))
@@ -136,11 +138,15 @@
           (if (or (and (> op @ir.OpAlloca) (< op @ir.OpBr)) (= op @ir.OpSwitch)) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (and (> op @ir.OpReturn) (< op @ir.OpContStart)) (and (> op @ir.OpSyscall) (< op @ir.OpFuncAddr))) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (or (= op @ir.OpSelect) (= op @ir.OpOverflow)) (or (= op @ir.OpExtractField) (= op @ir.OpInsertField))) (do (call @mem.fail p @mem.Unsupported owner site)))
-          (if (and (> (load (addr p .Bump)) before) (= (load (addr ctx .Costs [bid] .Inst)) 0)) (do
-            (store (addr ctx .Costs [bid] .Inst) idx)))
+          (if (and uncharged (> (load (addr p .Bump)) before)) (do
+            (let record (ptr @x64.LoopCost) (new))
+            (store (addr record .Inst) idx)
+            (store (addr costs [bid]) record)))
           (next site last)))
-      (store (addr ctx .Costs [bid] .Each) (sub.wrap (load (addr p .Bump)) before))
-      (store (addr ctx .Costs [bid] .Headers) (sub.wrap (load (addr p .Headers)) hdr))
+      (if (> (load (addr p .Bump)) before) (do
+        (let record (ptr @x64.LoopCost) (load (addr costs [bid])))
+        (store (addr record .Each) (sub.wrap (load (addr p .Bump)) before))
+        (store (addr record .Headers) (sub.wrap (load (addr p .Headers)) hdr))))
       (next (add.wrap bid 1) found)))
   (if (and (= (load (addr p .Reason)) 0) (and (!= back 0) (> (load (addr p .Bump)) 0))) (do
     (call @mem.scaleBlocks m ctx st f p back)))
@@ -190,6 +196,16 @@
   (if (ult (load (addr ctx .ArenaReserve)) (convert.wrap (add.wrap @mem.Runtime (load (addr ctx .RwTotal))))) (do
     (call @mem.fail p @mem.Capacity 0 0)
     (ret)))
+  ; Size the index to the actual module. Never write into the shared
+  ; empty record. Only a block with nonzero cost owns a separate record.
+  (let nblocks usize (convert.wrap (load (addr m .BlockCount))))
+  (let costs (slice (ptr @x64.LoopCost)) (new_slice nblocks nblocks))
+  (let empty (ptr @x64.LoopCost) (new))
+  (loop [[i usize 0]]
+    (if (>= i nblocks) (do (break)))
+    (store (addr costs [i]) empty)
+    (next (add.wrap i 1)))
+  (store (addr ctx .Costs) costs)
   (let all (ptr (array @x64.MemBound @x64.MaxFuncs)) (new))
   (loop [[i u32 0]]
     (if (>= i (load (addr ctx .PostCount))) (do (break)))

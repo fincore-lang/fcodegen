@@ -16,7 +16,7 @@
   [GlobIsRw (array u8 @ir.MaxGlobals)]
   [RwTotal u32] [RoBytes u32] [LinkBytes u32] [LayoutOverflow bool]
   [Postorder (array u32 @x64.MaxFuncs)] [PostCount u32]
-  [Costs (array @x64.LoopCost @ir.MaxBlocks)]
+  [Costs (slice (ptr @x64.LoopCost))]
   [Memory @x64.MemBound] [ArenaFixup u32] [ArenaReserve u64]
   [ExtIdx (array u32 @x64.MaxFuncs)]
   [ExtFuncId (array u32 256)]

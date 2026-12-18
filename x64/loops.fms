@@ -9,35 +9,100 @@
   (let stamp u32 (call @opt.OptState.nextStamp st))
   (ret (call @opt.blockCanReachSelf m (load (addr m .Funcs [f])) rel st stamp)))
 
-; Require exactly pre -> guard, guard ? exit : body, body -> guard.
-; Count incoming edges from actual terminators, including unreachable edges.
-; The preheader must itself be one-shot (excludes enclosing loops).
-(func @mem.preheader {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [f u32] [h u32] [body u32]] :ret u32 :effects [State]}
+; BlkQ is scratch after bceCFG and before the next cyclic query. Bit 0
+; means reachable from bid, bit 1 means able to reach bid. At convergence,
+; 3 is precisely the strongly connected component of the charged block.
+(func @mem.propagate {:params [[st (ptr @opt.OptState)] [from u32] [to u32]] :ret bool :effects [State]}
+  (let a u32 (load (addr st .BlkQ [from])))
+  (let b u32 (load (addr st .BlkQ [to])))
+  (let x u32 (bit_or a (bit_and b 2)))
+  (let y u32 (bit_or b (bit_and a 1)))
+  (store (addr st .BlkQ [from]) x)
+  (store (addr st .BlkQ [to]) y)
+  (ret (or (!= x a) (!= y b))))
+
+(func @mem.component {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [lo u32] [end u32] [bid u32]] :ret bool :effects [State]}
+  (loop [[i u32 lo]]
+    (if (>= i end) (do (break)))
+    (store (addr st .BlkQ [i]) 0)
+    (next (add.wrap i 1)))
+  (store (addr st .BlkQ [bid]) 3)
+  ; Alternate directions to cover long forward paths quickly. Never use
+  ; partial membership if an irregular graph exhausts the work budget.
+  ; Keep the cursor and change bit across sweeps. A nested loop and
+  ; value-producing branches would allocate new carry slots each round.
+  (loop [[round u32 0] [i u32 lo] [dirty bool false]]
+    (if (>= round 64) (do (break)))
+    (let forward bool (= (bit_and round 1) 0))
+    (if (or (< i lo) (>= i end)) (do
+      (if (not dirty) (do (ret true)))
+      (if forward (do (next (add.wrap round 1) (sub.wrap end 1) false)))
+      (next (add.wrap round 1) lo false)))
+    (let br (ptr @ir.Inst) (addr m .Insts [(call @mem.term m i)]))
+    (let op u8 (load (addr br .Op)))
+    (if (= op @ir.OpBr) (do
+      (let one bool (call @mem.propagate st i (load (addr br .A))))
+      (if forward (do (next round (add.wrap i 1) (or dirty one))))
+      (next round (sub.wrap i 1) (or dirty one))))
+    (if (= op @ir.OpCondBr) (do
+      (let yes bool (call @mem.propagate st i (load (addr br .B))))
+      (let no bool (call @mem.propagate st i (load (addr br .C))))
+      (let changed bool (or dirty (or yes no)))
+      (if forward (do (next round (add.wrap i 1) changed)))
+      (next round (sub.wrap i 1) changed)))
+    (if forward (do (next round (add.wrap i 1) dirty)))
+    (next round (sub.wrap i 1) dirty))
+  (ret false))
+
+; A single external entry into h establishes dominance. Removing the
+; unique unconditional latch -> h edge must leave every internal edge
+; strictly increasing. This suffices for acyclicity and rejects nested
+; loops, bypasses of the update and irreducible control flow.
+(type @mem.Shape (struct [Head u32] [Pre u32] [Latch u32] [Upper bool]))
+
+(func @mem.shape {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [f u32] [bid u32]] :ret @mem.Shape :effects [State]}
+  (let none @mem.Shape (zero))
   (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
   (let end u32 (add.wrap lo (load (addr m .Funcs [f] .BlockCount))))
-  (if (or (= h body) (or (= h lo) (= body lo))) (do (ret 0)))
-  (let tail (ptr @ir.Inst) (addr m .Insts [(call @mem.term m body)]))
-  (if (or (!= (load (addr tail .Op)) @ir.OpBr) (!= (load (addr tail .A)) h)) (do (ret 0)))
-  (let pre u32
-    (loop [[i u32 lo] [prev u32 0]]
-      (if (>= i end) (do (break prev)))
+  (if (not (call @mem.component m st lo end bid)) (do (ret none)))
+  (let h u32
+    (loop [[i u32 lo]]
+      (if (>= i end) (do (break 0)))
+      (if (= (load (addr st .BlkQ [i])) 3) (do (break i)))
+      (next (add.wrap i 1))))
+  (if (or (= h 0) (= h lo)) (do (ret none)))
+  (let guard (ptr @ir.Inst) (addr m .Insts [(call @mem.term m h)]))
+  (if (!= (load (addr guard .Op)) @ir.OpCondBr) (do (ret none)))
+  (if (= (load (addr st .BlkQ [(load (addr guard .B))])) 3) (do (ret none)))
+  (if (!= (load (addr st .BlkQ [(load (addr guard .C))])) 3) (do (ret none)))
+  (let shape @mem.Shape
+    (loop [[i u32 lo] [pre u32 0] [tail u32 0] [upper bool false]]
+      (if (>= i end) (do (break (make h pre tail upper))))
       (let br (ptr @ir.Inst) (addr m .Insts [(call @mem.term m i)]))
       (let op u8 (load (addr br .Op)))
+      (let inside bool (= (load (addr st .BlkQ [i])) 3))
       (if (= op @ir.OpBr) (do
-        (let target u32 (load (addr br .A)))
-        (if (= target body) (do (ret 0)))
-        (if (and (= target h) (!= i body)) (do
-          (if (!= prev 0) (do (ret 0)))
-          (next (add.wrap i 1) i)))))
+        (let t u32 (load (addr br .A)))
+        (if (= t h) (do
+          (if inside (do
+            (if (or (= i h) (!= tail 0)) (do (ret none)))
+            (next (add.wrap i 1) pre i upper)))
+          (if (!= pre 0) (do (ret none)))
+          (next (add.wrap i 1) i tail upper)))
+        (if (= (load (addr st .BlkQ [t])) 3) (do
+          (if (or (not inside) (<= t i)) (do (ret none)))))))
       (if (= op @ir.OpCondBr) (do
-        (let yes u32 (load (addr br .B)))
-        (let no u32 (load (addr br .C)))
-        (if (or (= yes h) (= no h)) (do (ret 0)))
-        (if (or (= yes body) (and (= no body) (!= i h))) (do (ret 0)))))
-      (next (add.wrap i 1) prev)))
-  (if (= pre 0) (do (ret 0)))
-  (if (call @mem.cyclic m st f pre) (do (ret 0)))
-  (ret pre))
+        (let x u32 (load (addr br .B)))
+        (let y u32 (load (addr br .C)))
+        (let inX bool (= (load (addr st .BlkQ [x])) 3))
+        (let inY bool (= (load (addr st .BlkQ [y])) 3))
+        (if (and inX (or (not inside) (<= x i))) (do (ret none)))
+        (if (and inY (or (not inside) (<= y i))) (do (ret none)))
+        (if (and inside (!= i h)) (do (next (add.wrap i 1) pre tail true)))))
+      (next (add.wrap i 1) pre tail upper)))
+  (if (or (= (field shape .Pre) 0) (= (field shape .Latch) 0)) (do (ret none)))
+  (if (call @mem.cyclic m st f (field shape .Pre)) (do (ret none)))
+  (ret shape))
 
 ; One-based index of a full-width store into the carry slot.
 (func @mem.counterStore {:params [[m (ptr @ir.Module)] [bid u32] [slot u32] [ty u32]] :ret u32 :effects [State]}
@@ -72,16 +137,14 @@
   (if (ult 2147483646 n) (do (ret @opt.MaxU32)))
   (ret (convert.wrap n)))
 
-(func @mem.visits {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [st (ptr @opt.OptState)] [f u32] [bid u32]] :ret u32 :effects [State]}
-  (let term (ptr @ir.Inst) (addr m .Insts [(call @mem.term m bid)]))
-  (let h u32 (if (= (load (addr term .Op)) @ir.OpBr) (do (yield (load (addr term .A)))) (do (yield bid))))
+(func @mem.visits {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [st (ptr @opt.OptState)] [f u32] [bid u32] [cost (ptr @x64.LoopCost)]] :ret u32 :effects [State]}
+  (let shape @mem.Shape (call @mem.shape m st f bid))
+  (let h u32 (field shape .Head))
+  (if (= h 0) (do (ret @opt.MaxU32)))
+  (let pre u32 (field shape .Pre))
+  (let body u32 (field shape .Latch))
   (let last u32 (call @mem.term m h))
   (let guard (ptr @ir.Inst) (addr m .Insts [last]))
-  (if (!= (load (addr guard .Op)) @ir.OpCondBr) (do (ret @opt.MaxU32)))
-  (let body u32 (load (addr guard .C)))
-  (if (and (!= bid h) (!= bid body)) (do (ret @opt.MaxU32)))
-  (let pre u32 (call @mem.preheader m st f h body))
-  (if (= pre 0) (do (ret @opt.MaxU32)))
   (let lo u32 (load (addr m .Blocks [h] .InstStart)))
   (let cmpD u32 (call @x64.stackDef m (load (addr guard .A)) @ir.OpCmp lo last))
   (if (= cmpD 0) (do (ret @opt.MaxU32)))
@@ -123,6 +186,7 @@
   (if (= step 0) (do (ret @opt.MaxU32)))
   (let n u32 (call @mem.trips m ty initial limit step))
   (if (= n @opt.MaxU32) (do (ret n)))
+  (store (addr cost .Upper) (field shape .Upper))
   (if (= bid h) (do (ret (add.wrap n 1))))
   (ret n))
 
@@ -136,9 +200,10 @@
   (if (not (call @opt.bceCFG m st lo end)) (do (call @mem.fail p @mem.Unsupported owner edge) (ret)))
   (store (addr p .Bump) 0)
   (store (addr p .Headers) 0)
+  (let costs (slice (ptr @x64.LoopCost)) (load (addr ctx .Costs)))
   (loop [[bid u32 lo]]
     (if (>= bid end) (do (break)))
-    (let cost (ptr @x64.LoopCost) (addr ctx .Costs [bid]))
+    (let cost (ptr @x64.LoopCost) (load (addr costs [bid])))
     (let each u32 (load (addr cost .Each)))
     (if (= each 0) (do (next (add.wrap bid 1))))
     (let headers u32 (load (addr cost .Headers)))
@@ -147,7 +212,7 @@
     (if (not cyclic) (do
       (call @mem.charge p each headers owner site)
       (next (add.wrap bid 1))))
-    (let visits u32 (call @mem.visits m ctx st f bid))
+    (let visits u32 (call @mem.visits m ctx st f bid cost))
     (store (addr cost .Owner) owner)
     (store (addr cost .Visits) visits)
     (if (= visits @opt.MaxU32) (do

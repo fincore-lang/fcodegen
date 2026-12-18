@@ -436,4 +436,4 @@
   [Available u64] [BlockBytes u64]))
 
 ; Owner is one-based and nonzero only for cost-bearing cyclic blocks.
-(type @x64.LoopCost (struct [Each u32] [Headers u32] [Owner u32] [Visits u32] [Inst u32]))
+(type @x64.LoopCost (struct [Each u32] [Headers u32] [Owner u32] [Visits u32] [Inst u32] [Upper bool]))
