@@ -41,7 +41,7 @@
   (if (not (call @highmir.ParseGraph g src)) (do (ret 2)))
   (if (not (call @highmir.Lower g m)) (do (ret 3)))
   (let ost (ptr @opt.OptState) (new))
-  (let _ u32 (call @opt.OptimizeSteps m ost 32))
+  (let _ u32 (call @x64.OptimizeStepsParallel m ost 32 (load (addr ctx .Jobs))))
   (let outCap usize (const 8388608))
   (let out (slice u8) (new_slice outCap outCap))
   (let elfLen usize

@@ -828,3 +828,233 @@
   (let v1 u32 (load (addr m .EGraphRewrites)))
   (store v0 (add.wrap v1 totalRewrites))
   (ret totalRewrites))
+
+; Pure read-only per-function E-Graph saturation & rewrite planning (safe for parallel worker threads).
+; Writes ONLY to eg (worker-local) and plan (disjoint per function f).
+(func @opt.egPlanFunc {:params [[m (ptr @ir.Module)] [is_const (slice bool)] [const_val (slice i64)] [eg (ptr @opt.EGraph)] [f u32] [plan (ptr @opt.EGFuncPlan)]] :effects [State]}
+  (store (addr plan .Count) 0)
+  (store (addr plan .Overflow) false)
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+  (if (or (field fn .IsExtern) (= (field fn .BlockCount) 0)) (do (ret)))
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let const_count u32 (load (addr m .ConstCount)))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (loop [[rel u32 0]]
+    (if (>= rel bc) (do (break)))
+    (let bi u32 (add.wrap bs rel))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bi)])))
+    (let icnt u32 (field blk .InstCount))
+    (if (= icnt 0) (do (next (add.wrap rel 1))))
+    (let bStart u32 (field blk .InstStart))
+    (call @opt.egReset eg)
+    (loop [[ii u32 0]]
+      (if (>= ii icnt) (do (break)))
+      (let idx u32 (add.wrap bStart ii))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+      (let op u8 (field ins .Op))
+      (let dst u32 (field ins .Dst))
+      (let ty u32 (field ins .TypeID))
+      (if (= dst 0) (do (next (add.wrap ii 1))))
+      (if (call @ir.TypeTable.IsFloat types ty) (do (next (add.wrap ii 1))))
+      (if (and (= op @ir.OpConstInt) (< (field ins .A) const_count)) (do
+        (let cv i64 (call @ir.Module.Const m (field ins .A)))
+        (let cc u32 (call @opt.egAddConst eg cv ty))
+        (if (!= cc @opt.EGNone) (do
+          (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+            (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+            (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+          (call @opt.egBindVal eg dst cc)))
+        (next (add.wrap ii 1))))
+      (if (= op @ir.OpCopy) (do
+        (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+        (if (!= ca @opt.EGNone) (do
+          (let sa u32 (call @ir.TypeTable.SizeOf types (load (addr m .ValType [(convert.wrap (field ins .A))]))))
+          (let sd u32 (call @ir.TypeTable.SizeOf types ty))
+          (if (= sa sd) (do (call @opt.egBindVal eg dst ca)))))
+        (next (add.wrap ii 1))))
+      (if (= op @ir.OpBinary) (do
+        (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+        (let cb u32 (call @opt.egGetVal eg (field ins .B) is_const const_val ty))
+        (if (and (!= ca @opt.EGNone) (!= cb @opt.EGNone)) (do
+          (let cc u32 (call @opt.egAddBin eg (field ins .Aux) ca cb ty))
+          (if (!= cc @opt.EGNone) (do
+            (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+              (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+              (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+            (call @opt.egBindVal eg dst cc)
+            (let k u32 (load (addr eg .InstCount)))
+            (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+              (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+              (store (addr eg .InstClass [(convert.wrap k)]) cc)
+              (store (addr eg .InstCount) (add.wrap k 1))))))))
+        (next (add.wrap ii 1))))
+      (if (= op @ir.OpUnary) (do
+        (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val ty))
+        (if (!= ca @opt.EGNone) (do
+          (let cc u32 (call @opt.egAddNode eg @opt.EGUn (field ins .Aux) ca 0 0 ty))
+          (if (!= cc @opt.EGNone) (do
+            (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+              (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+              (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+            (call @opt.egBindVal eg dst cc)
+            (let k u32 (load (addr eg .InstCount)))
+            (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+              (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+              (store (addr eg .InstClass [(convert.wrap k)]) cc)
+              (store (addr eg .InstCount) (add.wrap k 1))))))))
+        (next (add.wrap ii 1))))
+      (if (= op @ir.OpCmp) (do
+        (let opTy u32 (load (addr m .ValType [(convert.wrap (field ins .A))])))
+        (if (not (call @ir.TypeTable.IsFloat types opTy)) (do
+          (let ca u32 (call @opt.egGetVal eg (field ins .A) is_const const_val opTy))
+          (let cb u32 (call @opt.egGetVal eg (field ins .B) is_const const_val opTy))
+          (if (and (!= ca @opt.EGNone) (!= cb @opt.EGNone)) (do
+            (let cc u32 (call @opt.egAddNode eg @opt.EGCmp (field ins .Aux) ca cb 0 ty))
+            (if (!= cc @opt.EGNone) (do
+              (if (= (load (addr eg .Classes [(convert.wrap cc)] .BestVal)) 0) (do
+                (store (addr eg .Classes [(convert.wrap cc)] .BestVal) dst)
+                (store (addr eg .Classes [(convert.wrap cc)] .BestValTy) ty)))
+              (call @opt.egBindVal eg dst cc)
+              (let k u32 (load (addr eg .InstCount)))
+              (if (< (convert.wrap k) @opt.EGMaxInsts) (do
+                (store (addr eg .InstIdx [(convert.wrap k)]) idx)
+                (store (addr eg .InstClass [(convert.wrap k)]) cc)
+                (store (addr eg .InstCount) (add.wrap k 1))))))))))
+        (next (add.wrap ii 1))))
+      (next (add.wrap ii 1)))
+
+    (let recordedCnt u32 (load (addr eg .InstCount)))
+    (if (> recordedCnt 0) (do (call @opt.egSaturate eg types)))
+    (loop [[k u32 0]]
+      (if (>= k recordedCnt) (do (break)))
+      (let idx u32 (load (addr eg .InstIdx [(convert.wrap k)])))
+      (let rc u32 (call @opt.egFind eg (load (addr eg .InstClass [(convert.wrap k)]))))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+      (let op u8 (field ins .Op))
+      (let dst u32 (field ins .Dst))
+      (let ty u32 (field ins .TypeID))
+      (if (load (addr eg .Classes [(convert.wrap rc)] .HasConst)) (do
+        (let pc u32 (load (addr plan .Count)))
+        (if (< (convert.wrap pc) @opt.EGMaxFuncRews)
+          (do
+            (store (addr plan .Kind [(convert.wrap pc)]) 1)
+            (store (addr plan .Idx [(convert.wrap pc)]) idx)
+            (store (addr plan .Blk [(convert.wrap pc)]) bi)
+            (store (addr plan .Imm [(convert.wrap pc)]) (load (addr eg .Classes [(convert.wrap rc)] .ConstVal)))
+            (store (addr plan .Count) (add.wrap pc 1)))
+          (do (store (addr plan .Overflow) true)))
+        (next (add.wrap k 1))))
+      (let bv u32 (load (addr eg .Classes [(convert.wrap rc)] .BestVal)))
+      (if (and (!= bv 0) (!= bv dst)) (do
+        (let bvSz u32 (call @ir.TypeTable.SizeOf types (load (addr eg .Classes [(convert.wrap rc)] .BestValTy))))
+        (let dSz u32 (call @ir.TypeTable.SizeOf types ty))
+        (if (= bvSz dSz) (do
+          (let pc u32 (load (addr plan .Count)))
+          (if (< (convert.wrap pc) @opt.EGMaxFuncRews)
+            (do
+              (store (addr plan .Kind [(convert.wrap pc)]) 2)
+              (store (addr plan .Idx [(convert.wrap pc)]) idx)
+              (store (addr plan .Blk [(convert.wrap pc)]) bi)
+              (store (addr plan .A [(convert.wrap pc)]) bv)
+              (store (addr plan .Count) (add.wrap pc 1)))
+            (do (store (addr plan .Overflow) true)))
+          (next (add.wrap k 1))))))
+      (if (= op @ir.OpBinary) (do
+        (let origAux u8 (field ins .Aux))
+        (let origA u32 (field ins .A))
+        (let origB u32 (field ins .B))
+        (let origCost u32 (call @opt.egBinCost origAux))
+        (let bestNode u32
+          (loop [[cn u32 (load (addr eg .Classes [(convert.wrap rc)] .FirstNode))] [step u32 0] [best u32 @opt.EGNone] [bestC u32 origCost]]
+            (if (or (= cn @opt.EGNone) (>= step 32)) (do (break best)))
+            (let nd @opt.ENode (load (addr eg .Nodes [(convert.wrap cn)])))
+            (let nxCn u32 (field nd .NextInClass))
+            (if (!= (field nd .Kind) @opt.EGBin) (do (next nxCn (add.wrap step 1) best bestC)))
+            (let nAux u8 (field nd .Aux))
+            (let nc u32 (call @opt.egBinCost nAux))
+            (let nA0 u32 (call @opt.egFind eg (field nd .A)))
+            (let nB0 u32 (call @opt.egFind eg (field nd .B)))
+            (let swapC bool (and (call @opt.egIsCommutative nAux) (and (load (addr eg .Classes [(convert.wrap nA0)] .HasConst)) (not (load (addr eg .Classes [(convert.wrap nB0)] .HasConst))))))
+            (let nA u32 (if swapC (do (yield nB0)) (do (yield nA0))))
+            (let nB u32 (if swapC (do (yield nA0)) (do (yield nB0))))
+            (let aVal u32 (load (addr eg .Classes [(convert.wrap nA)] .BestVal)))
+            (let bHasC bool (load (addr eg .Classes [(convert.wrap nB)] .HasConst)))
+            (let bVal u32 (load (addr eg .Classes [(convert.wrap nB)] .BestVal)))
+            (if (and (< nc bestC) (and (!= aVal 0) (or bHasC (!= bVal 0)))) (do
+              (next nxCn (add.wrap step 1) cn nc)))
+            (if (and (= nc bestC) (and (= nAux origAux) (and bHasC (and (!= aVal 0) (and (!= aVal origA) (and (!= aVal dst) (= best @opt.EGNone))))))) (do
+              (next nxCn (add.wrap step 1) cn nc)))
+            (next nxCn (add.wrap step 1) best bestC)))
+        (if (!= bestNode @opt.EGNone) (do
+          (let bn @opt.ENode (load (addr eg .Nodes [(convert.wrap bestNode)])))
+          (let bAux u8 (field bn .Aux))
+          (let bA0 u32 (call @opt.egFind eg (field bn .A)))
+          (let bB0 u32 (call @opt.egFind eg (field bn .B)))
+          (let bSwap bool (and (call @opt.egIsCommutative bAux) (and (load (addr eg .Classes [(convert.wrap bA0)] .HasConst)) (not (load (addr eg .Classes [(convert.wrap bB0)] .HasConst))))))
+          (let bA u32 (if bSwap (do (yield bB0)) (do (yield bA0))))
+          (let bB u32 (if bSwap (do (yield bA0)) (do (yield bB0))))
+          (let lhsV u32 (load (addr eg .Classes [(convert.wrap bA)] .BestVal)))
+          (let hasC bool (load (addr eg .Classes [(convert.wrap bB)] .HasConst)))
+          (let wantC i64 (if hasC (do (yield (load (addr eg .Classes [(convert.wrap bB)] .ConstVal)))) (do (yield 0))))
+          (let rhsV u32 (if hasC (do (yield 0)) (do (yield (load (addr eg .Classes [(convert.wrap bB)] .BestVal))))))
+          (let reuseCand u32 (if (!= lhsV origA) (do (yield origA)) (do (yield origB))))
+          (let pc u32 (load (addr plan .Count)))
+          (if (< (convert.wrap pc) @opt.EGMaxFuncRews)
+            (do
+              (store (addr plan .Kind [(convert.wrap pc)]) 3)
+              (store (addr plan .Idx [(convert.wrap pc)]) idx)
+              (store (addr plan .Blk [(convert.wrap pc)]) bi)
+              (store (addr plan .Aux [(convert.wrap pc)]) bAux)
+              (store (addr plan .A [(convert.wrap pc)]) lhsV)
+              (store (addr plan .B [(convert.wrap pc)]) rhsV)
+              (store (addr plan .HasC [(convert.wrap pc)]) hasC)
+              (store (addr plan .Reuse [(convert.wrap pc)]) reuseCand)
+              (store (addr plan .Imm [(convert.wrap pc)]) wantC)
+              (store (addr plan .Count) (add.wrap pc 1)))
+            (do (store (addr plan .Overflow) true)))))))
+      (next (add.wrap k 1)))
+    (next (add.wrap rel 1)))
+  (ret))
+
+; Deterministically apply one function's planned E-Graph rewrites in canonical order.
+(func @opt.egApplyFuncPlan {:params [[m (ptr @ir.Module)] [f u32] [plan (ptr @opt.EGFuncPlan)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr plan .Count)))
+  (let pass u8 (const @ir.PassEGraph))
+  (let pure u32 (const @ir.PFPure))
+  (ret (loop [[i u32 0] [rew u32 0]]
+    (if (>= i cnt) (do (break rew)))
+    (let iu usize (convert.wrap i))
+    (let kind u8 (load (addr plan .Kind [iu])))
+    (let idx u32 (load (addr plan .Idx [iu])))
+    (let bi u32 (load (addr plan .Blk [iu])))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let dst u32 (field ins .Dst))
+    (let ty u32 (field ins .TypeID))
+    (let flags u32 (field ins .ProofFlags))
+    (let flags_pure u32 (bit_or flags @ir.PFPure))
+    (let flags_const u32 (bit_or flags_pure @ir.PFNoPanic))
+    (if (= kind 1) (do
+      (call @opt.setConst m idx dst ty (load (addr plan .Imm [iu])) flags_const)
+      (call @ir.Module.RecordLineage m f idx pass 0 false pure)
+      (next (add.wrap i 1) (add.wrap rew 1))))
+    (if (= kind 2) (do
+      (call @opt.setCopy m idx dst ty (load (addr plan .A [iu])) flags_pure)
+      (call @ir.Module.RecordLineage m f idx pass 0 false pure)
+      (next (add.wrap i 1) (add.wrap rew 1))))
+    (if (= kind 3) (do
+      (let bAux u8 (load (addr plan .Aux [iu])))
+      (let lhsV u32 (load (addr plan .A [iu])))
+      (let rhsV u32
+        (if (load (addr plan .HasC [iu]))
+          (do (yield (call @opt.materializeConst m f bi idx ty (load (addr plan .Imm [iu])) (load (addr plan .Reuse [iu])))))
+          (do (yield (load (addr plan .B [iu]))))))
+      (if (and (!= lhsV 0) (and (!= rhsV 0) (and (!= lhsV dst) (!= rhsV dst)))) (do
+        (store (addr m .Insts [(convert.wrap idx)] .Aux) bAux)
+        (store (addr m .Insts [(convert.wrap idx)] .A) lhsV)
+        (store (addr m .Insts [(convert.wrap idx)] .B) rhsV)
+        (if (or (= bAux @ir.BinShl) (= bAux @ir.BinLShr)) (do
+          (call @ir.Module.AddProofFlags m f idx pass @ir.PFShiftInRange)))
+        (call @ir.Module.RecordLineage m f idx pass 0 false pure)
+        (next (add.wrap i 1) (add.wrap rew 1))))))
+    (next (add.wrap i 1) rew))))

@@ -127,6 +127,34 @@
 (type @opt.SretRetCheck (struct [Sz u32] [Cnt u32] [Ok bool]))
 (type @opt.SretPrep (struct [StackUsed u32] [HasHazard bool]))
 
+; Per-function planned E-Graph rewrites (for race-free parallel saturation + deterministic apply).
+(const @opt.EGMaxFuncRews usize 256)
+(type @opt.EGFuncPlan (struct
+  [Count u32]
+  [Overflow bool]
+  [Kind (array u8 @opt.EGMaxFuncRews)]
+  [Idx (array u32 @opt.EGMaxFuncRews)]
+  [Blk (array u32 @opt.EGMaxFuncRews)]
+  [Aux (array u8 @opt.EGMaxFuncRews)]
+  [A (array u32 @opt.EGMaxFuncRews)]
+  [B (array u32 @opt.EGMaxFuncRews)]
+  [HasC (array bool @opt.EGMaxFuncRews)]
+  [Reuse (array u32 @opt.EGMaxFuncRews)]
+  [Imm (array i64 @opt.EGMaxFuncRews)]))
+
+; Per-function planned Andersen stack promotions (for race-free parallel escape analysis + deterministic apply).
+(const @opt.AndMaxFuncSites usize 512)
+(type @opt.AndFuncPlan (struct
+  [Count u32]
+  [Overflow bool]
+  [Idx (array u32 @opt.AndMaxFuncSites)]
+  [IsFat (array bool @opt.AndMaxFuncSites)]
+  [Ty (array u32 @opt.AndMaxFuncSites)]
+  [Bytes (array u32 @opt.AndMaxFuncSites)]
+  [Flags (array u16 @opt.AndMaxFuncSites)]
+  [Tier (array u8 @opt.AndMaxFuncSites)]
+  [CanPromo (array bool @opt.AndMaxFuncSites)]))
+
 ; Single-block small function inliner workspace (O(1) stamped value remapping).
 (const @opt.InlineMaxLeafInsts u32 16)
 (const @opt.InlineMaxNonLeafInsts u32 12)

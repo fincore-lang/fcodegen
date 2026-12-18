@@ -309,6 +309,127 @@
   (store (addr as .PromotedCount) totalProm)
   (ret totalProm))
 
+; Pure read-only per-function Andersen stack promotion planner (safe for parallel worker threads).
+; Worker uses its own `wAs` (copied ParamCaptures + local Stamp/Taint); writes ONLY to `plan`.
+(func @opt.andPromoPlanFunc {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [wAs (ptr @opt.AndersenState)] [f u32] [plan (ptr @opt.AndFuncPlan)]] :effects [State]}
+  (store (addr plan .Count) 0)
+  (store (addr plan .Overflow) false)
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+  (if (or (field fn .IsExtern) (= (field fn .BlockCount) 0)) (do (ret)))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let hasHazard bool
+    (loop [[rel u32 0] [ii u32 0]]
+      (if (>= rel bc) (do (break false)))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+      (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0)))
+      (let op u8 (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))] .Op)))
+      (if (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (= op @ir.OpContYield))) (do (break true)))
+      (next rel (add.wrap ii 1))))
+  (loop [[rel u32 0] [ii u32 0] [stackUsed u32 0]]
+    (if (>= rel bc) (do (break)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+    (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 stackUsed)))
+    (let idx u32 (add.wrap (field blk .InstStart) ii))
+    (let nx u32 (add.wrap ii 1))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+    (let op u8 (field ins .Op))
+    (let dst u32 (field ins .Dst))
+    (let isAlloca bool (and (= op @ir.OpAlloca) (= (field ins .Aux) 0)))
+    (let isLinear bool (= op @ir.OpAllocLinear))
+    (let isFatMake bool (and (= op @ir.OpFatMake) (= (field ins .Aux) 0)))
+    (if (or (= dst 0) (not (or isAlloca (or isLinear isFatMake)))) (do (next rel nx stackUsed)))
+    (if isFatMake (do
+      (let escF u16 (call @opt.andAnalyzeRoot m wAs fn dst))
+      (if (and (= escF 0) (and (not hasHazard) (<= (add.wrap stackUsed 16) @opt.AndMaxFuncStack))) (do
+        (let pc u32 (load (addr plan .Count)))
+        (if (< (convert.wrap pc) @opt.AndMaxFuncSites)
+          (do
+            (store (addr plan .Idx [(convert.wrap pc)]) idx)
+            (store (addr plan .IsFat [(convert.wrap pc)]) true)
+            (store (addr plan .CanPromo [(convert.wrap pc)]) true)
+            (store (addr plan .Count) (add.wrap pc 1)))
+          (do (store (addr plan .Overflow) true)))
+        (next rel nx (add.wrap stackUsed 16))))
+      (next rel nx stackUsed)))
+    (let ty u32 (field ins .TypeID))
+    (let b u32 (field ins .B))
+    (let bytes u32
+      (if isAlloca
+        (do
+          (let elemSz0 u32 (call @ir.TypeTable.SizeOf types ty))
+          (let elemSz u32 (if (= elemSz0 0) (do (yield 8)) (do (yield elemSz0))))
+          (if (= b 0)
+            (do (yield elemSz))
+            (do
+              (let bi usize (convert.wrap b))
+              (if (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi])))
+                (do
+                  (let cnt64 i64 (load (addr st .ConstVal [bi])))
+                  (if (and (> cnt64 0) (<= cnt64 4096))
+                    (do (yield (mul.wrap elemSz (convert.wrap cnt64))))
+                    (do (yield 0))))
+                (do (yield 0))))))
+        (do
+          (let bi usize (convert.wrap b))
+          (if (and (!= b 0) (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi]))))
+            (do
+              (let sz64 i64 (load (addr st .ConstVal [bi])))
+              (if (and (> sz64 0) (<= sz64 4096)) (do (yield (convert.wrap sz64))) (do (yield 0))))
+            (do (yield 0))))))
+    (let escFlags u16 (call @opt.andAnalyzeRoot m wAs fn dst))
+    (let alignedSz u32 (call @ir.alignUp (if (< bytes 8) (do (yield 8)) (do (yield bytes))) 8))
+    (let canPromo bool (and (= escFlags 0) (and (not hasHazard) (and (> bytes 0) (and (<= bytes @opt.AndMaxAllocBytes) (<= (add.wrap stackUsed alignedSz) @opt.AndMaxFuncStack))))))
+    (let finalFlags u16 (if canPromo (do (yield (bit_or escFlags @ir.AFStackPromo))) (do (yield escFlags))))
+    (let tier u8 (if canPromo (do (yield @ir.Tier0Stack)) (do (yield @ir.Tier1Region))))
+    (let pc u32 (load (addr plan .Count)))
+    (if (< (convert.wrap pc) @opt.AndMaxFuncSites)
+      (do
+        (store (addr plan .Idx [(convert.wrap pc)]) idx)
+        (store (addr plan .IsFat [(convert.wrap pc)]) false)
+        (store (addr plan .Ty [(convert.wrap pc)]) ty)
+        (store (addr plan .Bytes [(convert.wrap pc)]) bytes)
+        (store (addr plan .Flags [(convert.wrap pc)]) finalFlags)
+        (store (addr plan .Tier [(convert.wrap pc)]) tier)
+        (store (addr plan .CanPromo [(convert.wrap pc)]) canPromo)
+        (store (addr plan .Count) (add.wrap pc 1)))
+      (do (store (addr plan .Overflow) true)))
+    (if canPromo
+      (do (next rel nx (add.wrap stackUsed alignedSz)))
+      (do (next rel nx stackUsed))))
+  (ret))
+
+; Deterministically apply one function's planned Andersen stack promotions in canonical order.
+(func @opt.andApplyFuncPlan {:params [[m (ptr @ir.Module)] [f u32] [plan (ptr @opt.AndFuncPlan)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr plan .Count)))
+  (let maxAllocs u32 (convert.wrap @ir.MaxAllocs))
+  (ret (loop [[i u32 0] [prom u32 0]]
+    (if (>= i cnt) (do (break prom)))
+    (let iu usize (convert.wrap i))
+    (let idx u32 (load (addr plan .Idx [iu])))
+    (if (load (addr plan .IsFat [iu]))
+      (do
+        (store (addr m .Insts [(convert.wrap idx)] .Aux) 1)
+        (call @ir.Module.RecordLineage m f idx @ir.PassAndersen 0 false @ir.PFPure)
+        (next (add.wrap i 1) (add.wrap prom 1)))
+      (do
+        (let ty u32 (load (addr plan .Ty [iu])))
+        (let bytes u32 (load (addr plan .Bytes [iu])))
+        (let flags u16 (load (addr plan .Flags [iu])))
+        (let tier u8 (load (addr plan .Tier [iu])))
+        (let canPromo bool (load (addr plan .CanPromo [iu])))
+        (let ac u32 (load (addr m .AllocCount)))
+        (if (< ac maxAllocs) (do
+          (store (addr m .Allocs [(convert.wrap ac)]) (make f idx ty bytes flags tier 0))
+          (store (addr m .AllocCount) (add.wrap ac 1))))
+        (if canPromo (do
+          (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+          (store (addr m .Insts [(convert.wrap idx)]) (make @ir.OpAlloca 1 (field ins .File) (field ins .Dst) ty 0 0 bytes (field ins .ProofFlags) (field ins .Line)))
+          (call @ir.Module.RecordLineage m f idx @ir.PassAndersen 0 false @ir.PFPure)
+          (next (add.wrap i 1) (add.wrap prom 1))))
+        (next (add.wrap i 1) prom))))))
+
 (func @opt.sretIsEntryOrTest {:params [[m (ptr @ir.Module)] [f u32]] :ret bool :effects [State]}
   (let fi i32 (convert.wrap f))
   (if (or (= fi (load (addr m .EntryFunc))) (or (= fi (load (addr m .InitFunc))) (= fi (load (addr m .StreamFunc))))) (do (ret true)))

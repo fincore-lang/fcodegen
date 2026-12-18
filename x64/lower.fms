@@ -12,8 +12,12 @@
 (const @x64.ChunkMaxLabels usize 16384)
 (const @x64.ChunkMaxLines usize 16384)
 (const @x64.MaxWorkers usize 8)
-(const @x64.WorkerStackSz usize 262144)
-(const @x64.WorkerHeapSz usize 16777216)
+(const @x64.WorkerArenaSz u64 25432064) ; 256 KiB stack + 4 KiB R12 + 24 MiB R15 bump heap (lazy mmap)
+(const @x64.JobCodegen u8 0)
+(const @x64.JobEGraph u8 1)
+(const @x64.JobAndersen u8 2)
+(const @x64.JobBench u8 3)
+(const @x64.MaxQueuePerWorker usize 4096)
 
 ; Per-function isolated codegen workspace (reusable across functions; zero shared mutable state).
 (type @x64.FuncWork (struct
@@ -707,7 +711,17 @@
         (if (call @ir.BytesEq fnm (bytes_of (text "x64.workerEntry"))) (do (break f)))
         (next (add.wrap f 1))))
     (call @x64.FuncWork.reset w 0 0)
-    ; RDI=stackBase, RSI=ctid, RDX=arg, RCX=r15Heap, R8=r12Eff
+    ; RDI=arenaBase (256 KiB stack | 4 KiB R12 | 24 MiB R15), RSI=ctid, RDX=arg
+    ; r8 = arenaBase + 262144 (r12Eff), rcx = arenaBase + 266240 (r15Heap)
+    ; lea r8, [rdi + 262144] (4C 8D 87 imm32); lea rcx, [rdi + 266240] (48 8D 8F imm32)
+    (call @x64.FuncWork.emit1 w 76)
+    (call @x64.FuncWork.emit1 w 141)
+    (call @x64.FuncWork.emit1 w 135)
+    (call @x64.FuncWork.emit4 w 262144)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 141)
+    (call @x64.FuncWork.emit1 w 143)
+    (call @x64.FuncWork.emit4 w 266240)
     ; add rdi, 262144 (48 81 C7 imm32); and rdi, -16 (48 83 E7 F0); sub rdi, 32 (48 83 EF 20)
     (call @x64.FuncWork.emit1 w 72)
     (call @x64.FuncWork.emit1 w 129)
@@ -795,6 +809,46 @@
     (call @x64.FuncWork.emit1 w 5)
     (call @x64.FuncWork.emit1 w 15)
     (call @x64.FuncWork.emit1 w 11)
+    (call @x64.FuncWork.pack w out)
+    (ret true)))
+  (if (call @ir.BytesEq nm (bytes_of (text "x64.rt.mmapAnon"))) (do
+    (call @x64.FuncWork.reset w 0 0)
+    ; SYS_mmap(0, len=rdi, PROT_RW=3, MAP_PRIV_ANON=34, -1, 0) -> rax
+    ; mov rsi, rdi (48 89 FE); xor edi, edi (31 FF); mov edx, 3 (BA imm32)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 254)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 255)
+    (call @x64.FuncWork.emit1 w 186)
+    (call @x64.FuncWork.emit4 w 3)
+    ; mov r10d, 34 (41 BA imm32); mov r8, -1 (49 C7 C0 FF FF FF FF); xor r9d, r9d (45 31 C9)
+    (call @x64.FuncWork.emit1 w 65)
+    (call @x64.FuncWork.emit1 w 186)
+    (call @x64.FuncWork.emit4 w 34)
+    (call @x64.FuncWork.emit1 w 73)
+    (call @x64.FuncWork.emit1 w 199)
+    (call @x64.FuncWork.emit1 w 192)
+    (call @x64.FuncWork.emit4 w 4294967295)
+    (call @x64.FuncWork.emit1 w 69)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 201)
+    ; mov eax, 9 (SYS_mmap) (B8 imm32); syscall (0F 05); ret (C3)
+    (call @x64.FuncWork.emit1 w 184)
+    (call @x64.FuncWork.emit4 w 9)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 5)
+    (call @x64.FuncWork.emit1 w 195)
+    (call @x64.FuncWork.pack w out)
+    (ret true)))
+  (if (call @ir.BytesEq nm (bytes_of (text "x64.rt.munmapAnon"))) (do
+    (call @x64.FuncWork.reset w 0 0)
+    ; SYS_munmap(ptr=rdi, len=rsi) = syscall 11; ret
+    (call @x64.FuncWork.emit1 w 184)
+    (call @x64.FuncWork.emit4 w 11)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 5)
+    (call @x64.FuncWork.emit1 w 195)
     (call @x64.FuncWork.pack w out)
     (ret true)))
   (ret false))
@@ -3092,18 +3146,36 @@
     (next (add.wrap f 1)))
   (ret))
 
-; Multi-threaded codegen worker pool (Phase 3.2: Linux OS threads via zero-libc clone + futex).
+; M:N Work-Stealing Scheduler (Phase 3.3: Linux OS threads via zero-libc clone + futex + mmap).
+; Each worker wi has its own local queue Q[wi][0..QLen[wi]-1] + atomic cursor QHead[wi].
+; Workers drain their own queue first and steal from other workers (vi = (wi+1)%W..) when empty.
+(type @x64.WorkerQueue (struct
+  [Tasks (array u32 @x64.MaxQueuePerWorker)]
+  [Len u32]
+  [Head u32]))
+
 (type @x64.WorkerShared (struct
+  [JobKind u8]
+  [WorkerCount u32]
   [Ctx (ptr @x64.SimpleCtx)]
   [Mod (ptr @ir.Module)]
+  [OptSt (ptr @opt.OptState)]
+  [AndSrc (ptr @opt.AndersenState)]
+  [IsConst (slice bool)]
+  [ConstVal (slice i64)]
   [Chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs))]
-  [LiveFids (array u32 @x64.MaxFuncs)]
-  [LiveCount u32]
-  [NextTask u32]))
+  [EGPlans (ptr (array (ptr @opt.EGFuncPlan) @ir.MaxFuncs))]
+  [EGHas (ptr (array bool @ir.MaxFuncs))]
+  [AndPlans (ptr (array (ptr @opt.AndFuncPlan) @ir.MaxFuncs))]
+  [AndHas (ptr (array bool @ir.MaxFuncs))]
+  [BenchOut (array u64 64)]
+  [BenchIters u64]
+  [Queues (array @x64.WorkerQueue @x64.MaxWorkers)]))
 
 (type @x64.WorkerSlot (struct
   [Shared (ptr @x64.WorkerShared)]
-  [Work (ptr @x64.FuncWork)]
+  [WorkerId u32]
+  [Arena (ptr u8)]
   [Ctid u32]))
 
 ; Fallback bodies for K1a (single-threaded fms2zig bootstrap); replaced by native x86-64 machine code in K1b.
@@ -3117,24 +3189,327 @@
   (if (= (load ctid) 0) (do (ret)))
   (ret))
 
-(func @x64.rt.spawnWorkerThread {:params [[stackBase (ptr u8)] [ctid (ptr u32)] [arg (ptr @x64.WorkerSlot)] [r15Heap (ptr u8)] [r12Eff (ptr u8)]] :ret i64 :effects [State]}
+(func @x64.rt.spawnWorkerThread {:params [[arenaBase (ptr u8)] [ctid (ptr u32)] [arg (ptr @x64.WorkerSlot)]] :ret i64 :effects [State]}
   (if (= (load ctid) 0) (do (ret -1)))
   (ret -1))
 
+(func @x64.rt.mmapAnon {:params [[sz u64]] :ret (ptr u8) :effects [Alloc State]}
+  (if (= sz 0) (do (ret (new))))
+  (ret (new)))
+
+(func @x64.rt.munmapAnon {:params [[p (ptr u8)] [sz u64]] :effects [State]}
+  (if (= sz 0) (do (ret)))
+  (ret))
+
+; CPU-intensive deterministic task for M:N work-stealing benchmark.
+(func @x64.benchMix {:params [[taskId u32] [iters u64]] :ret u64}
+  (let seed u64 (bit_xor (mul.wrap (add.wrap (convert.wrap taskId) 1) 11400714819323198485) 14695981039346656037))
+  (ret (loop [[i u64 0] [x u64 seed]]
+    (if (>= i iters) (do (break x)))
+    (let z1 u64 (mul.wrap (bit_xor x (shr x 30)) 13787848793156543929))
+    (let z2 u64 (mul.wrap (bit_xor z1 (shr z1 27)) 10723151780598845931))
+    (next (add.wrap i 1) (bit_xor z2 (shr z2 31))))))
+
+; Claim next task from own queue first, else steal from victim queues (wi+1)%W .. (wi+W-1)%W.
+; Returns taskId + 1, or 0 when all queues are exhausted.
+(func @x64.wsStealNext {:params [[sh (ptr @x64.WorkerShared)] [wi u32]] :ret u32 :effects [State]}
+  (let wCnt u32 (load (addr sh .WorkerCount)))
+  (ret (loop [[off u32 0]]
+    (if (>= off wCnt) (do (break 0)))
+    (let sum u32 (add.wrap wi off))
+    (let qid u32 (if (>= sum wCnt) (do (yield (sub.wrap sum wCnt))) (do (yield sum))))
+    (let qLen u32 (load (addr sh .Queues [qid] .Len)))
+    (let curH u32 (load (addr sh .Queues [qid] .Head)))
+    (if (< curH qLen) (do
+      (let idx u32 (call @x64.rt.atomicFetchAddU32 (addr sh .Queues [qid] .Head) 1))
+      (if (< idx qLen) (do
+        (break (add.wrap (load (addr sh .Queues [qid] .Tasks [idx])) 1))))))
+    (next (add.wrap off 1)))))
+
 (func @x64.workerEntry {:params [[slot (ptr @x64.WorkerSlot)]] :effects [Alloc State]}
   (let sh (ptr @x64.WorkerShared) (load (addr slot .Shared)))
-  (let work (ptr @x64.FuncWork) (load (addr slot .Work)))
-  (let ctx (ptr @x64.SimpleCtx) (load (addr sh .Ctx)))
-  (let m (ptr @ir.Module) (load (addr sh .Mod)))
-  (let chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs)) (load (addr sh .Chunks)))
-  (let total u32 (load (addr sh .LiveCount)))
-  (loop []
-    (let idx u32 (call @x64.rt.atomicFetchAddU32 (addr sh .NextTask) 1))
-    (if (>= idx total) (do (break)))
-    (let f u32 (load (addr sh .LiveFids [idx])))
-    (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))
-    (next))
+  (let wi u32 (load (addr slot .WorkerId)))
+  (let kind u8 (load (addr sh .JobKind)))
+  (if (= kind @x64.JobCodegen) (do
+    (let work (ptr @x64.FuncWork) (new))
+    (let ctx (ptr @x64.SimpleCtx) (load (addr sh .Ctx)))
+    (let m (ptr @ir.Module) (load (addr sh .Mod)))
+    (let chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs)) (load (addr sh .Chunks)))
+    (loop []
+      (let t1 u32 (call @x64.wsStealNext sh wi))
+      (if (= t1 0) (do (break)))
+      (let f u32 (sub.wrap t1 1))
+      (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))
+      (next))
+    (ret)))
+  (if (= kind @x64.JobEGraph) (do
+    (let eg (ptr @opt.EGraph) (new))
+    (let m (ptr @ir.Module) (load (addr sh .Mod)))
+    (let isC (slice bool) (load (addr sh .IsConst)))
+    (let cVal (slice i64) (load (addr sh .ConstVal)))
+    (let plans (ptr (array (ptr @opt.EGFuncPlan) @ir.MaxFuncs)) (load (addr sh .EGPlans)))
+    (let hasArr (ptr (array bool @ir.MaxFuncs)) (load (addr sh .EGHas)))
+    (let tmp (ptr @opt.EGFuncPlan) (new))
+    (loop []
+      (let t1 u32 (call @x64.wsStealNext sh wi))
+      (if (= t1 0) (do (break)))
+      (let f u32 (sub.wrap t1 1))
+      (call @opt.egPlanFunc m isC cVal eg f tmp)
+      (if (or (> (load (addr tmp .Count)) 0) (load (addr tmp .Overflow))) (do
+        (let dst (ptr @opt.EGFuncPlan) (new))
+        (store dst (load tmp))
+        (store (addr plans [f]) dst)
+        (store (addr hasArr [f]) true)))
+      (next))
+    (ret)))
+  (if (= kind @x64.JobAndersen) (do
+    (let wAs (ptr @opt.AndersenState) (new))
+    (let srcAs (ptr @opt.AndersenState) (load (addr sh .AndSrc)))
+    (let m (ptr @ir.Module) (load (addr sh .Mod)))
+    (let st (ptr @opt.OptState) (load (addr sh .OptSt)))
+    (let plans (ptr (array (ptr @opt.AndFuncPlan) @ir.MaxFuncs)) (load (addr sh .AndPlans)))
+    (let hasArr (ptr (array bool @ir.MaxFuncs)) (load (addr sh .AndHas)))
+    ; Copy only used ParamCaptures (fcnt * 16 bytes) into worker-local AndersenState.
+    (let capN usize (mul.wrap (convert.wrap (load (addr m .FuncCount))) (convert.wrap @opt.AndMaxParams)))
+    (let capLim usize (if (> capN @opt.AndCapEntries) (do (yield @opt.AndCapEntries)) (do (yield capN))))
+    (loop [[k usize 0]]
+      (if (>= k capLim) (do (break)))
+      (store (addr wAs .ParamCaptures [k]) (load (addr srcAs .ParamCaptures [k])))
+      (next (add.wrap k 1)))
+    (let tmp (ptr @opt.AndFuncPlan) (new))
+    (loop []
+      (let t1 u32 (call @x64.wsStealNext sh wi))
+      (if (= t1 0) (do (break)))
+      (let f u32 (sub.wrap t1 1))
+      (call @opt.andPromoPlanFunc m st wAs f tmp)
+      (if (or (> (load (addr tmp .Count)) 0) (load (addr tmp .Overflow))) (do
+        (let dst (ptr @opt.AndFuncPlan) (new))
+        (store dst (load tmp))
+        (store (addr plans [f]) dst)
+        (store (addr hasArr [f]) true)))
+      (next))
+    (ret)))
+  (if (= kind @x64.JobBench) (do
+    (let iters u64 (load (addr sh .BenchIters)))
+    (loop []
+      (let t1 u32 (call @x64.wsStealNext sh wi))
+      (if (= t1 0) (do (break)))
+      (let tid u32 (sub.wrap t1 1))
+      (if (< tid 64) (do
+        (store (addr sh .BenchOut [tid]) (call @x64.benchMix tid iters))))
+      (next))
+    (ret)))
   (ret))
+
+; Dispatch tasks[0..taskCnt-1] across wCnt OS threads using M:N work-stealing.
+; Worker arenas are allocated with lazy SYS_mmap and returned in `slots` for unmap after merge.
+(func @x64.wsDispatch {:params [[sh (ptr @x64.WorkerShared)] [slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers))] [tasks (ptr (array u32 @x64.MaxFuncs))] [taskCnt u32] [jobs u32]] :ret u32 :effects [Alloc State]}
+  (let maxW u32 (convert.wrap @x64.MaxWorkers))
+  (let w0 u32 (if (> jobs maxW) (do (yield maxW)) (do (yield jobs))))
+  (let w1 u32 (if (= w0 0) (do (yield 1)) (do (yield w0))))
+  (let wCnt u32 (if (> w1 taskCnt) (do (yield taskCnt)) (do (yield w1))))
+  (if (= wCnt 0) (do (ret 0)))
+  (store (addr sh .WorkerCount) wCnt)
+  ; Reset per-worker queues and distribute tasks round-robin across workers.
+  (loop [[wi u32 0]]
+    (if (>= wi wCnt) (do (break)))
+    (store (addr sh .Queues [wi] .Len) 0)
+    (store (addr sh .Queues [wi] .Head) 0)
+    (store (addr slots [wi] .Shared) sh)
+    (store (addr slots [wi] .WorkerId) wi)
+    (store (addr slots [wi] .Ctid) 1)
+    (next (add.wrap wi 1)))
+  (loop [[ti u32 0]]
+    (if (>= ti taskCnt) (do (break)))
+    (let qid u32 (rem ti wCnt))
+    (let ql u32 (load (addr sh .Queues [qid] .Len)))
+    (if (< (convert.wrap ql) @x64.MaxQueuePerWorker) (do
+      (store (addr sh .Queues [qid] .Tasks [ql]) (load (addr tasks [ti])))
+      (store (addr sh .Queues [qid] .Len) (add.wrap ql 1))))
+    (next (add.wrap ti 1)))
+  ; Spawn OS threads 1..wCnt-1 with zero-cost lazy SYS_mmap arenas.
+  (loop [[wi u32 1]]
+    (if (>= wi wCnt) (do (break)))
+    (let arena (ptr u8) (call @x64.rt.mmapAnon @x64.WorkerArenaSz))
+    (store (addr slots [wi] .Arena) arena)
+    (let tid i64 (call @x64.rt.spawnWorkerThread arena (addr slots [wi] .Ctid) (addr slots [wi])))
+    (if (< tid 0) (do (store (addr slots [wi] .Ctid) 0)))
+    (next (add.wrap wi 1)))
+  ; Main thread participates as worker 0, then joins workers 1..wCnt-1 via futex.
+  (call @x64.workerEntry (addr slots [0]))
+  (loop [[wi u32 1]]
+    (if (>= wi wCnt) (do (break)))
+    (call @x64.rt.futexWaitZero (addr slots [wi] .Ctid))
+    (next (add.wrap wi 1)))
+  (ret wCnt))
+
+(func @x64.wsCleanup {:params [[slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers))] [wCnt u32]] :effects [State]}
+  (loop [[wi u32 1]]
+    (if (>= wi wCnt) (do (break)))
+    (call @x64.rt.munmapAnon (load (addr slots [wi] .Arena)) @x64.WorkerArenaSz)
+    (next (add.wrap wi 1)))
+  (ret))
+
+; Run M = 16 CPU-intensive tasks on `jobs` OS threads via M:N work-stealing and return deterministic hash.
+(func @x64.runWorkStealingBench {:params [[jobs u32] [iters u64]] :ret u64 :effects [Alloc State]}
+  (let sh (ptr @x64.WorkerShared) (new))
+  (store (addr sh .JobKind) @x64.JobBench)
+  (store (addr sh .BenchIters) iters)
+  (let tasks (ptr (array u32 @x64.MaxFuncs)) (new))
+  (loop [[i u32 0]]
+    (if (>= i 16) (do (break)))
+    (store (addr tasks [i]) i)
+    (next (add.wrap i 1)))
+  (let slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers)) (new))
+  (let wCnt u32 (call @x64.wsDispatch sh slots tasks 16 jobs))
+  (let acc u64
+    (loop [[i u32 0] [h u64 0]]
+      (if (>= i 16) (do (break h)))
+      (next (add.wrap i 1) (bit_xor h (load (addr sh .BenchOut [i]))))))
+  (call @x64.wsCleanup slots wCnt)
+  (ret acc))
+
+; Parallel OptimizeSteps (Phase 3.3): runs E-Graph saturation and Andersen stack promotion
+; across `jobs` OS threads via M:N work-stealing, with strict fid=0..fcnt-1 deterministic apply!
+(func @x64.OptimizeStepsParallel {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [limit u32] [jobs u32]] :ret u32 :effects [Alloc State]}
+  (if (<= jobs 1) (do (ret (call @opt.OptimizeSteps m st limit))))
+  (store (addr st .Steps) 0)
+  (let h0 u64 (call @opt.OptState.hash st m))
+  (store (addr st .Hash) h0)
+  (let ist (ptr @opt.InlineState) (new))
+  (let inlined u32 (call @opt.RunInline m ist))
+  (if (!= inlined 0) (do
+    (if (call @opt.OptState.step st m @ir.PassOptCopyProp @ir.ProofRewrite inlined limit) (do
+      (ret (load (addr st .Steps)))))))
+  ; Build LPT-sorted list of non-extern functions once for all parallel rounds.
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (let tasks (ptr (array u32 @x64.MaxFuncs)) (new))
+  (let weights (ptr (array u32 @x64.MaxFuncs)) (new))
+  (let tCnt u32
+    (loop [[f u32 0] [tc u32 0]]
+      (if (or (>= f fcnt) (>= (convert.wrap f) @x64.MaxFuncs)) (do (break tc)))
+      (if (and (not (load (addr m .Funcs [f] .IsExtern))) (> (load (addr m .Funcs [f] .BlockCount)) 0)) (do
+        (store (addr tasks [tc]) f)
+        (store (addr weights [tc]) (call @x64.funcInstCount m f))
+        (next (add.wrap f 1) (add.wrap tc 1))))
+      (next (add.wrap f 1) tc)))
+  (loop [[i u32 1]]
+    (if (>= i tCnt) (do (break)))
+    (let kf u32 (load (addr tasks [i])))
+    (let kw u32 (load (addr weights [i])))
+    (let pos u32
+      (loop [[j u32 i]]
+        (if (= j 0) (do (break 0)))
+        (let prev u32 (sub.wrap j 1))
+        (if (>= (load (addr weights [prev])) kw) (do (break j)))
+        (store (addr tasks [j]) (load (addr tasks [prev])))
+        (store (addr weights [j]) (load (addr weights [prev])))
+        (next prev)))
+    (store (addr tasks [pos]) kf)
+    (store (addr weights [pos]) kw)
+    (next (add.wrap i 1)))
+
+  (let sh (ptr @x64.WorkerShared) (new))
+  (let slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers)) (new))
+  (let egPlans (ptr (array (ptr @opt.EGFuncPlan) @ir.MaxFuncs)) (new))
+  (let egHas (ptr (array bool @ir.MaxFuncs)) (new))
+
+  (loop [[round u32 0]]
+    (if (>= round @opt.MaxRounds) (do (break)))
+    (call @opt.OptState.reset st (load (addr m .ValCount)))
+    (let elided u32 (call @opt.collect m st))
+    (if (!= elided 0) (do
+      (if (call @opt.OptState.step st m @ir.PassOptAssertElide @ir.ProofDischarge elided limit) (do
+        (ret (load (addr st .Steps)))))))
+    (let copies u32 (call @opt.copyProp m st))
+    (if (!= copies 0) (do
+      (if (call @opt.OptState.step st m @ir.PassOptCopyProp @ir.ProofRewrite copies limit) (do
+        (ret (load (addr st .Steps)))))))
+    (let guards u32 (if (= round 0) (do (yield (call @opt.RunBCE m st))) (do (yield 0))))
+    (if (!= guards 0) (do
+      (if (call @opt.OptState.step st m @ir.PassVRange @ir.ProofRewrite guards limit) (do
+        (ret (load (addr st .Steps)))))))
+    (let preFold u32 (load (addr m .OptFolded)))
+    (call @opt.fold m st)
+    (let folded u32 (sub.wrap (load (addr m .OptFolded)) preFold))
+    (if (!= folded 0) (do
+      (if (call @opt.OptState.step st m @ir.PassOptFold @ir.ProofRewrite folded limit) (do
+        (ret (load (addr st .Steps)))))))
+    ; 4. Parallel E-Graph saturation across `jobs` threads + strict fid=0..fcnt-1 apply!
+    (let hi usize (convert.wrap (load (addr m .ValCount))))
+    (let is_const (slice bool) (slice (addr st .IsConst) 0 hi hi))
+    (let const_val (slice i64) (slice (addr st .ConstVal) 0 hi hi))
+    (loop [[f u32 0]]
+      (if (>= f fcnt) (do (break)))
+      (store (addr egHas [f]) false)
+      (next (add.wrap f 1)))
+    (store (addr sh .JobKind) @x64.JobEGraph)
+    (store (addr sh .Mod) m)
+    (store (addr sh .IsConst) is_const)
+    (store (addr sh .ConstVal) const_val)
+    (store (addr sh .EGPlans) egPlans)
+    (store (addr sh .EGHas) egHas)
+    (let wEg u32 (call @x64.wsDispatch sh slots tasks tCnt jobs))
+    (let rewrites u32
+      (loop [[f u32 0] [tot u32 0]]
+        (if (>= f fcnt) (do (break tot)))
+        (if (load (addr egHas [f]))
+          (do
+            (let p (ptr @opt.EGFuncPlan) (load (addr egPlans [f])))
+            (if (not (load (addr p .Overflow)))
+              (do (next (add.wrap f 1) (add.wrap tot (call @opt.egApplyFuncPlan m f p))))
+              (do (next (add.wrap f 1) tot))))
+          (do (next (add.wrap f 1) tot)))))
+    (call @x64.wsCleanup slots wEg)
+    (store (addr m .EGraphRewrites) (add.wrap (load (addr m .EGraphRewrites)) rewrites))
+    (if (!= rewrites 0) (do
+      (if (call @opt.OptState.step st m @ir.PassEGraph @ir.ProofRewrite rewrites limit) (do
+        (ret (load (addr st .Steps)))))))
+    ; 4b. Local heap alloc elision + 5. Pure DCE
+    (let allocs u32 (call @opt.runLocalAllocElide m st))
+    (if (!= allocs 0) (do
+      (if (call @opt.OptState.step st m @ir.PassOptDCE @ir.ProofRewrite allocs limit) (do
+        (ret (load (addr st .Steps)))))))
+    (call @opt.countUses m st)
+    (let dead u32 (call @opt.pureDCE m st))
+    (if (!= dead 0) (do
+      (if (call @opt.OptState.step st m @ir.PassOptDCE @ir.ProofRewrite dead limit) (do
+        (ret (load (addr st .Steps)))))))
+    (let changed bool (or (or (or (!= elided 0) (!= copies 0)) (!= folded 0)) (or (or (!= rewrites 0) (!= allocs 0)) (!= dead 0))))
+    (if (and (= guards 0) (not changed)) (do (break)))
+    (next (add.wrap round 1)))
+
+  ; 6. Interprocedural Andersen + Parallel Stack Promotion + PromoteSret
+  (let curSteps u32 (load (addr st .Steps)))
+  (if (or (= limit 0) (< curSteps limit)) (do
+    (let as (ptr @opt.AndersenState) (new))
+    (call @opt.RunAndersen m as)
+    (store (addr m .AllocCount) 0)
+    (let andPlans (ptr (array (ptr @opt.AndFuncPlan) @ir.MaxFuncs)) (new))
+    (let andHas (ptr (array bool @ir.MaxFuncs)) (new))
+    (store (addr sh .JobKind) @x64.JobAndersen)
+    (store (addr sh .Mod) m)
+    (store (addr sh .OptSt) st)
+    (store (addr sh .AndSrc) as)
+    (store (addr sh .AndPlans) andPlans)
+    (store (addr sh .AndHas) andHas)
+    (let wAnd u32 (call @x64.wsDispatch sh slots tasks tCnt jobs))
+    (let promo1 u32
+      (loop [[f u32 0] [tot u32 0]]
+        (if (>= f fcnt) (do (break tot)))
+        (if (load (addr andHas [f]))
+          (do (next (add.wrap f 1) (add.wrap tot (call @opt.andApplyFuncPlan m f (load (addr andPlans [f]))))))
+          (do (next (add.wrap f 1) tot)))))
+    (call @x64.wsCleanup slots wAnd)
+    (let sretProm u32 (call @opt.PromoteSret m st as))
+    (let promo u32 (add.wrap promo1 sretProm))
+    (store (addr as .PromotedCount) promo)
+    (if (!= promo 0) (do
+      (let _ bool (call @opt.OptState.step st m @ir.PassAndersen @ir.ProofRewrite promo limit))))))
+
+  (if (not (or (load (addr st .Recorded)) (load (addr st .Plain)))) (do
+    (let _ bool (call @ir.Module.RecordProofStep m @ir.PassOptFold @ir.ProofRefl (load (addr st .Hash)) (load (addr st .Hash)) 0 0))))
+  (ret (load (addr st .Steps))))
 
 (func @x64.funcInstCount {:params [[m (ptr @ir.Module)] [f u32]] :ret u32 :effects [State]}
   (let bStart u32 (load (addr m .Funcs [f] .BlockStart)))
@@ -3164,67 +3539,41 @@
   (if (> jobs 1)
     (do
       ; Collect live non-extern functions and sort descending by InstCount (LPT scheduling).
-      (let sh (ptr @x64.WorkerShared) (new))
-      (store (addr sh .Ctx) ctx)
-      (store (addr sh .Mod) m)
-      (store (addr sh .Chunks) chunks)
-      (store (addr sh .NextTask) 0)
+      (let tasks (ptr (array u32 @x64.MaxFuncs)) (new))
+      (let weights (ptr (array u32 @x64.MaxFuncs)) (new))
       (let liveCnt u32
         (loop [[f u32 0] [lc u32 0]]
           (if (or (>= f fcnt) (>= (convert.wrap f) @x64.MaxFuncs)) (do (break lc)))
           (if (and (not (load (addr m .Funcs [f] .IsExtern)))
                    (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-            (store (addr sh .LiveFids [lc]) f)
+            (store (addr tasks [lc]) f)
+            (store (addr weights [lc]) (call @x64.funcInstCount m f))
             (next (add.wrap f 1) (add.wrap lc 1))))
           (next (add.wrap f 1) lc)))
-      (store (addr sh .LiveCount) liveCnt)
-      ; Insertion sort descending by instruction count for balanced multi-core load.
-      (let weights (ptr (array u32 @x64.MaxFuncs)) (new))
-      (loop [[i u32 0]]
-        (if (>= i liveCnt) (do (break)))
-        (store (addr weights [i]) (call @x64.funcInstCount m (load (addr sh .LiveFids [i]))))
-        (next (add.wrap i 1)))
       (loop [[i u32 1]]
         (if (>= i liveCnt) (do (break)))
-        (let kf u32 (load (addr sh .LiveFids [i])))
+        (let kf u32 (load (addr tasks [i])))
         (let kw u32 (load (addr weights [i])))
         (let pos u32
           (loop [[j u32 i]]
             (if (= j 0) (do (break 0)))
             (let prev u32 (sub.wrap j 1))
             (if (>= (load (addr weights [prev])) kw) (do (break j)))
-            (store (addr sh .LiveFids [j]) (load (addr sh .LiveFids [prev])))
+            (store (addr tasks [j]) (load (addr tasks [prev])))
             (store (addr weights [j]) (load (addr weights [prev])))
             (next prev)))
-        (store (addr sh .LiveFids [pos]) kf)
+        (store (addr tasks [pos]) kf)
         (store (addr weights [pos]) kw)
         (next (add.wrap i 1)))
-      ; Clamp worker count to min(jobs, MaxWorkers, liveCnt).
-      (let maxW u32 (convert.wrap @x64.MaxWorkers))
-      (let w0 u32 (if (> jobs maxW) (do (yield maxW)) (do (yield jobs))))
-      (let wCnt u32 (if (> w0 liveCnt) (do (yield liveCnt)) (do (yield w0))))
+      (let sh (ptr @x64.WorkerShared) (new))
+      (store (addr sh .JobKind) @x64.JobCodegen)
+      (store (addr sh .Ctx) ctx)
+      (store (addr sh .Mod) m)
+      (store (addr sh .Chunks) chunks)
       (let slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers)) (new))
-      (loop [[wi u32 0]]
-        (if (>= wi wCnt) (do (break)))
-        (store (addr slots [wi] .Shared) sh)
-        (store (addr slots [wi] .Work) (new))
-        (store (addr slots [wi] .Ctid) 1)
-        (next (add.wrap wi 1)))
-      ; Spawn OS worker threads 1..wCnt-1 with dedicated stack, R15 heap, and R12 table.
-      (loop [[wi u32 1]]
-        (if (>= wi wCnt) (do (break)))
-        (let stBuf (slice u8) (new_slice @x64.WorkerStackSz @x64.WorkerStackSz))
-        (let hpBuf (slice u8) (new_slice @x64.WorkerHeapSz @x64.WorkerHeapSz))
-        (let efBuf (slice u8) (new_slice 4096 4096))
-        (let tid i64 (call @x64.rt.spawnWorkerThread (addr stBuf [0]) (addr slots [wi] .Ctid) (addr slots [wi]) (addr hpBuf [0]) (addr efBuf [0])))
-        (if (< tid 0) (do (store (addr slots [wi] .Ctid) 0)))
-        (next (add.wrap wi 1)))
-      ; Main thread participates as worker 0, then joins workers 1..wCnt-1 via futex.
-      (if (> wCnt 0) (do (call @x64.workerEntry (addr slots [0]))))
-      (loop [[wi u32 1]]
-        (if (>= wi wCnt) (do (break)))
-        (call @x64.rt.futexWaitZero (addr slots [wi] .Ctid))
-        (next (add.wrap wi 1))))
+      (let wCnt u32 (call @x64.wsDispatch sh slots tasks liveCnt jobs))
+      (call @x64.mergeFuncChunks s ctx chunks fcnt)
+      (call @x64.wsCleanup slots wCnt))
     (do
       ; Sequential single-worker path (jobs <= 1): zero clone syscalls, supports Forward/Reverse/EvenOdd.
       (let work (ptr @x64.FuncWork) (new))
@@ -3258,9 +3607,8 @@
               (if (and (not (load (addr m .Funcs [f] .IsExtern)))
                        (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
                 (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
-              (next (add.wrap f 1)))))))))
-
-  (call @x64.mergeFuncChunks s ctx chunks fcnt)
+              (next (add.wrap f 1)))))))
+      (call @x64.mergeFuncChunks s ctx chunks fcnt)))
   (store (addr ctx .RoBytes) (load (addr s .RoLen)))
   (if (or (load (addr s .RoOver)) (load (addr s .CodeOver)))
     (do (store (addr ctx .LayoutOverflow) true))))

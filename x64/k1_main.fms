@@ -30,6 +30,22 @@
           (do (call @k1a.diag (text "K1: expected --jobs=1..8\n")) (ret 5)))
         (store (addr ctx .Jobs) (convert.wrap (sub.wrap d 48)))
         (next (add.wrap i 1) mem)))
+      (if (call @k1a.prefix arg (text "--bench-ws=")) (do
+        (let d u8 (load (addr arg [11])))
+        (let z u8 (load (addr arg [12])))
+        (if (or (!= z 0) (or (< d 49) (> d 56)))
+          (do (call @k1a.diag (text "K1: expected --bench-ws=1..8\n")) (ret 5)))
+        (let bj u32 (convert.wrap (sub.wrap d 48)))
+        (let h u64 (call @x64.runWorkStealingBench bj 4000000))
+        (let hex (slice u8) (new_slice 17 17))
+        (loop [[k usize 0]]
+          (if (>= k 16) (do (break)))
+          (let nib u8 (convert.wrap (bit_and (shr h (convert.wrap (mul.wrap (sub.wrap 15 k) 4))) 15)))
+          (store (addr hex [k]) (if (< nib 10) (do (yield (add.wrap 48 nib))) (do (yield (add.wrap 87 nib)))))
+          (next (add.wrap k 1)))
+        (store (addr hex [16]) 10)
+        (call @k1a.writeAll 1 hex)
+        (ret 0)))
       (if (call @k1a.prefix arg (text "--report-html")) (do
         (if (or (!= (load (addr arg [13])) 61) (!= (load (addr path [0])) 0))
           (do (call @k1a.diag (text "K1: expected one --report-html=PATH\n")) (ret 5)))
