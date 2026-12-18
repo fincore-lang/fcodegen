@@ -405,10 +405,45 @@
   (if (!= (call @mem.visits m ctx st 0 body cost) @opt.MaxU32) (do (ret 7)))
   (store (addr branch .B) start)
   (if (!= (call @mem.visits m ctx st 0 body cost) @opt.MaxU32) (do (ret 8)))
-  (store (addr branch .B) (load (addr m .Insts [(call @mem.term m h)] .B)))
-  ; An extra incoming edge into the body bypasses the guard.
-  (let side (ptr @ir.Inst) (addr m .Insts [(call @mem.term m exit)]))
+  (let hExit u32 (load (addr m .Insts [(call @mem.term m h)] .B)))
+  (store (addr branch .B) hExit)
+  ; An extra reachable incoming edge into the body bypasses the guard.
+  (let side (ptr @ir.Inst) (addr m .Insts [(call @mem.term m hExit)]))
   (store (addr side .Op) @ir.OpBr)
   (store (addr side .A) body)
   (if (!= (call @mem.visits m ctx st 0 body cost) @opt.MaxU32) (do (ret 9)))
+  (ret 0))
+
+; Verify multi-latch loop with 2 carry vars and nested bounded loop (and negative perturbations).
+(func @test.x64_e2e.LoopMultiLatchAndNested {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (let st (ptr @opt.OptState) (new))
+  (let src str (text "(func @main {:ret u8 :effects [Alloc State]} (loop [[i u32 0] [acc u32 0]] (if (>= i 4) (do (break))) (loop [[j u32 0]] (if (>= j 3) (do (break))) (let x (slice u8) (new_slice 9 9)) (store (addr x [0]) 42) (next (add.wrap j 1))) (if (= acc 0) (do (next (add.wrap i 1) 1)) (do (next (add.wrap i 1) 0)))) (ret 0))"))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Lower g m)) (do (ret 2)))
+  (let _ u32 (call @opt.OptimizeSteps m st 32))
+  (let lo u32 (load (addr m .Funcs [0] .BlockStart)))
+  (let hi u32 (add.wrap lo (load (addr m .Funcs [0] .BlockCount))))
+  (if (not (call @opt.bceCFG m st lo hi)) (do (ret 3)))
+  (call @x64.countBranchUses ctx m)
+  ; Find the inner body block containing OpFatMake (from new_slice)
+  (let innerBlk u32
+    (loop [[b u32 lo]]
+      (if (>= b hi) (do (break 0)))
+      (let bs u32 (load (addr m .Blocks [b] .InstStart)))
+      (let be u32 (add.wrap bs (load (addr m .Blocks [b] .InstCount))))
+      (let hit bool
+        (loop [[ii u32 bs]]
+          (if (>= ii be) (do (break false)))
+          (if (= (load (addr m .Insts [ii] .Op)) @ir.OpFatMake) (do (break true)))
+          (next (add.wrap ii 1))))
+      (if hit (do (break b)))
+      (next (add.wrap b 1))))
+  (if (= innerBlk 0) (do (ret 4)))
+  (let cost (ptr @x64.LoopCost) (new))
+  (let v u32 (call @mem.visits m ctx st 0 innerBlk cost))
+  ; Outer 4 * inner 3 = 12 upper-bound visits!
+  (if (or (!= v 12) (not (load (addr cost .Upper)))) (do (ret 5)))
   (ret 0))
