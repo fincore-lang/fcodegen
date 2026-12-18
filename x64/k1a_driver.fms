@@ -53,7 +53,7 @@
           (do (yield (call @x64.CompileModuleCtx m out ctx)))
           (do (yield (call @x64.CompileTestModuleCtx m out ctx)))))))))
   (let rc u8 (if (= elfLen 0) (do (yield 4)) (do (yield 0))))
-  (call @k1a.planMemory g m ctx rc)
+  (call @k1a.planMemory g m ctx ost rc)
   (if (call @mem.refused (load (addr ctx .Memory .Reason))) (do
     (call @k1a.memHeader g m ctx)
     (call @k1a.diag (text "\n"))

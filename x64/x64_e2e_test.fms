@@ -343,3 +343,35 @@
   (call @x64.assignFuncSlots ctx m f)
   (if (not (load (addr ctx .FrameOverflow))) (do (ret 3)))
   (ret 0))
+
+; A fourth use of the carry address invalidates an otherwise exact count.
+; Create the alias in Low-MIR because loop slots are private in High-MIR.
+(func @test.x64_e2e.LoopSlotAlias {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (let st (ptr @opt.OptState) (new))
+  (let src str (text "(func @main {:ret u8 :effects [Alloc State]} (loop [[i u32 0]] (if (>= i 3) (do (break))) (let x (slice u8) (new_slice 9 9)) (store (addr x [0]) 42) (next (add.wrap i 1))) (ret 0))"))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Lower g m)) (do (ret 2)))
+  (let _ u32 (call @opt.OptimizeSteps m st 32))
+  (let start u32 (load (addr m .Funcs [0] .BlockStart)))
+  (let stop u32 (add.wrap start (load (addr m .Funcs [0] .BlockCount))))
+  (if (not (call @opt.bceCFG m st start stop)) (do (ret 3)))
+  (let h u32 (load (addr m .Insts [(call @mem.term m start)] .A)))
+  (let body u32 (load (addr m .Insts [(call @mem.term m h)] .C)))
+  (let slot u32 (load (addr m .Insts [(load (addr m .Blocks [h] .InstStart))] .A)))
+  (call @x64.countBranchUses ctx m)
+  (if (!= (call @mem.visits m ctx st 0 body) 3) (do (ret 4)))
+  (let end u32 (call @mem.term m body))
+  (loop [[i u32 (load (addr m .Blocks [body] .InstStart))]]
+    (if (>= i end) (do (ret 5)))
+    (let ins (ptr @ir.Inst) (addr m .Insts [i]))
+    (if (= (load (addr ins .Op)) @ir.OpIndexAddr) (do
+      (store (addr ins .A) slot)
+      (break)))
+    (next (add.wrap i 1)))
+  (store (addr ctx .Uses [slot]) 0)
+  (call @x64.countBranchUses ctx m)
+  (if (!= (call @mem.visits m ctx st 0 body) @opt.MaxU32) (do (ret 6)))
+  (ret 0))

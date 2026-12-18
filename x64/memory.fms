@@ -87,8 +87,8 @@
 
 ; Every block is emitted in increasing order. In a forward CFG each can
 ; execute at most once. Sum both arms conservatively. Any back edge in a
-; function with transitive bump cost requires a separate trip-count proof.
-(func @mem.function {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [all (ptr (array @x64.MemBound @x64.MaxFuncs))] [f u32]] :effects [State]}
+; function triggers a reachability query for each cost-bearing block.
+(func @mem.function {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [all (ptr (array @x64.MemBound @x64.MaxFuncs))] [st (ptr @opt.OptState)] [f u32]] :effects [State]}
   (let p (ptr @x64.MemBound) (addr all [f]))
   (let owner u32 (add.wrap f 1))
   (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
@@ -98,6 +98,8 @@
     (loop [[bid u32 lo] [edge u32 0]]
       (if (>= bid end) (do (break edge)))
       (store (addr p .BlockBytes) 0)
+      (let before u32 (load (addr p .Bump)))
+      (let hdr u32 (load (addr p .Headers)))
       (let start u32 (load (addr m .Blocks [bid] .InstStart)))
       (let stop u32 (add.wrap start (load (addr m .Blocks [bid] .InstCount))))
       (let found u32
@@ -134,9 +136,14 @@
           (if (or (and (> op @ir.OpAlloca) (< op @ir.OpBr)) (= op @ir.OpSwitch)) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (and (> op @ir.OpReturn) (< op @ir.OpContStart)) (and (> op @ir.OpSyscall) (< op @ir.OpFuncAddr))) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (or (= op @ir.OpSelect) (= op @ir.OpOverflow)) (or (= op @ir.OpExtractField) (= op @ir.OpInsertField))) (do (call @mem.fail p @mem.Unsupported owner site)))
+          (if (and (> (load (addr p .Bump)) before) (= (load (addr ctx .Costs [bid] .Inst)) 0)) (do
+            (store (addr ctx .Costs [bid] .Inst) idx)))
           (next site last)))
+      (store (addr ctx .Costs [bid] .Each) (sub.wrap (load (addr p .Bump)) before))
+      (store (addr ctx .Costs [bid] .Headers) (sub.wrap (load (addr p .Headers)) hdr))
       (next (add.wrap bid 1) found)))
-  (if (and (!= back 0) (> (load (addr p .Bump)) 0)) (do (call @mem.fail p @mem.Repeat owner back)))
+  (if (and (= (load (addr p .Reason)) 0) (and (!= back 0) (> (load (addr p .Bump)) 0))) (do
+    (call @mem.scaleBlocks m ctx st f p back)))
   (store (addr p .Ready) true))
 
 ; High-MIR flattens aggregates to byte arrays before the x64 pass. Check
@@ -168,7 +175,7 @@
 
 ; The test bootstrap restores R15 between roots. A single main or the
 ; maximum test summary therefore bounds the arena above the fixed prefix.
-(func @k1a.planMemory {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [rc u8]] :effects [Alloc State]}
+(func @k1a.planMemory {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [st (ptr @opt.OptState)] [rc u8]] :effects [Alloc State]}
   (let p (ptr @x64.MemBound) (addr ctx .Memory))
   (if (or (load (addr ctx .FrameOverflow)) (load (addr ctx .StackRejected))) (do (call @mem.fail p @x64.StackOverflow 0 0) (ret)))
   (if (load (addr ctx .LayoutOverflow)) (do (call @mem.fail p @mem.Layout 0 0) (ret)))
@@ -187,7 +194,7 @@
   (loop [[i u32 0]]
     (if (>= i (load (addr ctx .PostCount))) (do (break)))
     (let f u32 (load (addr ctx .Postorder [i])))
-    (call @mem.function m ctx all f)
+    (call @mem.function m ctx all st f)
     (let part (ptr @x64.MemBound) (addr all [f]))
     (let owner u32 (add.wrap f 1))
     ; Address-taken functions may run even when the direct graph is incomplete.

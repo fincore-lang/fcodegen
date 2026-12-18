@@ -1,0 +1,160 @@
+; Called only after bceCFG validated the instruction ranges and terminators.
+; Block ordinals have no nesting semantics: even a break may jump backwards.
+(func @mem.term {:params [[m (ptr @ir.Module)] [b u32]] :ret u32 :effects [State]}
+  (let block (ptr @ir.Block) (addr m .Blocks [b]))
+  (ret (sub.wrap (add.wrap (load (addr block .InstStart)) (load (addr block .InstCount))) 1)))
+
+(func @mem.cyclic {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [f u32] [b u32]] :ret bool :effects [State]}
+  (let rel u32 (sub.wrap b (load (addr m .Funcs [f] .BlockStart))))
+  (let stamp u32 (call @opt.OptState.nextStamp st))
+  (ret (call @opt.blockCanReachSelf m (load (addr m .Funcs [f])) rel st stamp)))
+
+; Require exactly pre -> guard, guard ? exit : body, body -> guard.
+; Count incoming edges from actual terminators, including unreachable edges.
+; The preheader must itself be one-shot (excludes enclosing loops).
+(func @mem.preheader {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [f u32] [h u32] [body u32]] :ret u32 :effects [State]}
+  (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
+  (let end u32 (add.wrap lo (load (addr m .Funcs [f] .BlockCount))))
+  (if (or (= h body) (or (= h lo) (= body lo))) (do (ret 0)))
+  (let tail (ptr @ir.Inst) (addr m .Insts [(call @mem.term m body)]))
+  (if (or (!= (load (addr tail .Op)) @ir.OpBr) (!= (load (addr tail .A)) h)) (do (ret 0)))
+  (let pre u32
+    (loop [[i u32 lo] [prev u32 0]]
+      (if (>= i end) (do (break prev)))
+      (let br (ptr @ir.Inst) (addr m .Insts [(call @mem.term m i)]))
+      (let op u8 (load (addr br .Op)))
+      (if (= op @ir.OpBr) (do
+        (let target u32 (load (addr br .A)))
+        (if (= target body) (do (ret 0)))
+        (if (and (= target h) (!= i body)) (do
+          (if (!= prev 0) (do (ret 0)))
+          (next (add.wrap i 1) i)))))
+      (if (= op @ir.OpCondBr) (do
+        (let yes u32 (load (addr br .B)))
+        (let no u32 (load (addr br .C)))
+        (if (or (= yes h) (= no h)) (do (ret 0)))
+        (if (or (= yes body) (and (= no body) (!= i h))) (do (ret 0)))))
+      (next (add.wrap i 1) prev)))
+  (if (= pre 0) (do (ret 0)))
+  (if (call @mem.cyclic m st f pre) (do (ret 0)))
+  (ret pre))
+
+; One-based index of a full-width store into the carry slot.
+(func @mem.counterStore {:params [[m (ptr @ir.Module)] [bid u32] [slot u32] [ty u32]] :ret u32 :effects [State]}
+  (let end u32 (call @mem.term m bid))
+  (loop [[i u32 (load (addr m .Blocks [bid] .InstStart))]]
+    (if (>= i end) (do (break)))
+    (let ins (ptr @ir.Inst) (addr m .Insts [i]))
+    (if (and (= (load (addr ins .Op)) @ir.OpStore) (= (load (addr ins .A)) slot)) (do
+      (if (or (!= (load (addr ins .TypeID)) ty) (!= (load (addr ins .C)) 0)) (do (ret 0)))
+      (ret (add.wrap i 1))))
+    (next (add.wrap i 1)))
+  (ret 0))
+
+; Return MaxU32 for no proof. Restrict signed counters to nonnegative
+; operands. Check the last update, including overshoot, before multiplying.
+(func @mem.trips {:params [[m (ptr @ir.Module)] [ty u32] [initial u32] [bound u32] [step u32]] :ret u32 :effects [State]}
+  (let a (ptr @ir.Inst) (addr m .Insts [(sub.wrap initial 1)]))
+  (let b (ptr @ir.Inst) (addr m .Insts [(sub.wrap bound 1)]))
+  (let c (ptr @ir.Inst) (addr m .Insts [(sub.wrap step 1)]))
+  (if (or (!= (load (addr a .TypeID)) ty) (or (!= (load (addr b .TypeID)) ty) (!= (load (addr c .TypeID)) ty))) (do (ret @opt.MaxU32)))
+  (let start u64 (convert.wrap (call @ir.Module.Const m (load (addr a .A)))))
+  (let stop u64 (convert.wrap (call @ir.Module.Const m (load (addr b .A)))))
+  (let delta u64 (convert.wrap (call @ir.Module.Const m (load (addr c .A)))))
+  (let top u64
+    (if (= ty @ir.TyU32) (do (yield 4294967295))
+      (do (if (= ty @ir.TyI32) (do (yield 2147483647))
+        (do (if (= ty @ir.TyI64) (do (yield 9223372036854775807)) (do (yield (bit_not 0)))))))))
+  (if (or (= delta 0) (or (ult top delta) (or (ult top start) (ult top stop)))) (do (ret @opt.MaxU32)))
+  (if (not (ult start stop)) (do (ret 0)))
+  (let n u64 (add.wrap (div (sub.wrap (sub.wrap stop start) 1) delta) 1))
+  (if (ult (div (sub.wrap top start) delta) n) (do (ret @opt.MaxU32)))
+  (if (ult 2147483646 n) (do (ret @opt.MaxU32)))
+  (ret (convert.wrap n)))
+
+(func @mem.visits {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [st (ptr @opt.OptState)] [f u32] [bid u32]] :ret u32 :effects [State]}
+  (let term (ptr @ir.Inst) (addr m .Insts [(call @mem.term m bid)]))
+  (let h u32 (if (= (load (addr term .Op)) @ir.OpBr) (do (yield (load (addr term .A)))) (do (yield bid))))
+  (let last u32 (call @mem.term m h))
+  (let guard (ptr @ir.Inst) (addr m .Insts [last]))
+  (if (!= (load (addr guard .Op)) @ir.OpCondBr) (do (ret @opt.MaxU32)))
+  (let body u32 (load (addr guard .C)))
+  (if (and (!= bid h) (!= bid body)) (do (ret @opt.MaxU32)))
+  (let pre u32 (call @mem.preheader m st f h body))
+  (if (= pre 0) (do (ret @opt.MaxU32)))
+  (let lo u32 (load (addr m .Blocks [h] .InstStart)))
+  (let cmpD u32 (call @x64.stackDef m (load (addr guard .A)) @ir.OpCmp lo last))
+  (if (= cmpD 0) (do (ret @opt.MaxU32)))
+  (let cmp (ptr @ir.Inst) (addr m .Insts [(sub.wrap cmpD 1)]))
+  ; High-MIR lowers i >= limit as limit <= i.
+  (let aux u8 (load (addr cmp .Aux)))
+  (let v u32 (load (addr cmp .B)))
+  (let limit u32 (call @x64.stackDef m (load (addr cmp .A)) @ir.OpConstInt lo (sub.wrap cmpD 1)))
+  (let ld u32 (call @x64.stackDef m v @ir.OpLoad lo (sub.wrap cmpD 1)))
+  (if (or (= limit 0) (= ld 0)) (do (ret @opt.MaxU32)))
+  (let read (ptr @ir.Inst) (addr m .Insts [(sub.wrap ld 1)]))
+  (let ty u32 (load (addr read .TypeID)))
+  (let unsigned bool (or (= ty @ir.TyU32) (= ty @ir.TyU64)))
+  (let signed bool (or (= ty @ir.TyI32) (= ty @ir.TyI64)))
+  (if (not (or (and unsigned (= aux @ir.CmpULe)) (and signed (= aux @ir.CmpSLe)))) (do (ret @opt.MaxU32)))
+  (let slot u32 (load (addr read .A)))
+  ; Exactly three uses of a fresh address: initializer, guard load and
+  ; update. Any escape, derived address or other mutation invalidates it.
+  (if (or (!= (load (addr read .B)) 0) (!= (load (addr ctx .Uses [slot])) 3)) (do (ret @opt.MaxU32)))
+  (let init u32 (call @mem.counterStore m pre slot ty))
+  (let update u32 (call @mem.counterStore m body slot ty))
+  (if (or (= init 0) (= update 0)) (do (ret @opt.MaxU32)))
+  (let base u32 (load (addr m .Blocks [pre] .InstStart)))
+  (let alloc u32 (call @x64.stackDef m slot @ir.OpAlloca base (sub.wrap init 1)))
+  (if (= alloc 0) (do (ret @opt.MaxU32)))
+  (let buf (ptr @ir.Inst) (addr m .Insts [(sub.wrap alloc 1)]))
+  (if (or (!= (load (addr buf .TypeID)) ty) (!= (load (addr buf .B)) 0)) (do (ret @opt.MaxU32)))
+  (let initial u32 (call @x64.stackDef m (load (addr m .Insts [(sub.wrap init 1)] .B)) @ir.OpConstInt base (sub.wrap init 1)))
+  (let first u32 (load (addr m .Blocks [body] .InstStart)))
+  (let addD u32 (call @x64.stackDef m (load (addr m .Insts [(sub.wrap update 1)] .B)) @ir.OpBinary first (sub.wrap update 1)))
+  (if (or (= initial 0) (= addD 0)) (do (ret @opt.MaxU32)))
+  (let add (ptr @ir.Inst) (addr m .Insts [(sub.wrap addD 1)]))
+  (if (or (!= (load (addr add .Aux)) @ir.BinAdd) (!= (load (addr add .TypeID)) ty)) (do (ret @opt.MaxU32)))
+  (let x u32 (load (addr add .A)))
+  (let y u32 (load (addr add .B)))
+  (if (and (!= x v) (!= y v)) (do (ret @opt.MaxU32)))
+  (let k u32 (if (= x v) (do (yield y)) (do (yield x))))
+  (let step u32 (call @x64.stackDef m k @ir.OpConstInt first (sub.wrap addD 1)))
+  (if (= step 0) (do (ret @opt.MaxU32)))
+  (let n u32 (call @mem.trips m ty initial limit step))
+  (if (= n @opt.MaxU32) (do (ret n)))
+  (if (= bid h) (do (ret (add.wrap n 1))))
+  (ret n))
+
+; Each record covers one emitted block, per function invocation. BlockBytes
+; remains a straight-line capacity check. Multiplying an upper bound can
+; exhaust the analysis range but cannot prove a capacity violation.
+(func @mem.scaleBlocks {:params [[m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)] [st (ptr @opt.OptState)] [f u32] [p (ptr @x64.MemBound)] [edge u32]] :effects [State]}
+  (let lo u32 (load (addr m .Funcs [f] .BlockStart)))
+  (let end u32 (add.wrap lo (load (addr m .Funcs [f] .BlockCount))))
+  (let owner u32 (add.wrap f 1))
+  (if (not (call @opt.bceCFG m st lo end)) (do (call @mem.fail p @mem.Unsupported owner edge) (ret)))
+  (store (addr p .Bump) 0)
+  (store (addr p .Headers) 0)
+  (loop [[bid u32 lo]]
+    (if (>= bid end) (do (break)))
+    (let cost (ptr @x64.LoopCost) (addr ctx .Costs [bid]))
+    (let each u32 (load (addr cost .Each)))
+    (if (= each 0) (do (next (add.wrap bid 1))))
+    (let headers u32 (load (addr cost .Headers)))
+    (let site u32 (add.wrap (load (addr cost .Inst)) 1))
+    (let cyclic bool (if (= (sub.wrap end lo) 1) (do (yield true)) (do (yield (call @mem.cyclic m st f bid)))))
+    (if (not cyclic) (do
+      (call @mem.charge p each headers owner site)
+      (next (add.wrap bid 1))))
+    (let visits u32 (call @mem.visits m ctx st f bid))
+    (store (addr cost .Owner) owner)
+    (store (addr cost .Visits) visits)
+    (if (= visits @opt.MaxU32) (do
+      (call @mem.fail p @mem.Repeat owner site)
+      (next (add.wrap bid 1))))
+    (if (> visits (div @x64.StackLimit each)) (do
+      (call @mem.fail p @mem.Range owner site)
+      (next (add.wrap bid 1))))
+    (call @mem.charge p (mul.wrap each visits) (mul.wrap headers visits) owner site)
+    (next (add.wrap bid 1))))

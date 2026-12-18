@@ -16,6 +16,7 @@
   [GlobIsRw (array u8 @ir.MaxGlobals)]
   [RwTotal u32] [RoBytes u32] [LinkBytes u32] [LayoutOverflow bool]
   [Postorder (array u32 @x64.MaxFuncs)] [PostCount u32]
+  [Costs (array @x64.LoopCost @ir.MaxBlocks)]
   [Memory @x64.MemBound] [ArenaFixup u32] [ArenaReserve u64]
   [ExtIdx (array u32 @x64.MaxFuncs)]
   [ExtFuncId (array u32 256)]
@@ -227,13 +228,14 @@
   ; Register zero is both the spill sentinel and RAX.
   (if (= r 0) (do (call @x64.emitStoreVal s ctx dst @x64.RAX))))
 
+; Saturate at four so the memory proof can require exactly three uses.
 ; Only a single use allows a boolean to live exclusively in FLAGS. Count
 ; conservatively across all blocks and the argument pool, including detached
 ; argument slots. Consult operand kinds so displacements never look like uses.
 (func @x64.noteUse {:params [[ctx (ptr @x64.SimpleCtx)] [v u32] [limit u32]] :effects [State]}
   (if (or (= v 0) (>= v limit)) (do (ret)))
   (let n u8 (load (addr ctx .Uses [v])))
-  (if (< n 2) (do (store (addr ctx .Uses [v]) (add.wrap n 1)))))
+  (if (< n 4) (do (store (addr ctx .Uses [v]) (add.wrap n 1)))))
 
 (func @x64.countBranchUses {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)]] :effects [State]}
   (let limit u32 (load (addr m .ValCount)))

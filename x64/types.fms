@@ -434,3 +434,6 @@
 (type @x64.MemBound (struct [Bump u32] [Headers u32] [Total u32]
   [Reason u8] [Owner u32] [Site u32] [LayoutType u32] [Ready bool]
   [Available u64] [BlockBytes u64]))
+
+; Owner is one-based and nonzero only for cost-bearing cyclic blocks.
+(type @x64.LoopCost (struct [Each u32] [Headers u32] [Owner u32] [Visits u32] [Inst u32]))
