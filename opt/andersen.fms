@@ -261,7 +261,7 @@
                     (if (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi])))
                       (do
                         (let cnt64 i64 (load (addr st .ConstVal [bi])))
-                        (if (and (> cnt64 0) (<= cnt64 4096))
+                        (if (and (ule elemSz 4096) (and (> cnt64 0) (<= cnt64 4096)))
                           (do
                             (let c32 u32 (convert.wrap cnt64))
                             (yield (mul.wrap elemSz c32)))
@@ -367,7 +367,7 @@
               (if (and (< bi @ir.MaxVals) (load (addr st .IsConst [bi])))
                 (do
                   (let cnt64 i64 (load (addr st .ConstVal [bi])))
-                  (if (and (> cnt64 0) (<= cnt64 4096))
+                  (if (and (ule elemSz 4096) (and (> cnt64 0) (<= cnt64 4096)))
                     (do (yield (mul.wrap elemSz (convert.wrap cnt64))))
                     (do (yield 0))))
                 (do (yield 0))))))

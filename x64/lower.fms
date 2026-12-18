@@ -1088,6 +1088,19 @@
               (do
                 ; rcx = count * elemSz, rounded up to multiple of 8
                 (call @x64.emitLoadVal w ctx @x64.RCX b)
+                ; A dynamic count can be arithmetically valid yet exceed
+                ; even the whole arena. Reject it before advancing R15.
+                ; Constant requests go through the static capacity check.
+                (if (= (call @x64.stackDef m b @ir.OpConstInt 0 (load (addr m .InstCount))) 0) (do
+                  (let reserveBytes u64 (load (addr ctx .ArenaReserve)))
+                  (let prefix u64 (add.wrap 4096 (convert.wrap (load (addr ctx .RwTotal)))))
+                  (if (ule prefix reserveBytes) (do
+                    (let room u64 (bit_and (sub.wrap reserveBytes prefix) (bit_not 7)))
+                    (call @x64.emitMovImm64 w @x64.RDX (div room (convert.wrap elemSz)))
+                    (call @x64.FuncWork.encAluRR w 57 @x64.RCX @x64.RDX)
+                    (call @x64.FuncWork.emit1 w 15)
+                    (call @x64.FuncWork.emit1 w (add.wrap 128 @x64.CCA))
+                    (call @x64.FuncWork.addLocalFixup w (call @x64.FuncWork.trapLabel w))))))
                 (call @x64.emitMovImm64 w @x64.RDX (convert.wrap elemSz))
                 ; imul rcx, rdx (48 0F AF CA)
                 (call @x64.FuncWork.emit1 w 72)
