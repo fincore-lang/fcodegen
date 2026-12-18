@@ -11,6 +11,9 @@
 (const @x64.ChunkMaxFixups usize 32768)
 (const @x64.ChunkMaxLabels usize 16384)
 (const @x64.ChunkMaxLines usize 16384)
+(const @x64.MaxWorkers usize 8)
+(const @x64.WorkerStackSz usize 262144)
+(const @x64.WorkerHeapSz usize 16777216)
 
 ; Per-function isolated codegen workspace (reusable across functions; zero shared mutable state).
 (type @x64.FuncWork (struct
@@ -223,6 +226,7 @@
   [GlobIsRw (array u8 @ir.MaxGlobals)]
   [ConstBytesRoOff (array u32 @ir.MaxInsts)]
   [CodegenOrder u8]
+  [Jobs u32]
   [RwTotal u32] [RoBytes u32] [LinkBytes u32] [LayoutOverflow bool]
   [Postorder (array u32 @x64.MaxFuncs)] [PostCount u32]
   [Costs (slice (ptr @x64.LoopCost))]
@@ -637,8 +641,167 @@
   (store (addr ctx .FrameSz) (convert.wrap alignedSz))
   (ret))
 
+; Emit native x86-64 machine code for x64.rt.* zero-libc threading intrinsics.
+; Returns true if fid was an intrinsic (already packed into out).
+(func @x64.emitRtIntrinsic {:params [[w (ptr @x64.FuncWork)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fid u32] [out (ptr @x64.ChunkResult)]] :ret bool :effects [Alloc State]}
+  (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr m .Funcs [fid] .NameStr))))
+  (if (< (len nm) 7) (do (ret false)))
+  (if (not (call @ir.BytesEq (slice nm 0 7 7) (bytes_of (text "x64.rt.")))) (do (ret false)))
+  (if (call @ir.BytesEq nm (bytes_of (text "x64.rt.atomicFetchAddU32"))) (do
+    (call @x64.FuncWork.reset w 0 0)
+    ; mov eax, esi (89 F0); lock xadd [rdi], eax (F0 0F C1 07); ret (C3)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 240)
+    (call @x64.FuncWork.emit1 w 240)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 193)
+    (call @x64.FuncWork.emit1 w 7)
+    (call @x64.FuncWork.emit1 w 195)
+    (call @x64.FuncWork.pack w out)
+    (ret true)))
+  (if (call @ir.BytesEq nm (bytes_of (text "x64.rt.futexWaitZero"))) (do
+    (call @x64.FuncWork.reset w 0 2)
+    ; lbl 0 = loop, lbl 1 = done
+    (call @x64.FuncWork.bindLabel w 0)
+    ; mov eax, [rdi] (8B 07); test eax, eax (85 C0); jz done (0F 84 rel32)
+    (call @x64.FuncWork.emit1 w 139)
+    (call @x64.FuncWork.emit1 w 7)
+    (call @x64.FuncWork.emit1 w 133)
+    (call @x64.FuncWork.emit1 w 192)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 132)
+    (call @x64.FuncWork.addLocalFixup w 1)
+    ; mov edx, eax (89 C2); xor esi, esi (31 F6); xor r10d, r10d (45 31 D2)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 194)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 246)
+    (call @x64.FuncWork.emit1 w 69)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 210)
+    ; xor r8d, r8d (45 31 C0); xor r9d, r9d (45 31 C9)
+    (call @x64.FuncWork.emit1 w 69)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 192)
+    (call @x64.FuncWork.emit1 w 69)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 201)
+    ; mov eax, 202 (SYS_futex) (B8 CA 00 00 00); syscall (0F 05); jmp loop (E9 rel32)
+    (call @x64.FuncWork.emit1 w 184)
+    (call @x64.FuncWork.emit4 w 202)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 5)
+    (call @x64.FuncWork.emit1 w 233)
+    (call @x64.FuncWork.addLocalFixup w 0)
+    (call @x64.FuncWork.bindLabel w 1)
+    ; ret (C3)
+    (call @x64.FuncWork.emit1 w 195)
+    (call @x64.FuncWork.pack w out)
+    (ret true)))
+  (if (call @ir.BytesEq nm (bytes_of (text "x64.rt.spawnWorkerThread"))) (do
+    (let fcnt u32 (load (addr m .FuncCount)))
+    (let workerFid u32
+      (loop [[f u32 0]]
+        (if (>= f fcnt) (do (break 0)))
+        (let fnm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (load (addr m .Funcs [f] .NameStr))))
+        (if (call @ir.BytesEq fnm (bytes_of (text "x64.workerEntry"))) (do (break f)))
+        (next (add.wrap f 1))))
+    (call @x64.FuncWork.reset w 0 0)
+    ; RDI=stackBase, RSI=ctid, RDX=arg, RCX=r15Heap, R8=r12Eff
+    ; add rdi, 262144 (48 81 C7 imm32); and rdi, -16 (48 83 E7 F0); sub rdi, 32 (48 83 EF 20)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 129)
+    (call @x64.FuncWork.emit1 w 199)
+    (call @x64.FuncWork.emit4 w 262144)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 131)
+    (call @x64.FuncWork.emit1 w 231)
+    (call @x64.FuncWork.emit1 w 240)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 131)
+    (call @x64.FuncWork.emit1 w 239)
+    (call @x64.FuncWork.emit1 w 32)
+    ; mov [rdi+0], rdx (48 89 17); mov [rdi+8], rcx (48 89 4F 08); mov [rdi+16], r8 (4C 89 47 10)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 23)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 79)
+    (call @x64.FuncWork.emit1 w 8)
+    (call @x64.FuncWork.emit1 w 76)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 71)
+    (call @x64.FuncWork.emit1 w 16)
+    ; mov r10, rsi (49 89 F2); mov rsi, rdi (48 89 FE); mov edi, 0x00250F00 (BF imm32)
+    (call @x64.FuncWork.emit1 w 73)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 242)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 137)
+    (call @x64.FuncWork.emit1 w 254)
+    (call @x64.FuncWork.emit1 w 191)
+    (call @x64.FuncWork.emit4 w 2428672)
+    ; xor edx, edx (31 D2); xor r8d, r8d (45 31 C0); mov eax, 56 (SYS_clone) (B8 imm32); syscall (0F 05)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 210)
+    (call @x64.FuncWork.emit1 w 69)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 192)
+    (call @x64.FuncWork.emit1 w 184)
+    (call @x64.FuncWork.emit4 w 56)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 5)
+    ; test rax, rax (48 85 C0); jz +1 (74 01); ret (C3)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 133)
+    (call @x64.FuncWork.emit1 w 192)
+    (call @x64.FuncWork.emit1 w 116)
+    (call @x64.FuncWork.emit1 w 1)
+    (call @x64.FuncWork.emit1 w 195)
+    ; Child thread on child_stack (RSP 16-byte aligned):
+    ; xor ebp, ebp (31 ED); mov rdi, [rsp+0] (48 8B 3C 24)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 237)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 139)
+    (call @x64.FuncWork.emit1 w 60)
+    (call @x64.FuncWork.emit1 w 36)
+    ; mov r15, [rsp+8] (4C 8B 7C 24 08); mov r12, [rsp+16] (4C 8B 64 24 10); add rsp, 32 (48 83 C4 20)
+    (call @x64.FuncWork.emit1 w 76)
+    (call @x64.FuncWork.emit1 w 139)
+    (call @x64.FuncWork.emit1 w 124)
+    (call @x64.FuncWork.emit1 w 36)
+    (call @x64.FuncWork.emit1 w 8)
+    (call @x64.FuncWork.emit1 w 76)
+    (call @x64.FuncWork.emit1 w 139)
+    (call @x64.FuncWork.emit1 w 100)
+    (call @x64.FuncWork.emit1 w 36)
+    (call @x64.FuncWork.emit1 w 16)
+    (call @x64.FuncWork.emit1 w 72)
+    (call @x64.FuncWork.emit1 w 131)
+    (call @x64.FuncWork.emit1 w 196)
+    (call @x64.FuncWork.emit1 w 32)
+    ; call x64.workerEntry (E8 rel32)
+    (call @x64.FuncWork.emit1 w 232)
+    (call @x64.FuncWork.addFixup w @x64.FixRel32Lbl (load (addr ctx .FuncLbl [workerFid])))
+    ; SYS_exit(0) = syscall 60 (exits ONLY this thread, clears *ctid & wakes futex)
+    ; xor edi, edi (31 FF); mov eax, 60 (B8 3C 00 00 00); syscall (0F 05); ud2 (0F 0B)
+    (call @x64.FuncWork.emit1 w 49)
+    (call @x64.FuncWork.emit1 w 255)
+    (call @x64.FuncWork.emit1 w 184)
+    (call @x64.FuncWork.emit4 w 60)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 5)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 11)
+    (call @x64.FuncWork.pack w out)
+    (ret true)))
+  (ret false))
+
 ; Pure per-function codegen: reads ctx and m strictly read-only, writes ONLY to w and out.
 (func @x64.lowerFuncChunk {:params [[w (ptr @x64.FuncWork)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fid u32] [out (ptr @x64.ChunkResult)]] :effects [Alloc State]}
+  (if (call @x64.emitRtIntrinsic w ctx m fid out) (do (ret)))
   (let sf (ptr @x64.StackFn) (addr ctx .Stack [fid]))
   (let fsz i32 (convert.wrap (load (addr sf .Frame))))
   (let cm u8 (load (addr sf .Mask)))
@@ -2929,6 +3092,58 @@
     (next (add.wrap f 1)))
   (ret))
 
+; Multi-threaded codegen worker pool (Phase 3.2: Linux OS threads via zero-libc clone + futex).
+(type @x64.WorkerShared (struct
+  [Ctx (ptr @x64.SimpleCtx)]
+  [Mod (ptr @ir.Module)]
+  [Chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs))]
+  [LiveFids (array u32 @x64.MaxFuncs)]
+  [LiveCount u32]
+  [NextTask u32]))
+
+(type @x64.WorkerSlot (struct
+  [Shared (ptr @x64.WorkerShared)]
+  [Work (ptr @x64.FuncWork)]
+  [Ctid u32]))
+
+; Fallback bodies for K1a (single-threaded fms2zig bootstrap); replaced by native x86-64 machine code in K1b.
+(func @x64.rt.atomicFetchAddU32 {:params [[p (ptr u32)] [delta u32]] :ret u32 :effects [State]}
+  (let old u32 (load p))
+  (if (= delta 0) (do (ret old)))
+  (store p (add.wrap old delta))
+  (ret old))
+
+(func @x64.rt.futexWaitZero {:params [[ctid (ptr u32)]] :effects [State]}
+  (if (= (load ctid) 0) (do (ret)))
+  (ret))
+
+(func @x64.rt.spawnWorkerThread {:params [[stackBase (ptr u8)] [ctid (ptr u32)] [arg (ptr @x64.WorkerSlot)] [r15Heap (ptr u8)] [r12Eff (ptr u8)]] :ret i64 :effects [State]}
+  (if (= (load ctid) 0) (do (ret -1)))
+  (ret -1))
+
+(func @x64.workerEntry {:params [[slot (ptr @x64.WorkerSlot)]] :effects [Alloc State]}
+  (let sh (ptr @x64.WorkerShared) (load (addr slot .Shared)))
+  (let work (ptr @x64.FuncWork) (load (addr slot .Work)))
+  (let ctx (ptr @x64.SimpleCtx) (load (addr sh .Ctx)))
+  (let m (ptr @ir.Module) (load (addr sh .Mod)))
+  (let chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs)) (load (addr sh .Chunks)))
+  (let total u32 (load (addr sh .LiveCount)))
+  (loop []
+    (let idx u32 (call @x64.rt.atomicFetchAddU32 (addr sh .NextTask) 1))
+    (if (>= idx total) (do (break)))
+    (let f u32 (load (addr sh .LiveFids [idx])))
+    (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))
+    (next))
+  (ret))
+
+(func @x64.funcInstCount {:params [[m (ptr @ir.Module)] [f u32]] :ret u32 :effects [State]}
+  (let bStart u32 (load (addr m .Funcs [f] .BlockStart)))
+  (let bCnt u32 (load (addr m .Funcs [f] .BlockCount)))
+  (ret (loop [[bi u32 0] [tot u32 0]]
+    (if (>= bi bCnt) (do (break tot)))
+    (let ic u32 (load (addr m .Blocks [(add.wrap bStart bi)] .InstCount)))
+    (next (add.wrap bi 1) (add.wrap tot ic)))))
+
 (func @x64.lowerLiveFuncs {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fcnt u32]] :effects [Alloc State]}
   (call @x64.scanSretFuncs ctx m fcnt)
   (call @x64.countBranchUses ctx m)
@@ -2944,40 +3159,106 @@
   (call @x64.precollectConstBytes s ctx m fcnt)
   (store (addr ctx .StartSize) (load (addr s .CodeLen)))
 
-  ; Bounded reusable worker buffer + per-function chunk results table.
-  (let work (ptr @x64.FuncWork) (new))
   (let chunks (ptr (array @x64.ChunkResult @x64.MaxFuncs)) (new))
-  (let order u8 (load (addr ctx .CodegenOrder)))
-  (if (= order @x64.OrderReverse)
+  (let jobs u32 (load (addr ctx .Jobs)))
+  (if (> jobs 1)
     (do
-      (loop [[rem u32 fcnt]]
-        (if (= rem 0) (do (break)))
-        (let f u32 (sub.wrap rem 1))
-        (if (and (not (load (addr m .Funcs [f] .IsExtern)))
-                 (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-          (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
-        (next (sub.wrap rem 1))))
-    (do (if (= order @x64.OrderEvenOdd)
-      (do
-        (loop [[f u32 0]]
-          (if (>= f fcnt) (do (break)))
+      ; Collect live non-extern functions and sort descending by InstCount (LPT scheduling).
+      (let sh (ptr @x64.WorkerShared) (new))
+      (store (addr sh .Ctx) ctx)
+      (store (addr sh .Mod) m)
+      (store (addr sh .Chunks) chunks)
+      (store (addr sh .NextTask) 0)
+      (let liveCnt u32
+        (loop [[f u32 0] [lc u32 0]]
+          (if (or (>= f fcnt) (>= (convert.wrap f) @x64.MaxFuncs)) (do (break lc)))
           (if (and (not (load (addr m .Funcs [f] .IsExtern)))
                    (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-            (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
-          (next (add.wrap f 2)))
-        (loop [[f u32 1]]
-          (if (>= f fcnt) (do (break)))
-          (if (and (not (load (addr m .Funcs [f] .IsExtern)))
-                   (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-            (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
-          (next (add.wrap f 2))))
-      (do
-        (loop [[f u32 0]]
-          (if (>= f fcnt) (do (break)))
-          (if (and (not (load (addr m .Funcs [f] .IsExtern)))
-                   (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
-            (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
-          (next (add.wrap f 1)))))))
+            (store (addr sh .LiveFids [lc]) f)
+            (next (add.wrap f 1) (add.wrap lc 1))))
+          (next (add.wrap f 1) lc)))
+      (store (addr sh .LiveCount) liveCnt)
+      ; Insertion sort descending by instruction count for balanced multi-core load.
+      (let weights (ptr (array u32 @x64.MaxFuncs)) (new))
+      (loop [[i u32 0]]
+        (if (>= i liveCnt) (do (break)))
+        (store (addr weights [i]) (call @x64.funcInstCount m (load (addr sh .LiveFids [i]))))
+        (next (add.wrap i 1)))
+      (loop [[i u32 1]]
+        (if (>= i liveCnt) (do (break)))
+        (let kf u32 (load (addr sh .LiveFids [i])))
+        (let kw u32 (load (addr weights [i])))
+        (let pos u32
+          (loop [[j u32 i]]
+            (if (= j 0) (do (break 0)))
+            (let prev u32 (sub.wrap j 1))
+            (if (>= (load (addr weights [prev])) kw) (do (break j)))
+            (store (addr sh .LiveFids [j]) (load (addr sh .LiveFids [prev])))
+            (store (addr weights [j]) (load (addr weights [prev])))
+            (next prev)))
+        (store (addr sh .LiveFids [pos]) kf)
+        (store (addr weights [pos]) kw)
+        (next (add.wrap i 1)))
+      ; Clamp worker count to min(jobs, MaxWorkers, liveCnt).
+      (let maxW u32 (convert.wrap @x64.MaxWorkers))
+      (let w0 u32 (if (> jobs maxW) (do (yield maxW)) (do (yield jobs))))
+      (let wCnt u32 (if (> w0 liveCnt) (do (yield liveCnt)) (do (yield w0))))
+      (let slots (ptr (array @x64.WorkerSlot @x64.MaxWorkers)) (new))
+      (loop [[wi u32 0]]
+        (if (>= wi wCnt) (do (break)))
+        (store (addr slots [wi] .Shared) sh)
+        (store (addr slots [wi] .Work) (new))
+        (store (addr slots [wi] .Ctid) 1)
+        (next (add.wrap wi 1)))
+      ; Spawn OS worker threads 1..wCnt-1 with dedicated stack, R15 heap, and R12 table.
+      (loop [[wi u32 1]]
+        (if (>= wi wCnt) (do (break)))
+        (let stBuf (slice u8) (new_slice @x64.WorkerStackSz @x64.WorkerStackSz))
+        (let hpBuf (slice u8) (new_slice @x64.WorkerHeapSz @x64.WorkerHeapSz))
+        (let efBuf (slice u8) (new_slice 4096 4096))
+        (let tid i64 (call @x64.rt.spawnWorkerThread (addr stBuf [0]) (addr slots [wi] .Ctid) (addr slots [wi]) (addr hpBuf [0]) (addr efBuf [0])))
+        (if (< tid 0) (do (store (addr slots [wi] .Ctid) 0)))
+        (next (add.wrap wi 1)))
+      ; Main thread participates as worker 0, then joins workers 1..wCnt-1 via futex.
+      (if (> wCnt 0) (do (call @x64.workerEntry (addr slots [0]))))
+      (loop [[wi u32 1]]
+        (if (>= wi wCnt) (do (break)))
+        (call @x64.rt.futexWaitZero (addr slots [wi] .Ctid))
+        (next (add.wrap wi 1))))
+    (do
+      ; Sequential single-worker path (jobs <= 1): zero clone syscalls, supports Forward/Reverse/EvenOdd.
+      (let work (ptr @x64.FuncWork) (new))
+      (let order u8 (load (addr ctx .CodegenOrder)))
+      (if (= order @x64.OrderReverse)
+        (do
+          (loop [[rem u32 fcnt]]
+            (if (= rem 0) (do (break)))
+            (let f u32 (sub.wrap rem 1))
+            (if (and (not (load (addr m .Funcs [f] .IsExtern)))
+                     (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+              (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
+            (next (sub.wrap rem 1))))
+        (do (if (= order @x64.OrderEvenOdd)
+          (do
+            (loop [[f u32 0]]
+              (if (>= f fcnt) (do (break)))
+              (if (and (not (load (addr m .Funcs [f] .IsExtern)))
+                       (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+                (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
+              (next (add.wrap f 2)))
+            (loop [[f u32 1]]
+              (if (>= f fcnt) (do (break)))
+              (if (and (not (load (addr m .Funcs [f] .IsExtern)))
+                       (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+                (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
+              (next (add.wrap f 2))))
+          (do
+            (loop [[f u32 0]]
+              (if (>= f fcnt) (do (break)))
+              (if (and (not (load (addr m .Funcs [f] .IsExtern)))
+                       (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
+                (call @x64.lowerFuncChunk work ctx m f (addr chunks [f]))))
+              (next (add.wrap f 1)))))))))
 
   (call @x64.mergeFuncChunks s ctx chunks fcnt)
   (store (addr ctx .RoBytes) (load (addr s .RoLen)))

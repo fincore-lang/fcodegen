@@ -23,6 +23,13 @@
         (if (= (load (addr arg [23])) 0) (do (store (addr ctx .CodegenOrder) @x64.OrderEvenOdd) (next (add.wrap i 1) mem)))))
       (if (call @k1a.prefix arg (text "--codegen-order=forward")) (do
         (if (= (load (addr arg [23])) 0) (do (store (addr ctx .CodegenOrder) @x64.OrderForward) (next (add.wrap i 1) mem)))))
+      (if (call @k1a.prefix arg (text "--jobs=")) (do
+        (let d u8 (load (addr arg [7])))
+        (let z u8 (load (addr arg [8])))
+        (if (or (!= z 0) (or (< d 49) (> d 56)))
+          (do (call @k1a.diag (text "K1: expected --jobs=1..8\n")) (ret 5)))
+        (store (addr ctx .Jobs) (convert.wrap (sub.wrap d 48)))
+        (next (add.wrap i 1) mem)))
       (if (call @k1a.prefix arg (text "--report-html")) (do
         (if (or (!= (load (addr arg [13])) 61) (!= (load (addr path [0])) 0))
           (do (call @k1a.diag (text "K1: expected one --report-html=PATH\n")) (ret 5)))

@@ -24,6 +24,10 @@
   (if (or (>= fid fcnt) (>= (convert.wrap fid) @ir.MaxFuncs)) (do (ret false)))
   (let fn @ir.Func (load (addr m .Funcs [(convert.wrap fid)])))
   (if (or (field fn .IsExtern) (!= (field fn .BlockCount) 1)) (do (ret false)))
+  ; Never inline backend x64.rt.* runtime intrinsics (lowered directly to machine code).
+  (let fnName (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (field fn .NameStr)))
+  (if (>= (len fnName) 7) (do
+    (if (call @ir.BytesEq (slice fnName 0 7 7) (bytes_of (text "x64.rt."))) (do (ret false)))))
   (let bid u32 (field fn .BlockStart))
   (if (>= bid (load (addr m .BlockCount))) (do (ret false)))
   (let blk @ir.Block (load (addr m .Blocks [(convert.wrap bid)])))
