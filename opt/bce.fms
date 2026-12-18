@@ -114,18 +114,19 @@
   (if (load (addr st .IsConst [k])) (do (ret k)))
   (ret 0))
 
-(func @opt.bceLess {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [block u32] [x u32] [n u32]] :ret bool :effects [State]}
+(func @opt.bceCompare {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [block u32] [x u32] [n u32] [inclusive bool]] :ret bool :effects [State]}
   (let ty u32 (load (addr m .ValType [x])))
   (if (and (!= ty @ir.TyU32) (!= ty @ir.TyU64)) (do (ret false)))
-  (if (or (= x n) (!= ty (load (addr m .ValType [n])))) (do (ret false)))
+  (if (= x n) (do (ret inclusive)))
+  (if (!= ty (load (addr m .ValType [n]))) (do (ret false)))
   (let nc u32 (if (load (addr st .IsConst [n])) (do (yield n)) (do (yield (call @opt.bceFatConst m st n)))))
   (let fixed bool (!= nc 0))
   (let limit u64 (if fixed (do (yield (call @opt.bceConst st nc ty))) (do (yield 0))))
-  (if (and fixed (= limit 0)) (do (ret false)))
+  (if (and (not inclusive) (and fixed (= limit 0))) (do (ret false)))
   (let xs u32 (call @opt.bceZextSource m x))
   (let base u64 (if (= xs x) (do (yield (call @opt.bceUpper m st x ty))) (do (yield (call @opt.bceUpper m st xs (load (addr m .ValType [xs])))))))
   (loop [[b u32 block] [hi u64 base] [depth u32 0]]
-    (if (and fixed (ult hi limit)) (do (ret true)))
+    (if (and fixed (or (ult hi limit) (and inclusive (= hi limit)))) (do (ret true)))
     (let p u32 (load (addr st .BlkQ [b])))
     (if (or (= p 0) (or (>= p b) (>= depth 16))) (do (break)))
     (let end u32 (add.wrap (load (addr m .Blocks [p] .InstStart)) (load (addr m .Blocks [p] .InstCount))))
@@ -201,12 +202,15 @@
           (if (!= (load (addr cmp .Op)) @ir.OpCmp) (do (next b nx count)))
           (let aux u8 (load (addr cmp .Aux)))
           (let lt bool (= aux @ir.CmpULt))
-          (if (and (not lt) (or assertion (!= aux @ir.CmpULe))) (do (next b nx count)))
+          (if (and (not lt) (!= aux @ir.CmpULe)) (do (next b nx count)))
           (let a u32 (load (addr cmp .A)))
           (let c u32 (load (addr cmp .B)))
-          (let x u32 (if lt (do (yield a)) (do (yield c))))
-          (let bound u32 (if lt (do (yield c)) (do (yield a))))
-          (if (not (call @opt.bceLess m st b x bound)) (do (next b nx count)))
+          ; A <= branch proves its false edge via reversed strict <.
+          ; A <= assertion instead needs the original inclusive comparison.
+          (let direct bool (or lt assertion))
+          (let x u32 (if direct (do (yield a)) (do (yield c))))
+          (let bound u32 (if direct (do (yield c)) (do (yield a))))
+          (if (not (call @opt.bceCompare m st b x bound (and assertion (not lt)))) (do (next b nx count)))
           (if assertion
             (do
               (let flags u32 (bit_or @ir.PFDischarged (bit_or @ir.PFInBounds @ir.PFNoPanic)))
