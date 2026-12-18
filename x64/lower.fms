@@ -46,7 +46,9 @@
   [SaveR13Off i32]
   [HasLongJmp bool]
   [TotalRegAllocated u32]
-  [TotalSpilled u32]))
+  [TotalSpilled u32]
+  [FuncSretSz (array u16 @x64.MaxFuncs)]
+  [FuncSretOff (array i32 @x64.MaxFuncs)]))
 
 (func @x64.addLineEntry {:params [[ctx (ptr @x64.SimpleCtx)] [codeOff u32] [fileId u16] [line u32]] :effects [State]}
   (if (= line 0) (do (ret)))
@@ -359,13 +361,26 @@
                       (store (addr ctx .ValOff [dst]) sOff)
                       (yield sOff))
                     (do (yield c))))
-                ; Stack-promoted OpAlloca (Aux == 1, C = bytes): reserve [rbp - bufOff] in stack frame!
-                (if (and (= (load (addr ins .Op)) @ir.OpAlloca) (and (= (load (addr ins .Aux)) 1) (> (load (addr ins .C)) 0)))
+                ; Stack-promoted OpAlloca (Aux==1, C>0), OpFatMake (Aux==1), or sret OpCall (Aux==2)
+                (let iOp u8 (load (addr ins .Op)))
+                (let iAux u8 (load (addr ins .Aux)))
+                (let stackBufSz u32
+                  (if (and (= iOp @ir.OpAlloca) (and (= iAux 1) (> (load (addr ins .C)) 0)))
+                    (do (yield (load (addr ins .C))))
+                    (do (if (and (= iOp @ir.OpFatMake) (= iAux 1))
+                      (do (yield 16))
+                      (do (if (and (= iOp @ir.OpCall) (= iAux 2))
+                        (do
+                          (let cal u32 (load (addr ins .A)))
+                          (if (< (convert.wrap cal) @x64.MaxFuncs)
+                            (do (yield (convert.wrap (load (addr ctx .FuncSretSz [cal])))))
+                            (do (yield 0))))
+                        (do (yield 0))))))))
+                (if (> stackBufSz 0)
                   (do
-                    (let rawSz u32 (load (addr ins .C)))
-                    (if (> (call @x64.stackAdd (convert.wrap (sub.wrap 0 no)) rawSz) 2147483600) (do
+                    (if (> (call @x64.stackAdd (convert.wrap (sub.wrap 0 no)) stackBufSz) 2147483600) (do
                       (store (addr ctx .FrameOverflow) true)))
-                    (let alSz u32 (call @ir.alignUp (if (< rawSz 8) (do (yield 8)) (do (yield rawSz))) 8))
+                    (let alSz u32 (call @ir.alignUp (if (< stackBufSz 8) (do (yield 8)) (do (yield stackBufSz))) 8))
                     (let alI32 i32 (convert.wrap alSz))
                     (let bufOff i32 (sub.wrap no alI32))
                     (store (addr ctx .AllocaStackOff [dst]) bufOff)
@@ -397,7 +412,15 @@
         (store (addr ctx .SaveR13Off) o)
         (yield o))
       (do (yield off3))))
-  (let posSz u32 (convert.wrap (sub.wrap 0 off4)))
+  ; Reserve hidden sret pointer save slot if this function takes sret in RAX
+  (let off5 i32
+    (if (> (load (addr ctx .FuncSretSz [fid])) 0)
+      (do
+        (let o i32 (sub.wrap off4 8))
+        (store (addr ctx .FuncSretOff [fid]) o)
+        (yield o))
+      (do (yield off4))))
+  (let posSz u32 (convert.wrap (sub.wrap 0 off5)))
   (if (> posSz 2147483632) (do (store (addr ctx .FrameOverflow) true)))
   (let alignedSz u32 (call @ir.alignUp posSz 16))
   (store (addr ctx .FrameSz) (convert.wrap alignedSz))
@@ -444,6 +467,9 @@
   (if (!= (bit_and cm 1) 0) (do (call @x64.emitStoreSlot s (load (addr ctx .SaveRbxOff)) @x64.RBX)))
   (if (!= (bit_and cm 2) 0) (do (call @x64.emitStoreSlot s (load (addr ctx .SaveR14Off)) @x64.R14)))
   (if (!= (bit_and cm 4) 0) (do (call @x64.emitStoreSlot s (load (addr ctx .SaveR13Off)) @x64.R13)))
+  ; Save incoming sret pointer from RAX before parameter spill clobbers RAX
+  (if (> (load (addr ctx .FuncSretSz [fid])) 0) (do
+    (call @x64.emitStoreSlot s (load (addr ctx .FuncSretOff [fid])) @x64.RAX)))
 
   ; Spill incoming SysV params (0..5 from regs, 6+ from [rbp + 16 + (pi-6)*8])
   (let pStart u32 (load (addr fn .ParamStart)))
@@ -564,9 +590,19 @@
         (call @x64.State.emit1 s 8)
         (call @x64.emitStoreVal s ctx dst @x64.RAX)))
 
-      ; OpFatMake: boxed 16-byte { ptr(a), len(b) } in R15 bump heap
+      ; OpFatMake: boxed 16-byte { ptr(a), len(b) } on stack (aux==1), caller sret (aux==2), or R15 bump (aux==0)
       (if (= op @ir.OpFatMake) (do
-        (call @x64.emitBumpConst s 16)
+        (if (= aux 1)
+          (do
+            (let bufOff i32 (load (addr ctx .AllocaStackOff [dst])))
+            ; lea rax, [rbp + disp32] (48 8D 85 disp32)
+            (call @x64.State.emit1 s 72)
+            (call @x64.State.emit1 s 141)
+            (call @x64.State.emit1 s 133)
+            (call @x64.State.emit4 s (convert.wrap bufOff)))
+          (do (if (= aux 2)
+            (do (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .FuncSretOff [fid]))))
+            (do (call @x64.emitBumpConst s 16)))))
         (call @x64.emitLoadVal s ctx @x64.RCX a)
         ; mov [rax], rcx (48 89 08)
         (call @x64.State.emit1 s 72)
@@ -580,7 +616,7 @@
         (call @x64.State.emit1 s 8)
         (call @x64.emitStoreVal s ctx dst @x64.RAX)))
 
-      ; OpAlloca: stack-promoted (aux==1 && c>0 -> [rbp + AllocaStackOff]) or R15 bump heap
+      ; OpAlloca: stack-promoted (aux==1 && c>0), caller sret (aux==2 && c>0), or R15 bump heap
       (if (= op @ir.OpAlloca) (do
         (if (and (= aux 1) (> c 0))
           (do
@@ -602,7 +638,20 @@
             (call @x64.State.emit1 s 141)
             (call @x64.State.emit1 s 133)
             (call @x64.State.emit4 s (convert.wrap bufOff)))
-          (do
+          (do (if (and (= aux 2) (> c 0))
+            (do
+              (let sretOff i32 (load (addr ctx .FuncSretOff [fid])))
+              (let alSz u32 (call @ir.alignUp (if (< c 8) (do (yield 8)) (do (yield c))) 8))
+              ; Zero-init caller-provided sret buffer: mov rdi, [rbp + sretOff]; xor eax, eax; mov ecx, alSz; rep stosb; mov rax, [rbp + sretOff]
+              (call @x64.emitLoadSlot s @x64.RDI sretOff)
+              (call @x64.State.emit1 s 49)
+              (call @x64.State.emit1 s 192)
+              (call @x64.State.emit1 s 185)
+              (call @x64.State.emit4 s alSz)
+              (call @x64.State.emit1 s 243)
+              (call @x64.State.emit1 s 170)
+              (call @x64.emitLoadSlot s @x64.RAX sretOff))
+            (do
             (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) ty))
             (let elemSz u32 (if (= sz 0) (do (yield 8)) (do (yield sz))))
             (if (= b 0)
@@ -633,7 +682,7 @@
                 (call @x64.State.emit1 s 248)
                 (call @x64.State.emit1 s 73)
                 (call @x64.State.emit1 s 1)
-                (call @x64.State.emit1 s 207)))))
+                (call @x64.State.emit1 s 207)))))))
         (call @x64.emitStoreVal s ctx dst @x64.RAX)))
 
       ; OpZeroInit (R15 mmap memory is already zeroed, emit rep stosb for safety)
@@ -1370,6 +1419,19 @@
           (let reg u8 (call @x64.argReg ai))
           (call @x64.emitLoadVal s ctx reg av)
           (next (add.wrap ai 1)))
+        ; Pass sret buffer pointer in RAX for sret callees (aux==2 stack, aux==3 R15 bump)
+        (if (= aux 2) (do
+          (let bufOff i32 (load (addr ctx .AllocaStackOff [dst])))
+          ; lea rax, [rbp + disp32] (48 8D 85 disp32)
+          (call @x64.State.emit1 s 72)
+          (call @x64.State.emit1 s 141)
+          (call @x64.State.emit1 s 133)
+          (call @x64.State.emit4 s (convert.wrap bufOff))))
+        (if (= aux 3) (do
+          (let sSz u32 (convert.wrap (load (addr ctx .FuncSretSz [a]))))
+          (call @x64.emitBumpConst s sSz)))
+        (if (= aux 4) (do
+          (call @x64.emitLoadSlot s @x64.RAX (load (addr ctx .FuncSretOff [fid])))))
         (call @x64.State.emit1 s 232)
         (call @x64.State.addFixup s @x64.FixRel32Lbl (load (addr ctx .FuncLbl [a])))
         (let popBytes u32 (mul.wrap (add.wrap stackArgs (if needPad (do (yield 1)) (do (yield 0)))) 8))
@@ -2556,7 +2618,50 @@
       (next (add.wrap b 1)))
     (next (add.wrap q 1))))
 
+(func @x64.scanSretFuncs {:params [[ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fcnt u32]] :effects [State]}
+  (loop [[f u32 0]]
+    (if (or (>= f fcnt) (>= (convert.wrap f) @x64.MaxFuncs)) (do (break)))
+    (store (addr ctx .FuncSretSz [f]) 0)
+    (store (addr ctx .FuncSretOff [f]) 0)
+    (next (add.wrap f 1)))
+  (loop [[round u32 0]]
+    (if (>= round 4) (do (break)))
+    (let changed bool
+      (loop [[f u32 0] [ch bool false]]
+        (if (or (>= f fcnt) (>= (convert.wrap f) @x64.MaxFuncs)) (do (break ch)))
+        (if (> (load (addr ctx .FuncSretSz [f])) 0) (do (next (add.wrap f 1) ch)))
+        (let fn (ptr @ir.Func) (addr m .Funcs [f]))
+        (if (load (addr fn .IsExtern)) (do (next (add.wrap f 1) ch)))
+        (let bStart u32 (load (addr fn .BlockStart)))
+        (let bCnt u32 (load (addr fn .BlockCount)))
+        (let sz u32
+          (loop [[bi u32 0] [ii u32 0]]
+            (if (>= bi bCnt) (do (break 0)))
+            (let blk (ptr @ir.Block) (addr m .Blocks [(add.wrap bStart bi)]))
+            (if (>= ii (load (addr blk .InstCount))) (do (next (add.wrap bi 1) 0)))
+            (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap (load (addr blk .InstStart)) ii)]))
+            (let op u8 (load (addr ins .Op)))
+            (let aux u8 (load (addr ins .Aux)))
+            (if (and (= op @ir.OpAlloca) (and (= aux 2) (> (load (addr ins .C)) 0))) (do
+              (let raw u32 (load (addr ins .C)))
+              (break (call @ir.alignUp (if (< raw 8) (do (yield 8)) (do (yield raw))) 8))))
+            (if (and (= op @ir.OpFatMake) (= aux 2)) (do (break 16)))
+            (if (and (= op @ir.OpCall) (= aux 4)) (do
+              (let cal u32 (load (addr ins .A)))
+              (if (< (convert.wrap cal) @x64.MaxFuncs) (do
+                (let csz u32 (convert.wrap (load (addr ctx .FuncSretSz [cal]))))
+                (if (> csz 0) (do (break csz)))))))
+            (next bi (add.wrap ii 1))))
+        (if (> sz 0) (do
+          (store (addr ctx .FuncSretSz [f]) (convert.wrap sz))
+          (next (add.wrap f 1) true)))
+        (next (add.wrap f 1) ch)))
+    (if (not changed) (do (break)))
+    (next (add.wrap round 1)))
+  (ret))
+
 (func @x64.lowerLiveFuncs {:params [[s (ptr @x64.State)] [ctx (ptr @x64.SimpleCtx)] [m (ptr @ir.Module)] [fcnt u32]] :effects [Alloc State]}
+  (call @x64.scanSretFuncs ctx m fcnt)
   (call @x64.countBranchUses ctx m)
   (let ra (ptr @x64.RegAllocState) (new))
   (let icTot u32 (load (addr m .InstCount)))

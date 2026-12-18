@@ -117,7 +117,15 @@
   [ParamCaptures (array bool @opt.AndCapEntries)]
   [Taint (array u32 @ir.MaxVals)]
   [Stamp u32]
-  [PromotedCount u32]))
+  [PromotedCount u32]
+  [FuncSretSz (array u16 @ir.MaxFuncs)]
+  [FuncCallerCnt (array u32 @ir.MaxFuncs)]
+  [FuncAddrTaken (array bool @ir.MaxFuncs)]
+  [SretDefs (array u32 64)]
+  [SretSlots (array u32 64)]))
+
+(type @opt.SretRetCheck (struct [Sz u32] [Cnt u32] [Ok bool]))
+(type @opt.SretPrep (struct [StackUsed u32] [HasHazard bool]))
 
 ; Single-block small function inliner workspace (O(1) stamped value remapping).
 (const @opt.InlineMaxLeafInsts u32 16)

@@ -64,7 +64,8 @@
   (let ins (ptr @ir.Inst) (addr m .Insts [idx]))
   (let owner u32 (add.wrap f 1))
   (let site u32 (add.wrap idx 1))
-  (if (and (= (load (addr ins .Aux)) 1) (> (load (addr ins .C)) 0)) (do (ret)))
+  (let aux u8 (load (addr ins .Aux)))
+  (if (and (or (= aux 1) (= aux 2)) (> (load (addr ins .C)) 0)) (do (ret)))
   (let sz u32 (call @ir.TypeTable.SizeOf (addr m .Types) (load (addr ins .TypeID))))
   (let elem u32 (if (= sz 0) (do (yield 8)) (do (yield sz))))
   (let count u32 (load (addr ins .B)))
@@ -116,13 +117,19 @@
             (if (or (or (< x lo) (>= x end)) (or (< y lo) (>= y end))) (do (call @mem.fail p @mem.Unsupported owner site)))
             (if (or (<= x bid) (<= y bid)) (do (next site site)))))
           (let uncharged bool (= (load (addr p .Bump)) before))
-          (if (or (= op @ir.OpConstBytes) (= op @ir.OpFatMake)) (do
+          (let aux u8 (load (addr ins .Aux)))
+          (if (or (= op @ir.OpConstBytes) (and (= op @ir.OpFatMake) (= aux 0))) (do
             (call @mem.blockCharge p 16 owner site)
             (call @mem.charge p 16 16 owner site)))
           (if (= op @ir.OpAlloca) (do (call @mem.buffer ctx m p f idx)))
           (if (= op @ir.OpCall) (do
             (if (>= a (load (addr m .FuncCount))) (do (call @mem.fail p @x64.StackTarget owner site) (next site last)))
             (if (load (addr m .Funcs [a] .IsExtern)) (do (call @mem.fail p @x64.StackExtern owner site) (next site last)))
+            (if (= aux 3) (do
+              (let sSz u32 (convert.wrap (load (addr ctx .FuncSretSz [a]))))
+              (if (> sSz 0) (do
+                (call @mem.blockCharge p (convert.wrap sSz) owner site)
+                (call @mem.charge p sSz 0 owner site)))))
             (let child (ptr @x64.MemBound) (addr all [a]))
             (if (not (load (addr child .Ready))) (do (call @mem.fail p @x64.StackCycle owner site) (next site last)))
             (if (= (load (addr m .Funcs [a] .BlockCount)) 1) (do

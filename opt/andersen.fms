@@ -32,6 +32,9 @@
 ; Analyze points-to flow and escape flags for a single root value `rootVal` inside function `fn`.
 ; Returns bitmask of AFEscapesRet | AFEscapesGlob | AFEscapesParam | AFEscapesFiber.
 (func @opt.andAnalyzeRoot {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)] [fn @ir.Func] [rootVal u32]] :ret u16 :effects [State]}
+  (ret (call @opt.andAnalyzeRootEx m as fn rootVal 0)))
+
+(func @opt.andAnalyzeRootEx {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)] [fn @ir.Func] [rootVal u32] [ignoreSlot u32]] :ret u16 :effects [State]}
   (if (= rootVal 0) (do (ret 0)))
   (let stamp u32 (add.wrap (load (addr as .Stamp)) 1))
   (store (addr as .Stamp) stamp)
@@ -59,13 +62,13 @@
         (if (= dst 0) (do (next rel nx ch)))
         (let deriveA bool (or (= op @ir.OpCopy) (or (= op @ir.OpFieldAddr) (or (= op @ir.OpIndexAddr) (or (= op @ir.OpFatMake) (or (= op @ir.OpFatData) (= op @ir.OpCast)))))))
         (if (and deriveA (call @opt.andIsTainted as a stamp)) (do
-          (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))
+          (next rel nx (or (call @opt.andMarkTaint as dst stamp) ch))))
         (if (and (= op @ir.OpSelect) (or (call @opt.andIsTainted as b stamp) (call @opt.andIsTainted as c stamp))) (do
-          (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))
+          (next rel nx (or (call @opt.andMarkTaint as dst stamp) ch))))
         ; Conservative pointer arithmetic: BinAdd/BinSub on a tainted pointer (e.g. ptr + offset)
         (if (and (= op @ir.OpBinary) (or (= (field ins .Aux) @ir.BinAdd) (= (field ins .Aux) @ir.BinSub))) (do
           (if (or (call @opt.andIsTainted as a stamp) (call @opt.andIsTainted as b stamp)) (do
-            (next rel nx (or ch (call @opt.andMarkTaint as dst stamp)))))))
+            (next rel nx (or (call @opt.andMarkTaint as dst stamp) ch))))))
         (next rel nx ch)))
     (if (not changed) (do (break)))
     (next (add.wrap round 1)))
@@ -99,8 +102,15 @@
         (next rel nx fl)))
 
       ; Store of a tainted value (b) into memory (a) escapes (writing INTO a tainted alloc via a does NOT escape)
-      (if (= op @ir.OpStore) (do
+      ; Also catches loop-carried pointer slots and ptrs[i] = p array stores!
+      (if (or (= op @ir.OpStore) (or (= op @ir.OpAtomicStore) (= op @ir.OpAtomicRMW))) (do
         (if (call @opt.andIsTainted as b stamp) (do
+          (if (and (= op @ir.OpStore) (and (!= ignoreSlot 0) (= a ignoreSlot)))
+            (do (next rel nx (bit_or fl @ir.AFEscapesRet)))
+            (do (next rel nx (bit_or fl @ir.AFEscapesGlob))))))
+        (next rel nx fl)))
+      (if (= op @ir.OpCmpXchg) (do
+        (if (or (call @opt.andIsTainted as b stamp) (call @opt.andIsTainted as c stamp)) (do
           (next rel nx (bit_or fl @ir.AFEscapesGlob))))
         (next rel nx fl)))
 
@@ -224,7 +234,17 @@
           (let dst u32 (field ins .Dst))
           (let isAlloca bool (and (= op @ir.OpAlloca) (= (field ins .Aux) 0)))
           (let isLinear bool (= op @ir.OpAllocLinear))
-          (if (or (= dst 0) (not (or isAlloca isLinear))) (do (next rel nx fp stackUsed)))
+          (let isFatMake bool (and (= op @ir.OpFatMake) (= (field ins .Aux) 0)))
+          (if (or (= dst 0) (not (or isAlloca (or isLinear isFatMake)))) (do (next rel nx fp stackUsed)))
+
+          ; Non-escaping & iteration-local OpFatMake (16-byte slice/str header) -> stack slot (Aux = 1)
+          (if isFatMake (do
+            (let escF u16 (call @opt.andAnalyzeRoot m as fn dst))
+            (if (and (= escF 0) (and (not hasHazard) (<= (add.wrap stackUsed 16) @opt.AndMaxFuncStack))) (do
+              (store (addr m .Insts [(convert.wrap idx)] .Aux) 1)
+              (call @ir.Module.RecordLineage m f idx @ir.PassAndersen 0 false @ir.PFPure)
+              (next rel nx (add.wrap fp 1) (add.wrap stackUsed 16))))
+            (next rel nx fp stackUsed)))
 
           ; Compute constant byte size if statically known
           (let ty u32 (field ins .TypeID))
@@ -255,16 +275,13 @@
                     (if (and (> sz64 0) (<= sz64 4096)) (do (yield (convert.wrap sz64))) (do (yield 0))))
                   (do (yield 0))))))
 
-          ; Run Andersen escape analysis on dst
+          ; Run Andersen escape analysis on dst.
+          ; Because andAnalyzeRoot marks ANY OpStore of a tainted pointer (including ptrs[i]=p and
+          ; loop-carried pointer slots) as AFEscapesGlob, escFlags == 0 guarantees iteration-local
+          ; lifetime even inside cyclic blocks (and x64/lower.fms zero-inits the slot every visit).
           (let escFlags u16 (call @opt.andAnalyzeRoot m as fn dst))
           (let alignedSz u32 (call @ir.alignUp (if (< bytes 8) (do (yield 8)) (do (yield bytes))) 8))
-          (let canPromo0 bool (and (= escFlags 0) (and (not hasHazard) (and (> bytes 0) (and (<= bytes @opt.AndMaxAllocBytes) (<= (add.wrap stackUsed alignedSz) @opt.AndMaxFuncStack))))))
-          (let canPromo bool
-            (if canPromo0
-              (do
-                (let stamp u32 (call @opt.OptState.nextStamp st))
-                (yield (not (call @opt.blockCanReachSelf m fn rel st stamp))))
-              (do (yield false))))
+          (let canPromo bool (and (= escFlags 0) (and (not hasHazard) (and (> bytes 0) (and (<= bytes @opt.AndMaxAllocBytes) (<= (add.wrap stackUsed alignedSz) @opt.AndMaxFuncStack))))))
 
           (let finalFlags u16 (if canPromo (do (yield (bit_or escFlags @ir.AFStackPromo))) (do (yield escFlags))))
           (let tier u8 (if canPromo (do (yield @ir.Tier0Stack)) (do (yield @ir.Tier1Region))))
@@ -287,5 +304,409 @@
 
       (next (add.wrap f 1) (add.wrap tot fProm))))
 
-  (store (addr as .PromotedCount) promoted)
-  (ret promoted))
+  (let sretProm u32 (call @opt.PromoteSret m st as))
+  (let totalProm u32 (add.wrap promoted sretProm))
+  (store (addr as .PromotedCount) totalProm)
+  (ret totalProm))
+
+(func @opt.sretIsEntryOrTest {:params [[m (ptr @ir.Module)] [f u32]] :ret bool :effects [State]}
+  (let fi i32 (convert.wrap f))
+  (if (or (= fi (load (addr m .EntryFunc))) (or (= fi (load (addr m .InitFunc))) (= fi (load (addr m .StreamFunc))))) (do (ret true)))
+  (let sid u32 (load (addr m .Funcs [(convert.wrap f)] .NameStr)))
+  (let nm (slice u8) (call @ir.StrPool.Slice (addr m .Strings) sid))
+  (if (call @ir.BytesEq nm (bytes_of (text "main"))) (do (ret true)))
+  (if (>= (len nm) 5) (do
+    (if (call @ir.BytesEq (slice nm 0 5 5) (bytes_of (text "test."))) (do (ret true)))))
+  (ret false))
+
+(func @opt.sretInstUsesTaint {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)] [ins @ir.Inst] [stamp u32]] :ret bool :effects [State]}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (let a u32 (field ins .A))
+  (let b u32 (field ins .B))
+  (let c u32 (field ins .C))
+  (let ok @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+  (if (and (or (= (field ok .A) @ir.OKVal) (= (field ok .A) @ir.OKOptVal)) (call @opt.andIsTainted as a stamp)) (do (ret true)))
+  (if (and (or (= (field ok .B) @ir.OKVal) (= (field ok .B) @ir.OKOptVal)) (call @opt.andIsTainted as b stamp)) (do (ret true)))
+  (if (and (or (= (field ok .C) @ir.OKVal) (= (field ok .C) @ir.OKOptVal)) (call @opt.andIsTainted as c stamp)) (do (ret true)))
+  (let argCnt u32 (load (addr m .ArgCount)))
+  (if (= (field ok .Args) @ir.ArgsVals) (do
+    (loop [[k u32 0]]
+      (if (or (>= k c) (>= (add.wrap b k) argCnt)) (do (break)))
+      (if (call @opt.andIsTainted as (load (addr m .Args [(convert.wrap (add.wrap b k))])) stamp) (do (ret true)))
+      (next (add.wrap k 1)))))
+  (if (= (field ok .Args) @ir.ArgsRet) (do
+    (loop [[k u32 0]]
+      (if (or (>= k b) (>= (add.wrap a k) argCnt)) (do (break)))
+      (if (call @opt.andIsTainted as (load (addr m .Args [(convert.wrap (add.wrap a k))])) stamp) (do (ret true)))
+      (next (add.wrap k 1)))))
+  (ret false))
+
+; Mark all relative blocks in fn reachable from startRel in st.BlkVis with rStamp.
+(func @opt.sretMarkReach {:params [[m (ptr @ir.Module)] [fn @ir.Func] [startRel u32] [st (ptr @opt.OptState)] [rStamp u32]] :effects [State]}
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (store (addr st .BlkVis [(convert.wrap startRel)]) rStamp)
+  (store (addr st .BlkQ [0]) startRel)
+  (loop [[qh u32 0] [qt u32 1]]
+    (if (>= qh qt) (do (break)))
+    (let cur u32 (load (addr st .BlkQ [(convert.wrap qh)])))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs cur))])))
+    (let ic u32 (field blk .InstCount))
+    (if (= ic 0) (do (next (add.wrap qh 1) qt)))
+    (let last @ir.Inst (load (addr m .Insts [(convert.wrap (sub.wrap (add.wrap (field blk .InstStart) ic) 1))])))
+    (let op u8 (field last .Op))
+    (if (= op @ir.OpBr) (do
+      (let t u32 (field last .A))
+      (if (and (>= t bs) (< t (add.wrap bs bc))) (do
+        (let tr u32 (sub.wrap t bs))
+        (if (!= (load (addr st .BlkVis [(convert.wrap tr)])) rStamp) (do
+          (store (addr st .BlkVis [(convert.wrap tr)]) rStamp)
+          (store (addr st .BlkQ [(convert.wrap qt)]) tr)
+          (next (add.wrap qh 1) (add.wrap qt 1))))))))
+    (if (= op @ir.OpCondBr) (do
+      (let t1 u32 (field last .B))
+      (let t2 u32 (field last .C))
+      (let qt1 u32
+        (if (and (>= t1 bs) (< t1 (add.wrap bs bc)))
+          (do
+            (let r1 u32 (sub.wrap t1 bs))
+            (if (!= (load (addr st .BlkVis [(convert.wrap r1)])) rStamp)
+              (do
+                (store (addr st .BlkVis [(convert.wrap r1)]) rStamp)
+                (store (addr st .BlkQ [(convert.wrap qt)]) r1)
+                (yield (add.wrap qt 1)))
+              (do (yield qt))))
+          (do (yield qt))))
+      (let qt2 u32
+        (if (and (>= t2 bs) (< t2 (add.wrap bs bc)))
+          (do
+            (let r2 u32 (sub.wrap t2 bs))
+            (if (!= (load (addr st .BlkVis [(convert.wrap r2)])) rStamp)
+              (do
+                (store (addr st .BlkVis [(convert.wrap r2)]) rStamp)
+                (store (addr st .BlkQ [(convert.wrap qt1)]) r2)
+                (yield (add.wrap qt1 1)))
+              (do (yield qt1))))
+          (do (yield qt1))))
+      (next (add.wrap qh 1) qt2)))
+    (next (add.wrap qh 1) qt))
+  (ret))
+
+; Check whether `slot` is a pure return-value merge slot (local OpAlloca B=0 whose ONLY uses
+; in fn are OpStore(slot, val) and OpLoad(slot) -> ret-only value).
+(func @opt.sretIsPureRetSlot {:params [[m (ptr @ir.Module)] [as (ptr @opt.AndersenState)] [fn @ir.Func] [slot u32]] :ret bool :effects [State]}
+  (if (or (= slot 0) (>= (convert.wrap slot) @ir.MaxVals)) (do (ret false)))
+  (let def1 u32 (load (addr m .ValDefInst [(convert.wrap slot)])))
+  (if (= def1 0) (do (ret false)))
+  (let dIns @ir.Inst (load (addr m .Insts [(convert.wrap (sub.wrap def1 1))])))
+  (if (or (!= (field dIns .Op) @ir.OpAlloca) (!= (field dIns .B) 0)) (do (ret false)))
+  (let bs u32 (field fn .BlockStart))
+  (let bc u32 (field fn .BlockCount))
+  (let argCnt u32 (load (addr m .ArgCount)))
+  (let ok bool
+    (loop [[rel u32 0] [ii u32 0] [stores u32 0]]
+      (if (>= rel bc) (do (break (> stores 0))))
+      (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+      (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 stores)))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+      (let op u8 (field ins .Op))
+      (let aux u8 (field ins .Aux))
+      (let a u32 (field ins .A))
+      (let b u32 (field ins .B))
+      (let c u32 (field ins .C))
+      (let nx u32 (add.wrap ii 1))
+      (if (= op @ir.OpStore) (do
+        (if (= b slot) (do (break false)))
+        (if (= a slot) (do (next rel nx (add.wrap stores 1))))
+        (next rel nx stores)))
+      (if (= op @ir.OpLoad) (do
+        (if (= a slot) (do
+          (if (!= (call @opt.andAnalyzeRoot m as fn (field ins .Dst)) @ir.AFEscapesRet) (do (break false)))
+          (next rel nx stores)))
+        (next rel nx stores)))
+      (let okk @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+      (if (and (or (= (field okk .A) @ir.OKVal) (= (field okk .A) @ir.OKOptVal)) (= a slot)) (do (break false)))
+      (if (and (or (= (field okk .B) @ir.OKVal) (= (field okk .B) @ir.OKOptVal)) (= b slot)) (do (break false)))
+      (if (and (or (= (field okk .C) @ir.OKVal) (= (field okk .C) @ir.OKOptVal)) (= c slot)) (do (break false)))
+      (if (= (field okk .Args) @ir.ArgsVals) (do
+        (let hit bool
+          (loop [[k u32 0]]
+            (if (or (>= k c) (>= (add.wrap b k) argCnt)) (do (break false)))
+            (if (= (load (addr m .Args [(convert.wrap (add.wrap b k))])) slot) (do (break true)))
+            (next (add.wrap k 1))))
+        (if hit (do (break false)))))
+      (if (= (field okk .Args) @ir.ArgsRet) (do
+        (let hit bool
+          (loop [[k u32 0]]
+            (if (or (>= k b) (>= (add.wrap a k) argCnt)) (do (break false)))
+            (if (= (load (addr m .Args [(convert.wrap (add.wrap a k))])) slot) (do (break true)))
+            (next (add.wrap k 1))))
+        (if hit (do (break false)))))
+      (next rel nx stores)))
+  (ret ok))
+
+; Promote aggregate/slice return values (AFEscapesRet OpAlloca / OpFatMake / forwarded sret OpCall)
+; to caller-allocated sret slots passed in RAX. Caller puts sret on its own stack frame
+; (OpCall Aux=2, 0 B bump) when the returned pointer does not escape the caller, forwards its own
+; sret slot (OpCall Aux=4, 0 B bump) when directly returned, or uses R15 (OpCall Aux=3) otherwise.
+(func @opt.PromoteSret {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [as (ptr @opt.AndersenState)]] :ret u32 :effects [State]}
+  (let fcnt u32 (load (addr m .FuncCount)))
+  (let types (ptr @ir.TypeTable) (addr m .Types))
+  (loop [[f u32 0]]
+    (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break)))
+    (let fu usize (convert.wrap f))
+    (store (addr as .FuncSretSz [fu]) 0)
+    (store (addr as .FuncCallerCnt [fu]) 0)
+    (store (addr as .FuncAddrTaken [fu]) false)
+    (next (add.wrap f 1)))
+
+  ; 1. Count direct callers and mark address-taken / continuation-entry functions.
+  (let icTot u32 (load (addr m .InstCount)))
+  (loop [[ii u32 0]]
+    (if (>= ii icTot) (do (break)))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap ii)])))
+    (let op u8 (field ins .Op))
+    (let a u32 (field ins .A))
+    (if (and (= op @ir.OpCall) (and (< a fcnt) (< (convert.wrap a) @ir.MaxFuncs))) (do
+      (let au usize (convert.wrap a))
+      (store (addr as .FuncCallerCnt [au]) (add.wrap (load (addr as .FuncCallerCnt [au])) 1))))
+    (if (or (= op @ir.OpFuncAddr) (and (= op @ir.OpContStart) (= (field ins .Aux) 0))) (do
+      (if (and (< a fcnt) (< (convert.wrap a) @ir.MaxFuncs)) (do
+        (store (addr as .FuncAddrTaken [(convert.wrap a)]) true)))))
+    (next (add.wrap ii 1)))
+
+  ; 2. Fixpoint (up to 4 rounds) to identify sret callees including sret-forwarding wrappers.
+  (let sretCalleeCnt u32
+    (loop [[round u32 0] [totSc u32 0]]
+      (if (>= round 4) (do (break totSc)))
+      (let roundSc u32
+        (loop [[f u32 0] [sc u32 0]]
+          (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break sc)))
+          (let fu usize (convert.wrap f))
+          (if (> (load (addr as .FuncSretSz [fu])) 0) (do (next (add.wrap f 1) sc)))
+          (let fn @ir.Func (load (addr m .Funcs [fu])))
+          (if (or (field fn .IsExtern) (or (= (field fn .BlockCount) 0) (or (= (load (addr as .FuncCallerCnt [fu])) 0) (load (addr as .FuncAddrTaken [fu])))))
+            (do (next (add.wrap f 1) sc)))
+          (if (call @opt.sretIsEntryOrTest m f) (do (next (add.wrap f 1) sc)))
+
+          (let bs u32 (field fn .BlockStart))
+          (let bc u32 (field fn .BlockCount))
+          ; Reject functions with nonlocal control flow / indirect calls / switch.
+          (let badFn bool
+            (loop [[rel u32 0] [ii u32 0]]
+              (if (>= rel bc) (do (break false)))
+              (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+              (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0)))
+              (let op u8 (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))] .Op)))
+              (if (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (or (= op @ir.OpContStart) (or (= op @ir.OpContYield) (or (= op @ir.OpContResume) (or (= op @ir.OpCallIndirect) (= op @ir.OpSwitch)))))))
+                (do (break true)))
+              (next rel (add.wrap ii 1))))
+          (if badFn (do (next (add.wrap f 1) sc)))
+
+          ; Gather all returned defining instructions into as.SretDefs[0..dCnt-1] (unwrapping pure return slots).
+          (let gather @opt.SretRetCheck
+            (loop [[rel u32 0] [ii u32 0] [dCnt u32 0] [retCnt u32 0]]
+              (if (>= rel bc) (do (break (make dCnt retCnt (and (> retCnt 0) (> dCnt 0))))))
+              (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+              (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 dCnt retCnt)))
+              (let idx u32 (add.wrap (field blk .InstStart) ii))
+              (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+              (if (!= (field ins .Op) @ir.OpReturn) (do (next rel (add.wrap ii 1) dCnt retCnt)))
+              (if (or (!= (field ins .Aux) 1) (= (field ins .A) 0)) (do (break (make 0 0 false))))
+              (let rv u32 (field ins .A))
+              (if (>= (convert.wrap rv) @ir.MaxVals) (do (break (make 0 0 false))))
+              (let def1 u32 (load (addr m .ValDefInst [(convert.wrap rv)])))
+              (if (= def1 0) (do (break (make 0 0 false))))
+              (let dIdx u32 (sub.wrap def1 1))
+              (let dIns @ir.Inst (load (addr m .Insts [(convert.wrap dIdx)])))
+              (if (= (field dIns .Op) @ir.OpLoad)
+                (do
+                  (let slot u32 (field dIns .A))
+                  (if (not (call @opt.sretIsPureRetSlot m as fn slot)) (do (break (make 0 0 false))))
+                  (let sub @opt.SretRetCheck
+                    (loop [[sr u32 0] [si u32 0] [dc u32 dCnt]]
+                      (if (>= sr bc) (do (break (make dc 1 true))))
+                      (let sb @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs sr))])))
+                      (if (>= si (field sb .InstCount)) (do (next (add.wrap sr 1) 0 dc)))
+                      (let sIns @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field sb .InstStart) si))])))
+                      (if (or (!= (field sIns .Op) @ir.OpStore) (!= (field sIns .A) slot)) (do (next sr (add.wrap si 1) dc)))
+                      (let sv u32 (field sIns .B))
+                      (if (or (= sv 0) (or (>= (convert.wrap sv) @ir.MaxVals) (>= dc 64))) (do (break (make 0 0 false))))
+                      (let sDef1 u32 (load (addr m .ValDefInst [(convert.wrap sv)])))
+                      (if (= sDef1 0) (do (break (make 0 0 false))))
+                      (store (addr as .SretDefs [(convert.wrap dc)]) (sub.wrap sDef1 1))
+                      (store (addr as .SretSlots [(convert.wrap dc)]) slot)
+                      (next sr (add.wrap si 1) (add.wrap dc 1))))
+                  (if (not (field sub .Ok)) (do (break (make 0 0 false))))
+                  (next rel (add.wrap ii 1) (field sub .Sz) (add.wrap retCnt 1)))
+                (do
+                  (if (>= dCnt 64) (do (break (make 0 0 false))))
+                  (store (addr as .SretDefs [(convert.wrap dCnt)]) dIdx)
+                  (store (addr as .SretSlots [(convert.wrap dCnt)]) 0)
+                  (next rel (add.wrap ii 1) (add.wrap dCnt 1) (add.wrap retCnt 1))))))
+          (if (not (field gather .Ok)) (do (next (add.wrap f 1) sc)))
+          (let dCnt u32 (field gather .Sz))
+
+          ; Validate every gathered def: uniform size, AFEscapesRet only, non-cyclic defining block.
+          (let retCheck @opt.SretRetCheck
+            (loop [[di u32 0] [wantSz u32 0]]
+              (if (>= di dCnt) (do (break (make wantSz dCnt (> wantSz 0)))))
+              (let dIdx u32 (load (addr as .SretDefs [(convert.wrap di)])))
+              (let igSlot u32 (load (addr as .SretSlots [(convert.wrap di)])))
+              (let dIns @ir.Inst (load (addr m .Insts [(convert.wrap dIdx)])))
+              (let dOp u8 (field dIns .Op))
+              (let dDst u32 (field dIns .Dst))
+              (let dSz u32
+                (if (and (= dOp @ir.OpAlloca) (and (= (field dIns .Aux) 0) (= (field dIns .B) 0)))
+                  (do
+                    (let e0 u32 (call @ir.TypeTable.SizeOf types (field dIns .TypeID)))
+                    (let e1 u32 (if (= e0 0) (do (yield 8)) (do (yield e0))))
+                    (yield (call @ir.alignUp (if (< e1 8) (do (yield 8)) (do (yield e1))) 8)))
+                  (do (if (and (= dOp @ir.OpFatMake) (= (field dIns .Aux) 0))
+                    (do (yield 16))
+                    (do (if (and (= dOp @ir.OpCall) (and (< (field dIns .Aux) 2) (and (< (field dIns .A) fcnt) (< (convert.wrap (field dIns .A)) @ir.MaxFuncs))))
+                      (do (yield (convert.wrap (load (addr as .FuncSretSz [(convert.wrap (field dIns .A))])))))
+                      (do (yield 0))))))))
+              (if (or (= dSz 0) (> dSz @opt.AndMaxAllocBytes)) (do (break (make 0 0 false))))
+              (if (and (!= wantSz 0) (!= dSz wantSz)) (do (break (make 0 0 false))))
+              (let esc u16 (call @opt.andAnalyzeRootEx m as fn dDst igSlot))
+              (if (!= esc @ir.AFEscapesRet) (do (break (make 0 0 false))))
+              (let dRel u32
+                (loop [[r u32 0]]
+                  (if (>= r bc) (do (break bc)))
+                  (let rb @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs r))])))
+                  (if (and (>= dIdx (field rb .InstStart)) (< dIdx (add.wrap (field rb .InstStart) (field rb .InstCount)))) (do (break r)))
+                  (next (add.wrap r 1))))
+              (if (>= dRel bc) (do (break (make 0 0 false))))
+              (let cycSt u32 (call @opt.OptState.nextStamp st))
+              (if (call @opt.blockCanReachSelf m fn dRel st cycSt) (do (break (make 0 0 false))))
+              (next (add.wrap di 1) dSz)))
+          (if (not (field retCheck .Ok)) (do (next (add.wrap f 1) sc)))
+          (let sretSz u32 (field retCheck .Sz))
+
+          ; Clobber-free check across all distinct pairs (SretDefs[i], SretDefs[j]).
+          (let clobber bool
+            (loop [[i1 u32 0]]
+              (if (>= i1 dCnt) (do (break false)))
+              (let d1Idx u32 (load (addr as .SretDefs [(convert.wrap i1)])))
+              (let d1Slot u32 (load (addr as .SretSlots [(convert.wrap i1)])))
+              (let d1Dst u32 (load (addr m .Insts [(convert.wrap d1Idx)] .Dst)))
+              (let d1Rel u32
+                (loop [[r u32 0]]
+                  (if (>= r bc) (do (break bc)))
+                  (let rb @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs r))])))
+                  (if (and (>= d1Idx (field rb .InstStart)) (< d1Idx (add.wrap (field rb .InstStart) (field rb .InstCount)))) (do (break r)))
+                  (next (add.wrap r 1))))
+              (let reach1Init u32 (call @opt.OptState.nextStamp st))
+              (call @opt.sretMarkReach m fn d1Rel st reach1Init)
+              (let _ u16 (call @opt.andAnalyzeRootEx m as fn d1Dst d1Slot))
+              (let tStamp u32 (load (addr as .Stamp)))
+              (let hit2 bool
+                (loop [[i2 u32 0] [reach1 u32 reach1Init]]
+                  (if (>= i2 dCnt) (do (break false)))
+                  (let d2Idx u32 (load (addr as .SretDefs [(convert.wrap i2)])))
+                  (if (= d2Idx d1Idx) (do (next (add.wrap i2 1) reach1)))
+                  (let d2Rel u32
+                    (loop [[r u32 0]]
+                      (if (>= r bc) (do (break bc)))
+                      (let rb @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs r))])))
+                      (if (and (>= d2Idx (field rb .InstStart)) (< d2Idx (add.wrap (field rb .InstStart) (field rb .InstCount)))) (do (break r)))
+                      (next (add.wrap r 1))))
+                  (let d1ReachesD2 bool
+                    (if (= d1Rel d2Rel)
+                      (do (yield (< d1Idx d2Idx)))
+                      (do (yield (= (load (addr st .BlkVis [(convert.wrap d2Rel)])) reach1)))))
+                  (if (not d1ReachesD2) (do (next (add.wrap i2 1) reach1)))
+                  (let reach2 u32 (call @opt.OptState.nextStamp st))
+                  (call @opt.sretMarkReach m fn d2Rel st reach2)
+                  (let badUse bool
+                    (loop [[ru u32 0] [iu u32 0]]
+                      (if (>= ru bc) (do (break false)))
+                      (if (!= (load (addr st .BlkVis [(convert.wrap ru)])) reach2) (do (next (add.wrap ru 1) 0)))
+                      (let bu @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs ru))])))
+                      (if (>= iu (field bu .InstCount)) (do (next (add.wrap ru 1) 0)))
+                      (let uIdx u32 (add.wrap (field bu .InstStart) iu))
+                      (if (and (= ru d2Rel) (< uIdx d2Idx)) (do (next ru (add.wrap iu 1))))
+                      (let uIns @ir.Inst (load (addr m .Insts [(convert.wrap uIdx)])))
+                      (if (call @opt.sretInstUsesTaint m as uIns tStamp) (do (break true)))
+                      (next ru (add.wrap iu 1))))
+                  (if badUse (do (break true)))
+                  (let reach1b u32 (call @opt.OptState.nextStamp st))
+                  (call @opt.sretMarkReach m fn d1Rel st reach1b)
+                  (next (add.wrap i2 1) reach1b)))
+              (if hit2 (do (break true)))
+              (next (add.wrap i1 1))))
+          (if clobber (do (next (add.wrap f 1) sc)))
+
+          ; Eligible! Mark FuncSretSz[f] and rewrite all gathered defs (OpAlloca/OpFatMake Aux=2, OpCall Aux=4).
+          (store (addr as .FuncSretSz [fu]) (convert.wrap sretSz))
+          (loop [[di u32 0]]
+            (if (>= di dCnt) (do (break)))
+            (let dIdx u32 (load (addr as .SretDefs [(convert.wrap di)])))
+            (let dOp u8 (load (addr m .Insts [(convert.wrap dIdx)] .Op)))
+            (if (= dOp @ir.OpAlloca) (do
+              (store (addr m .Insts [(convert.wrap dIdx)] .Aux) 2)
+              (store (addr m .Insts [(convert.wrap dIdx)] .C) sretSz)))
+            (if (= dOp @ir.OpFatMake) (do
+              (store (addr m .Insts [(convert.wrap dIdx)] .Aux) 2)))
+            (if (= dOp @ir.OpCall) (do
+              (store (addr m .Insts [(convert.wrap dIdx)] .Aux) 4)))
+            (next (add.wrap di 1)))
+          (next (add.wrap f 1) (add.wrap sc 1))))
+      (if (= roundSc 0) (do (break totSc)))
+      (next (add.wrap round 1) (add.wrap totSc roundSc))))
+
+  (if (= sretCalleeCnt 0) (do (ret 0)))
+
+  ; 3. Rewrite remaining OpCall sites (Aux == 0) calling an sret callee: Aux = 2 (caller stack) or Aux = 3 (caller R15).
+  (let callsProm u32
+    (loop [[f u32 0] [cp u32 0]]
+      (if (or (>= f fcnt) (>= (convert.wrap f) @ir.MaxFuncs)) (do (break cp)))
+      (let fn @ir.Func (load (addr m .Funcs [(convert.wrap f)])))
+      (if (or (field fn .IsExtern) (= (field fn .BlockCount) 0)) (do (next (add.wrap f 1) cp)))
+      (let bs u32 (field fn .BlockStart))
+      (let bc u32 (field fn .BlockCount))
+      ; Compute existing stackUsed & hazard flag in caller
+      (let prep @opt.SretPrep
+        (loop [[rel u32 0] [ii u32 0] [su u32 0] [hz bool false]]
+          (if (>= rel bc) (do (break (make su hz))))
+          (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+          (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 su hz)))
+          (let ins @ir.Inst (load (addr m .Insts [(convert.wrap (add.wrap (field blk .InstStart) ii))])))
+          (let op u8 (field ins .Op))
+          (let aux u8 (field ins .Aux))
+          (let nhz bool (or hz (or (= op @ir.OpSetJmp) (or (= op @ir.OpLongJmp) (= op @ir.OpContYield)))))
+          (let addB u32
+            (if (and (= op @ir.OpAlloca) (and (= aux 1) (> (field ins .C) 0)))
+              (do (yield (call @ir.alignUp (if (< (field ins .C) 8) (do (yield 8)) (do (yield (field ins .C)))) 8)))
+              (do (if (and (= op @ir.OpFatMake) (= aux 1)) (do (yield 16)) (do (yield 0))))))
+          (next rel (add.wrap ii 1) (add.wrap su addB) nhz)))
+      (let initSu u32 (field prep .StackUsed))
+      (let callerHz bool (field prep .HasHazard))
+      (let fCp u32
+        (loop [[rel u32 0] [ii u32 0] [su u32 initSu] [fc u32 0]]
+          (if (>= rel bc) (do (break fc)))
+          (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+          (if (>= ii (field blk .InstCount)) (do (next (add.wrap rel 1) 0 su fc)))
+          (let idx u32 (add.wrap (field blk .InstStart) ii))
+          (let ins @ir.Inst (load (addr m .Insts [(convert.wrap idx)])))
+          (if (or (!= (field ins .Op) @ir.OpCall) (= (field ins .Aux) 4)) (do (next rel (add.wrap ii 1) su fc)))
+          (let callee u32 (field ins .A))
+          (if (or (>= callee fcnt) (>= (convert.wrap callee) @ir.MaxFuncs)) (do (next rel (add.wrap ii 1) su fc)))
+          (let sSz u32 (convert.wrap (load (addr as .FuncSretSz [(convert.wrap callee)]))))
+          (if (= sSz 0) (do (next rel (add.wrap ii 1) su fc)))
+          (let dst u32 (field ins .Dst))
+          (let canStack bool
+            (if (and (!= dst 0) (and (not callerHz) (<= (add.wrap su sSz) @opt.AndMaxFuncStack)))
+              (do (yield (= (call @opt.andAnalyzeRoot m as fn dst) 0)))
+              (do (yield false))))
+          (if canStack
+            (do
+              (store (addr m .Insts [(convert.wrap idx)] .Aux) 2)
+              (next rel (add.wrap ii 1) (add.wrap su sSz) (add.wrap fc 1)))
+            (do
+              (store (addr m .Insts [(convert.wrap idx)] .Aux) 3)
+              (next rel (add.wrap ii 1) su fc)))))
+      (next (add.wrap f 1) (add.wrap cp fCp))))
+  (ret callsProm))
