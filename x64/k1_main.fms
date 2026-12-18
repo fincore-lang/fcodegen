@@ -1,15 +1,39 @@
-; Linux entry reads argv[1] only when present and stops at the first mismatch,
-; including the NUL of any shorter argument.
-(func @main {:params [[argc usize] [argv (ptr (array (ptr (array u8 13)) 2))]] :ret u8 :effects [Alloc State @linux.Syscall]}
+; Native Linux argv is NUL terminated. Never read beyond a short option.
+(type @k1a.Arg (array u8 4110))
+(func @k1a.prefix {:params [[arg (ptr @k1a.Arg)] [s str]] :ret bool :effects [State]}
+  (let p (slice u8) (bytes_of s))
+  (loop [[i usize 0]]
+    (if (>= i (len p)) (do (break)))
+    (if (!= (load (addr arg [i])) (load (addr p [i]))) (do (ret false)))
+    (next (add.wrap i 1)))
+  (ret true))
+
+(func @main {:params [[argc usize] [argv (ptr (array (ptr @k1a.Arg) 2097152))]] :ret u8 :effects [Alloc State Unsafe @linux.Syscall]}
+  (let path (ptr (array u8 4096)) (new))
   (let report bool
-    (if (< argc 2) (do (yield false))
-      (do
-        (let arg (ptr (array u8 13)) (load (addr argv [1])))
-        (let flag (slice u8) (bytes_of (text "--mem-report")))
-        (let ok bool
-          (loop [[i usize 0]]
-            (if (>= i (len flag)) (do (break (= (load (addr arg [i])) 0))))
-            (if (!= (load (addr arg [i])) (load (addr flag [i]))) (do (break false)))
-            (next (add.wrap i 1))))
-        (yield ok))))
-  (ret (call @k1a.run report)))
+    (loop [[i usize 1] [mem bool false]]
+      (if (>= i argc) (do (break mem)))
+      (let arg (ptr @k1a.Arg) (load (addr argv [i])))
+      (if (call @k1a.prefix arg (text "--mem-report")) (do
+        (if (= (load (addr arg [12])) 0) (do (next (add.wrap i 1) true)))))
+      (if (call @k1a.prefix arg (text "--report-html")) (do
+        (if (or (!= (load (addr arg [13])) 61) (!= (load (addr path [0])) 0))
+          (do (call @k1a.diag (text "K1: expected one --report-html=PATH\n")) (ret 5)))
+        (loop [[j usize 0]]
+          (if (>= j 4096) (do (call @k1a.diag (text "K1: report path too long\n")) (ret 5)))
+          (let c u8 (load (addr arg [(add.wrap j 14)])))
+          (store (addr path [j]) c)
+          (if (= c 0) (do (break)))
+          (next (add.wrap j 1)))
+        (if (= (load (addr path [0])) 0) (do (call @k1a.diag (text "K1: empty report path\n")) (ret 5)))))
+      (next (add.wrap i 1) mem)))
+  (let src (slice u8) (call @k1a.readAll))
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (let rc u8 (call @k1a.run report src g m ctx))
+  (if (!= rc 0) (do (ret rc)))
+  (if (!= (load (addr path [0])) 0) (do
+    (if (not (call @html.write (addr path [0]) src g m ctx))
+      (do (call @k1a.diag (text "K1: cannot create or write HTML report (requires a new file)\n")) (ret 6)))))
+  (ret 0))

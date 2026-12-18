@@ -1,3 +1,7 @@
 ; Frozen stage-0 bridge calls main with no parameters.
 (func @main {:ret u8 :effects [Alloc State @linux.Syscall]}
-  (ret (call @k1a.run false)))
+  (let src (slice u8) (call @k1a.readAll))
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
+  (ret (call @k1a.run false src g m ctx)))
