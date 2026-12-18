@@ -35,7 +35,8 @@
   [LineNums (array u32 @x64.ChunkMaxLines)]
   [LineCount u32]
   [LastLineFile u16]
-  [LastLineNum u32]))
+  [LastLineNum u32]
+  [TrapLbl u32]))
 
 ; Compact per-function output ready for deterministic merge in fid = 0..FuncCount-1 order.
 (type @x64.ChunkResult (struct
@@ -63,6 +64,7 @@
   (store (addr w .LineCount) 0)
   (store (addr w .LastLineFile) 0)
   (store (addr w .LastLineNum) 0)
+  (store (addr w .TrapLbl) 4294967295)
   (ret))
 
 (func @x64.FuncWork.emit1 {:params [[w (ptr @x64.FuncWork)] [b u8]] :effects [State]}
@@ -138,6 +140,14 @@
     (store (addr w .FixupCount) (add.wrap cnt 1))))
   (call @x64.FuncWork.emit4 w 0)
   (ret))
+
+; trapLabel gives the shared local label of the function's bounds/assert trap (ud2).
+(func @x64.FuncWork.trapLabel {:params [[w (ptr @x64.FuncWork)]] :ret u32 :effects [State]}
+  (let t u32 (load (addr w .TrapLbl)))
+  (if (!= t 4294967295) (do (ret t)))
+  (let nl u32 (call @x64.FuncWork.newLabel w))
+  (store (addr w .TrapLbl) nl)
+  (ret nl))
 
 (func @x64.FuncWork.addLocalFixup {:params [[w (ptr @x64.FuncWork)] [localLbl u32]] :effects [State]}
   (call @x64.FuncWork.addFixup w @x64.FixRel32Local localLbl)
@@ -1403,6 +1413,17 @@
             (call @x64.FuncWork.emit1 w 57)
             (call @x64.FuncWork.emitModRMReg w rhs lhs)
             (let cc u8 (call @x64.cmpToCC aux))
+            ; Fused bounds check: cmp lhs, rhs; j!cc trap (no setcc, no bool value).
+            (if (< (add.wrap ii 1) iCnt) (do
+              (let asr (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart (add.wrap ii 1))]))
+              (if (and (= (load (addr asr .Op)) @ir.OpAssert)
+                       (and (= (load (addr asr .A)) dst)
+                            (and (= (load (addr ctx .Uses [dst])) 1)
+                                 (= (bit_and (load (addr asr .ProofFlags)) @ir.PFDischarged) 0)))) (do
+                (call @x64.FuncWork.emit1 w 15)
+                (call @x64.FuncWork.emit1 w (add.wrap 128 (bit_xor cc 1)))
+                (call @x64.FuncWork.addLocalFixup w (call @x64.FuncWork.trapLabel w))
+                (next (add.wrap ii 2))))))
             (if (= (add.wrap ii 2) iCnt) (do
               (let br (ptr @ir.Inst) (addr m .Insts [(add.wrap iStart (add.wrap ii 1))]))
               (if (call @x64.canFuseCmp ctx ins br) (do
@@ -2190,6 +2211,16 @@
         (if (!= dst 0) (do
           (call @x64.emitStoreVal w ctx dst @x64.RAX)))))
 
+      ; OpAssert: undischarged runtime check. test r32, r32; jz trap (shared ud2 at function end).
+      (if (and (= op @ir.OpAssert) (= (bit_and (load (addr ins .ProofFlags)) @ir.PFDischarged) 0)) (do
+        (let ar u8 (call @x64.readReg w ctx a @x64.RAX))
+        (call @x64.FuncWork.emitRexFor w false ar ar)
+        (call @x64.FuncWork.emit1 w 133)
+        (call @x64.FuncWork.emitModRMReg w ar ar)
+        (call @x64.FuncWork.emit1 w 15)
+        (call @x64.FuncWork.emit1 w 132)
+        (call @x64.FuncWork.addLocalFixup w (call @x64.FuncWork.trapLabel w))))
+
       ; OpReturn
       (if (= op @ir.OpReturn) (do
         (if (and (= aux 1) (!= a 0)) (do
@@ -2198,6 +2229,12 @@
 
       (next (add.wrap ii 1)))
     (next (add.wrap bi 1)))
+  ; Shared trap: every failed bounds check lands on one ud2 (SIGILL), never on stray memory.
+  (let trap u32 (load (addr w .TrapLbl)))
+  (if (!= trap 4294967295) (do
+    (call @x64.FuncWork.bindLabel w trap)
+    (call @x64.FuncWork.emit1 w 15)
+    (call @x64.FuncWork.emit1 w 11)))
   (call @x64.FuncWork.pack w out)
   (ret))
 

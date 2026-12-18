@@ -143,7 +143,7 @@
           (if (or (= op @ir.OpSetJmp) (= op @ir.OpLongJmp)) (do (call @mem.fail p @x64.StackJump owner site)))
           (if (>= op @ir.OpCount) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (and (> op @ir.OpAlloca) (< op @ir.OpBr)) (= op @ir.OpSwitch)) (do (call @mem.fail p @mem.Unsupported owner site)))
-          (if (or (and (> op @ir.OpReturn) (< op @ir.OpContStart)) (and (> op @ir.OpSyscall) (< op @ir.OpFuncAddr))) (do (call @mem.fail p @mem.Unsupported owner site)))
+          (if (or (and (> op @ir.OpReturn) (< op @ir.OpContStart)) (and (> op @ir.OpAssert) (< op @ir.OpFuncAddr))) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (or (or (= op @ir.OpSelect) (= op @ir.OpOverflow)) (or (= op @ir.OpExtractField) (= op @ir.OpInsertField))) (do (call @mem.fail p @mem.Unsupported owner site)))
           (if (and uncharged (> (load (addr p .Bump)) before)) (do
             (let record (ptr @x64.LoopCost) (new))

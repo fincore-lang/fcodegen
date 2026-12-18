@@ -563,7 +563,7 @@
   (ret 0))
 
 ; A mask bounds x by 7. Only the strict comparison against 8 is proved.
-; Assertion proofs must not be reported as eliminated machine branches.
+; Discharging AssertBounds eliminates a real runtime bounds check (VRangeBCE == 1).
 (func @test.opt.BCEAssertBounds {:ret u8 :effects [Alloc State]}
   (let m (ptr @ir.Module) (new))
   (let st (ptr @opt.OptState) (new))
@@ -585,7 +585,7 @@
   (if (!= (load (addr m .Insts [i] .Op)) @ir.OpNop) (do (ret 1)))
   (if (= (bit_and (load (addr m .Insts [i] .ProofFlags)) @ir.PFInBounds) 0) (do (ret 2)))
   (if (!= (load (addr m .Insts [j] .Op)) @ir.OpAssert) (do (ret 3)))
-  (if (!= (load (addr m .VRangeBCE)) 0) (do (ret 4)))
+  (if (!= (load (addr m .VRangeBCE)) 1) (do (ret 4)))
   (if (= (load (addr m .LineageCount)) 0) (do (ret 5)))
   (if (!= (load (addr m .Lineage [0] .AssertKind)) @ir.AssertBounds) (do (ret 6)))
   (ret 0))

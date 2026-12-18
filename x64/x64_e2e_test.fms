@@ -479,3 +479,23 @@
     (if (!= b0 (load (addr elfEO [i]))) (do (ret 7)))
     (next (add.wrap i 1)))
   (ret 0))
+
+; Opt-5 BCE: verify proven array loop, bitmask & 7, and slice loop discharge ALL AssertBounds (VRangeBCE >= 3, 0 remaining OpAssert).
+(func @test.x64_e2e.BCEEliminatesTrap {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @sum_arr {:params [[a (ptr (array u64 8))] [k usize]] :ret u64 :effects [State]} (let m u64 (load (addr a [(bit_and k 7)]))) (let s u64 (loop [[i usize 0] [acc u64 m]] (if (>= i 8) (do (break acc))) (next (add.wrap i 1) (add.wrap acc (load (addr a [i])))))) (ret s)) (func @sum_sl {:params [[b (slice u8)]] :ret u64 :effects [State]} (let n usize (len b)) (ret (loop [[i usize 0] [acc u64 0]] (if (>= i n) (do (break acc))) (next (add.wrap i 1) (add.wrap acc (convert.wrap (load (addr b [i])))))))) (func @main {:ret u8 :effects [Alloc State]} (let a (ptr (array u64 8)) (new)) (let b (slice u8) (new_slice 8 8)) (let r u64 (add.wrap (call @sum_arr a 13) (call @sum_sl b))) (ret (convert.wrap r)))"))
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let st (ptr @opt.OptState) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Lower g m)) (do (ret 2)))
+  (let _ u32 (call @opt.OptimizeSteps m st 32))
+  (if (< (load (addr m .VRangeBCE)) 3) (do (ret 3)))
+  ; Every OpAssert in @sum_arr and @sum_sl must be discharged (nopped).
+  (let ic u32 (load (addr m .InstCount)))
+  (let rem u32
+    (loop [[ii u32 0] [c u32 0]]
+      (if (>= ii ic) (do (break c)))
+      (if (= (load (addr m .Insts [ii] .Op)) @ir.OpAssert) (do (next (add.wrap ii 1) (add.wrap c 1))))
+      (next (add.wrap ii 1) c)))
+  (if (!= rem 0) (do (ret 4)))
+  (ret 0))

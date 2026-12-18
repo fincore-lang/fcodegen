@@ -28,7 +28,7 @@
 (func @opt.isPureRemovable {:params [[op u8]] :ret bool}
   (let consts bool (or (or (eq op @ir.OpConstInt) (eq op @ir.OpConstFloat)) (eq op @ir.OpCopy)))
   (let values bool (or (or (eq op @ir.OpUnary) (eq op @ir.OpCmp)) (eq op @ir.OpSelect)))
-  (let other bool (or (eq op @ir.OpFieldAddr) (eq op @ir.OpCast)))
+  (let other bool (or (or (eq op @ir.OpFieldAddr) (eq op @ir.OpCast)) (eq op @ir.OpFatMeta)))
   (ret (or (or consts values) other)))
 
 ; hash is the fingerprint of m, or 0 when st is Plain.

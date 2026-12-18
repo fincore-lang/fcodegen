@@ -62,6 +62,12 @@
   (if (load (addr st .IsConst [x])) (do (ret (call @opt.bceConst st x ty))))
   (if (= d 0) (do (ret top)))
   (let def (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+  ; A zero extension keeps the value of a u32 source.
+  (if (and (= (load (addr def .Op)) @ir.OpCast) (= (load (addr def .Aux)) @ir.CastZExt)) (do
+    (let src u32 (load (addr def .A)))
+    (if (= (load (addr m .ValType [src])) @ir.TyU32) (do
+      (ret (call @opt.bceUpper m st src @ir.TyU32))))
+    (ret top)))
   (if (or (!= (load (addr def .Op)) @ir.OpBinary) (!= (load (addr def .Aux)) @ir.BinAnd)) (do (ret top)))
   (let a u32 (load (addr def .A)))
   (let b u32 (load (addr def .B)))
@@ -69,14 +75,55 @@
   (if (load (addr st .IsConst [b])) (do (ret (call @opt.bceConst st b ty))))
   (ret top))
 
+; zextSource gives the u32/u64 source of a zero extension, else x itself.
+(func @opt.bceZextSource {:params [[m (ptr @ir.Module)] [x u32]] :ret u32 :effects [State]}
+  (let d u32 (call @opt.bceDef m x))
+  (if (= d 0) (do (ret x)))
+  (let def (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+  (if (or (!= (load (addr def .Op)) @ir.OpCast) (!= (load (addr def .Aux)) @ir.CastZExt)) (do (ret x)))
+  (let src u32 (load (addr def .A)))
+  (let sty u32 (load (addr m .ValType [src])))
+  (if (or (= sty @ir.TyU32) (= sty @ir.TyU64)) (do (ret src)))
+  (ret x))
+
+; Two bounds agree when they are one SSA value, or the length of one fat value.
+(func @opt.bceSameBound {:params [[m (ptr @ir.Module)] [p u32] [q u32]] :ret bool :effects [State]}
+  (if (= p q) (do (ret true)))
+  (let dp u32 (call @opt.bceDef m p))
+  (let dq u32 (call @opt.bceDef m q))
+  (if (or (= dp 0) (= dq 0)) (do (ret false)))
+  (let ip (ptr @ir.Inst) (addr m .Insts [(sub.wrap dp 1)]))
+  (let iq (ptr @ir.Inst) (addr m .Insts [(sub.wrap dq 1)]))
+  (if (or (!= (load (addr ip .Op)) @ir.OpFatMeta) (!= (load (addr iq .Op)) @ir.OpFatMeta)) (do (ret false)))
+  (if (or (!= (load (addr ip .Aux)) 0) (!= (load (addr iq .Aux)) 0)) (do (ret false)))
+  (ret (= (load (addr ip .A)) (load (addr iq .A)))))
+
+; fatConst gives the constant length value of n = (len (fat p k cap)) for a fat value made
+; here with a constant k, else 0. Fat headers are immutable.
+(func @opt.bceFatConst {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [n u32]] :ret u32 :effects [State]}
+  (let d u32 (call @opt.bceDef m n))
+  (if (= d 0) (do (ret 0)))
+  (let meta (ptr @ir.Inst) (addr m .Insts [(sub.wrap d 1)]))
+  (if (or (!= (load (addr meta .Op)) @ir.OpFatMeta) (!= (load (addr meta .Aux)) 0)) (do (ret 0)))
+  (let fd u32 (call @opt.bceDef m (load (addr meta .A))))
+  (if (= fd 0) (do (ret 0)))
+  (let mk (ptr @ir.Inst) (addr m .Insts [(sub.wrap fd 1)]))
+  (if (!= (load (addr mk .Op)) @ir.OpFatMake) (do (ret 0)))
+  (let k u32 (load (addr mk .B)))
+  (if (or (= k 0) (>= k (load (addr m .ValCount)))) (do (ret 0)))
+  (if (load (addr st .IsConst [k])) (do (ret k)))
+  (ret 0))
+
 (func @opt.bceLess {:params [[m (ptr @ir.Module)] [st (ptr @opt.OptState)] [block u32] [x u32] [n u32]] :ret bool :effects [State]}
   (let ty u32 (load (addr m .ValType [x])))
   (if (and (!= ty @ir.TyU32) (!= ty @ir.TyU64)) (do (ret false)))
   (if (or (= x n) (!= ty (load (addr m .ValType [n])))) (do (ret false)))
-  (let fixed bool (load (addr st .IsConst [n])))
-  (let limit u64 (call @opt.bceConst st n ty))
+  (let nc u32 (if (load (addr st .IsConst [n])) (do (yield n)) (do (yield (call @opt.bceFatConst m st n)))))
+  (let fixed bool (!= nc 0))
+  (let limit u64 (if fixed (do (yield (call @opt.bceConst st nc ty))) (do (yield 0))))
   (if (and fixed (= limit 0)) (do (ret false)))
-  (let base u64 (call @opt.bceUpper m st x ty))
+  (let xs u32 (call @opt.bceZextSource m x))
+  (let base u64 (if (= xs x) (do (yield (call @opt.bceUpper m st x ty))) (do (yield (call @opt.bceUpper m st xs (load (addr m .ValType [xs])))))))
   (loop [[b u32 block] [hi u64 base] [depth u32 0]]
     (if (and fixed (ult hi limit)) (do (ret true)))
     (let p u32 (load (addr st .BlkQ [b])))
@@ -98,10 +145,12 @@
     (let c u32 (load (addr cmp .B)))
     (let lhs u32 (if yes (do (yield a)) (do (yield c))))
     (let rhs u32 (if yes (do (yield c)) (do (yield a))))
-    (if (or (!= lhs x) (!= (load (addr m .ValType [rhs])) ty)) (do (next p hi step)))
-    (if (= rhs n) (do (ret true)))
+    (if (and (!= lhs x) (!= lhs xs)) (do (next p hi step)))
+    (let lty u32 (load (addr m .ValType [lhs])))
+    (if (!= (load (addr m .ValType [rhs])) lty) (do (next p hi step)))
+    (if (and (= lhs x) (call @opt.bceSameBound m rhs n)) (do (ret true)))
     (if (load (addr st .IsConst [rhs])) (do
-      (let k u64 (call @opt.bceConst st rhs ty))
+      (let k u64 (call @opt.bceConst st rhs lty))
       (if (and (!= k 0) (ule k hi)) (do (next p (sub.wrap k 1) step)))))
     (next p hi step))
   (ret false))
@@ -163,7 +212,8 @@
               (let flags u32 (bit_or @ir.PFDischarged (bit_or @ir.PFInBounds @ir.PFNoPanic)))
               (let old u32 (load (addr i .ProofFlags)))
               (store (addr i .ProofFlags) (bit_or old flags))
-              (call @ir.Module.RecordLineage m f idx @ir.PassVRange @ir.AssertBounds true (bit_and flags (bit_not old))))
+              (call @ir.Module.RecordLineage m f idx @ir.PassVRange @ir.AssertBounds true (bit_and flags (bit_not old)))
+              (store (addr m .VRangeBCE) (add.wrap (load (addr m .VRangeBCE)) 1)))
             (do
               (let target u32 (if lt (do (yield (load (addr i .B)))) (do (yield (load (addr i .C))))))
               (store (addr i .Op) @ir.OpBr)
