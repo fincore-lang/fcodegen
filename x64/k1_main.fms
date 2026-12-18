@@ -10,12 +10,19 @@
 
 (func @main {:params [[argc usize] [argv (ptr (array (ptr @k1a.Arg) 2097152))]] :ret u8 :effects [Alloc State Unsafe @linux.Syscall]}
   (let path (ptr (array u8 4096)) (new))
+  (let ctx (ptr @x64.SimpleCtx) (new))
   (let report bool
     (loop [[i usize 1] [mem bool false]]
       (if (>= i argc) (do (break mem)))
       (let arg (ptr @k1a.Arg) (load (addr argv [i])))
       (if (call @k1a.prefix arg (text "--mem-report")) (do
         (if (= (load (addr arg [12])) 0) (do (next (add.wrap i 1) true)))))
+      (if (call @k1a.prefix arg (text "--codegen-order=reverse")) (do
+        (if (= (load (addr arg [23])) 0) (do (store (addr ctx .CodegenOrder) @x64.OrderReverse) (next (add.wrap i 1) mem)))))
+      (if (call @k1a.prefix arg (text "--codegen-order=evenodd")) (do
+        (if (= (load (addr arg [23])) 0) (do (store (addr ctx .CodegenOrder) @x64.OrderEvenOdd) (next (add.wrap i 1) mem)))))
+      (if (call @k1a.prefix arg (text "--codegen-order=forward")) (do
+        (if (= (load (addr arg [23])) 0) (do (store (addr ctx .CodegenOrder) @x64.OrderForward) (next (add.wrap i 1) mem)))))
       (if (call @k1a.prefix arg (text "--report-html")) (do
         (if (or (!= (load (addr arg [13])) 61) (!= (load (addr path [0])) 0))
           (do (call @k1a.diag (text "K1: expected one --report-html=PATH\n")) (ret 5)))
@@ -30,7 +37,6 @@
   (let src (slice u8) (call @k1a.readAll))
   (let g (ptr @highmir.Graph) (new))
   (let m (ptr @ir.Module) (new))
-  (let ctx (ptr @x64.SimpleCtx) (new))
   (let rc u8 (call @k1a.run src g m ctx))
   (if (!= rc 0) (do (ret rc)))
   (if report (do (call @k1a.memReport g m ctx)))
