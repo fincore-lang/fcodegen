@@ -34,7 +34,7 @@
   (if (< (len buf) pn) (do (ret false)))
   (ret (call @ir.BytesEq (slice buf 0 pn pn) p)))
 
-(func @k1a.run {:params [[report bool] [src (slice u8)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :ret u8 :effects [Alloc State @linux.Syscall]}
+(func @k1a.run {:params [[src (slice u8)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :ret u8 :effects [Alloc State @linux.Syscall]}
   (if (= (len src) 0) (do (ret 1)))
   (let isWinGui bool (call @k1a.startsWith src (text "; target: windows-x64-gui")))
   (let isWinCon bool (call @k1a.startsWith src (text "; target: windows-x64")))
@@ -52,7 +52,6 @@
         (do (if (call @x64.HasMainFunc m)
           (do (yield (call @x64.CompileModuleCtx m out ctx)))
           (do (yield (call @x64.CompileTestModuleCtx m out ctx)))))))))
-  (if report (do (call @k1a.memReport g m ctx)))
   (if (= elfLen 0) (do (ret 4)))
   (call @k1a.writeAll 1 (slice out 0 elfLen elfLen))
   (ret 0))

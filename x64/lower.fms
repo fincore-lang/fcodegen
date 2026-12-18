@@ -14,7 +14,9 @@
   [FuncLbl (array u32 @x64.MaxFuncs)]
   [GlobRoOff (array u32 @ir.MaxGlobals)]
   [GlobIsRw (array u8 @ir.MaxGlobals)]
-  [RwTotal u32]
+  [RwTotal u32] [RoBytes u32] [LinkBytes u32] [LayoutOverflow bool]
+  [Postorder (array u32 @x64.MaxFuncs)] [PostCount u32]
+  [Memory @x64.MemBound]
   [ExtIdx (array u32 @x64.MaxFuncs)]
   [ExtFuncId (array u32 256)]
   [ExtCount u32]
@@ -1719,6 +1721,8 @@
         (let gsz u32 (call @ir.alignUp (if (= gsz0 0) (do (yield 8)) (do (yield gsz0))) 8))
         (store (addr ctx .GlobRoOff [gid]) rwOff)
         (store (addr ctx .GlobIsRw [gid]) 1)
+        (if (or (> gsz0 2147483640) (> (call @x64.stackAdd rwOff gsz) @x64.StackLimit))
+          (do (store (addr ctx .LayoutOverflow) true)))
         (store (addr ctx .RwTotal) (add.wrap rwOff gsz))))
     (next (add.wrap gid 1)))
   (ret))
@@ -2249,6 +2253,7 @@
   (let gotSz u32 (mul.wrap extCnt 8))
   (let rwEnd u32 (add.wrap gotOff gotSz))
   (let rwSz u32 (sub.wrap rwEnd rwOff))
+  (store (addr ctx .LinkBytes) (add.wrap rwSz (sub.wrap rxEnd (add.wrap roOff roLen))))
   (let totalSize usize (convert.wrap rwEnd))
   (if (> totalSize (len out)) (do (ret 0)))
 
@@ -2545,7 +2550,10 @@
     (if (and (not (load (addr m .Funcs [f] .IsExtern)))
              (or (load (addr ctx .KeepAll)) (load (addr ctx .LiveFunc [f])))) (do
       (call @x64.lowerFunc s ctx m f)))
-    (next (add.wrap f 1))))
+    (next (add.wrap f 1)))
+  (store (addr ctx .RoBytes) (load (addr s .RoLen)))
+  (if (or (load (addr s .RoOver)) (load (addr s .CodeOver)))
+    (do (store (addr ctx .LayoutOverflow) true))))
 
 (func @x64.CompileModule {:params [[m (ptr @ir.Module)] [outELF (slice u8)]] :ret usize :effects [Alloc State]}
   (let ctx (ptr @x64.SimpleCtx) (new))

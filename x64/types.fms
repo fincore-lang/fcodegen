@@ -429,3 +429,7 @@
 
 (type @x64.FiberSite (struct
   [Owner u32] [Inst u32] [Target u32] [Buffer u32] [Sum u32] [Need u32] [Reserve u32] [Reason u8]))
+
+; Bump includes Headers. Site and Owner are one-based, zero means startup.
+(type @x64.MemBound (struct [Bump u32] [Headers u32] [Total u32]
+  [Reason u8] [Owner u32] [Site u32] [LayoutType u32] [Ready bool]))

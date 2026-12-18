@@ -4,4 +4,4 @@
   (let g (ptr @highmir.Graph) (new))
   (let m (ptr @ir.Module) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
-  (ret (call @k1a.run false src g m ctx)))
+  (ret (call @k1a.run src g m ctx)))

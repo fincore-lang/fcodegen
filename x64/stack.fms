@@ -58,6 +58,10 @@
       (call @x64.stackEdge sf 0 0 0 0 0)))
     (let b u32 (load (addr sf .Block)))
     (if (>= b (add.wrap bs (load (addr fn .BlockCount)))) (do
+      ; Postorder lets the memory pass charge a finished summary per call.
+      (let n u32 (load (addr ctx .PostCount)))
+      (store (addr ctx .Postorder [n]) f)
+      (store (addr ctx .PostCount) (add.wrap n 1))
       (store (addr sf .Color) 2)
       (if (= depth 0) (do (break)))
       (next (sub.wrap depth 1))))

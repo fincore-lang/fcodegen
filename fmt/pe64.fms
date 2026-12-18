@@ -137,6 +137,7 @@
 
   (let rdataVirtSz0 u32 (load (addr cursors [1])))
   (let rdataVirtSz u32 (if (= rdataVirtSz0 0) (do (yield 16)) (do (yield rdataVirtSz0))))
+  (store (addr ctx .LinkBytes) (sub.wrap rdataVirtSz roLen))
   (let rdataRawSz u32 (call @ir.alignUp rdataVirtSz @pe64.FileAlign))
   (let totalSize usize (convert.wrap (add.wrap rdataRawOff rdataRawSz)))
   (if (> totalSize (len out)) (do (ret 0)))

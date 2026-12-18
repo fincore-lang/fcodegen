@@ -1,5 +1,5 @@
 ; Diagnostic stream only. StackFn and FiberSite are the structured source for
-; both the text view and a future HTML view. IDs refer to the unchanged MIR.
+; both the text and HTML views. IDs refer to the unchanged MIR.
 (func @k1a.diag {:params [[msg str]] :effects [State @linux.Syscall]}
   (call @k1a.writeAll 2 (bytes_of msg)))
 
@@ -38,7 +38,42 @@
   (call @k1a.diag (text "unknown-target")))
 
 (func @k1a.memReport {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [ctx (ptr @x64.SimpleCtx)]] :effects [Alloc State @linux.Syscall]}
-  (call @k1a.diag (text "mem-report v1 scope=single-stack total_ram=Unknown units=bytes\n"))
+  (let p (ptr @x64.MemBound) (addr ctx .Memory))
+  (let r u8 (load (addr p .Reason)))
+  (call @k1a.diag (text "mem-report v2 scope=application-data total_ram="))
+  (call @k1a.diag (call @mem.status r))
+  (call @k1a.diag (text " units=bytes"))
+  (if (= r 0)
+    (do (call @k1a.field (text " total_bytes=") (load (addr p .Total))))
+    (do
+      (call @k1a.diag (text " reason="))
+      (call @k1a.diag (call @mem.reason r))
+      (if (!= (load (addr p .LayoutType)) 0) (do
+        (call @k1a.field (text " high_type=") (load (addr p .LayoutType)))))
+      (let owner u32 (load (addr p .Owner)))
+      (let site u32 (load (addr p .Site)))
+      (if (= owner 0) (do (call @k1a.diag (text " at=bootstrap/layout")))
+        (do
+          (let fid u32 (sub.wrap owner 1))
+          (call @k1a.field (text " fn=") fid)
+          (if (= site 0)
+            (do (call @k1a.location m (load (addr m .Funcs [fid] .FileID)) (load (addr m .Funcs [fid] .DeclLine))))
+            (do
+              (let witness (ptr @ir.Inst) (addr m .Insts [(sub.wrap site 1)]))
+              (call @k1a.field (text " inst=") (sub.wrap site 1))
+              (call @k1a.location m (load (addr witness .File)) (load (addr witness .Line)))))))))
+  (call @k1a.field (text "\napplication rodata=") (load (addr ctx .RoBytes)))
+  (call @k1a.field (text " link_data=") (load (addr ctx .LinkBytes)))
+  (call @k1a.field (text " zero_globals=") (load (addr ctx .RwTotal)))
+  (call @k1a.field (text " runtime=") @mem.Runtime)
+  (if (= r 0)
+    (do
+      (call @k1a.field (text " bump=") (load (addr p .Bump)))
+      (call @k1a.field (text " headers_in_bump=") (load (addr p .Headers))))
+    (do (call @k1a.diag (text " bump=Unknown"))))
+  (if (load (addr ctx .IsWin64))
+    (do (call @k1a.diag (text " arena_reserve=67108864\n")))
+    (do (call @k1a.diag (text " arena_reserve=4294967296\n"))))
   (if (load (addr ctx .FrameOverflow)) (do
     (call @k1a.diag (text "status=Refused reason=frame-overflow\n")) (ret)))
   (if (load (addr ctx .IsWin64))

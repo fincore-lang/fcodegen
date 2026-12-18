@@ -31,7 +31,10 @@
   (let g (ptr @highmir.Graph) (new))
   (let m (ptr @ir.Module) (new))
   (let ctx (ptr @x64.SimpleCtx) (new))
-  (let rc u8 (call @k1a.run report src g m ctx))
+  (let rc u8 (call @k1a.run src g m ctx))
+  (if (or report (!= (load (addr path [0])) 0)) (do
+    (call @k1a.planMemory g m ctx rc)
+    (if report (do (call @k1a.memReport g m ctx)))))
   (if (!= rc 0) (do (ret rc)))
   (if (!= (load (addr path [0])) 0) (do
     (if (not (call @html.write (addr path [0]) src g m ctx))
